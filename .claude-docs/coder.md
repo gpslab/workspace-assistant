@@ -57,9 +57,9 @@ Numbered migrations run in ascending order inside an immediate transaction and a
 `coder_schema_migrations`. Opening an up-to-date store is safe. Jobs and workers are collections with
 stable integer ids. Job rows retain repository, issue and pull-request numbers, branch, worktree,
 session id, current head, diagnostics, progress, errors, retry/dispute counters, cancellation and
-lease history. The generic `job()`/`jobs()` read model omits the lease token; only `assign()` returns
-a newly issued token to its owner. Processed intake keys are unique per repository; retry and dispute
-records are separate rows and never implicitly change job state.
+lease history. The generic `job()`/`jobs()` read model omits worker and controller lease tokens; only
+`assign()` returns a newly issued worker token to its owner. Processed intake keys are unique per
+repository; retry and dispute records are separate rows and never implicitly change job state.
 
 ## Lifecycle and leases
 
@@ -80,5 +80,69 @@ The durable states are `queued`, `starting`, `running`, `reconciling`, `waiting_
 Heartbeats, context updates, transitions and completion require the matching worker id and lease
 token and reject an expired lease. Expiry is handled by `reconcileExpiredLeases()`, which releases
 worker capacity and leaves the job in `reconciling`. Only explicit `requeue()` permits a new
-assignment; it receives a new token and an incremented lease generation. Terminal states never
-return to assignment.
+assignment; it receives a new token and an incremented lease generation. Entering
+`waiting_ci_review` also records separate durable controller ownership. Terminal label cleanup,
+branch deletion, author cancellation and terminal release accept that exact controller identity after
+worker-lease expiry and expiry reconciliation; `requeue()` clears it before a new assignment.
+Pre-publication cancellation still requires the live worker lease. Terminal states never return to
+assignment.
+
+A worker's local commit is not `done`. The worker persists a `PublicationRequest`, moves to
+`awaiting_action` and returns the worker id, lease generation and lease token only in the in-memory
+hand-off. The token is excluded from the diagnostic array. `done` is reserved for a merged pull
+request; local execution alone never reaches it.
+
+## Controller-only GitHub publication
+
+`Coder\Publication\PublicationController` is the only standalone coder GitHub write path. The worker
+and engine receive no forge client or write credential. Manual Assistant review remains
+engine-mediated with its own per-run reviewer credential; this controller does not take over that
+path. Existing epic operations likewise retain their reviewer identity.
+
+`Coder\Github\IdentityRouter` names two clients: reviewer and coder. Branch push/delete, draft pull
+request find/create/update, `ready_for_review`, `openronin:do-it` / `openronin:in-progress` changes
+and coder comments always select the coder. Reviewer actions always select the reviewer. Git push and
+branch deletion use an explicit HTTPS URL built from the validated repository, never the worktree
+`origin`. The coder's git credential is scoped to that exact URL and stored credential helpers are
+disabled. Branch deletion uses `git push --force-with-lease` with the expected remote head. Coder
+comments begin with the compatibility marker `<!-- openronin:bot -->`.
+
+Each `NamedGithubClient` has its own expected login, credential provider and `selfLogin` cache.
+`GhCliTransport` supplies `GH_TOKEN` and `GH_CONFIG_DIR` only in the child-process environment; no
+identity selection calls `putenv()` or mutates process-global authorization. The coder provider
+rejects a configured `workflow` scope. `ControllerFactory::fromEnv()` performs startup validation:
+the resolved human, reviewer and coder logins must be distinct and both clients must complete
+non-mutating repository probes. These probes establish current read access only; they do not claim
+to prove every future write permission. Read-only polling explicitly selects the coder client.
+
+Immediately before every push, pull-request operation, readiness change, label operation and coder
+comment, the controller rechecks the exact lease token and worker, cancellation state, stored and
+worktree head SHA and request generation. `DiffGuard` also revalidates a clean worktree and the full
+base-to-head patch, including deleted/renamed paths, workflow files, secret content and every
+`CODER_PROTECTED_PATHS` glob. A failure emits no write. Terminal label removal and branch deletion
+recheck only the lease and request identity locally; branch deletion still requires the expected
+remote head. They do not revalidate a worktree or diff that may already have been rejected. The C1b
+non-secret git author configuration stays in `Worktree` and is not duplicated by publication.
+
+Every action and response has a durable row in `coder_publications`, keyed by repository and an
+idempotency key containing job and head, stable across lease generations. A pending or uncertain operation is
+reconciled with a GitHub read before any retry. Push and deletion reconcile the branch head; pull
+request creation finds the deterministic branch's existing open PR and restores its local association;
+labels read current labels; comments carry a hidden response key and reconcile every result page. An
+exception after a write marks its outcome uncertain rather than authorizing a blind repeat.
+
+## Terminal reconciliation and explicit retry
+
+`LifecycleController` maps a merged PR to `done`; a closed-unmerged PR, closed issue or author
+cancellation maps to `cancelled`. Before terminal release it removes both lifecycle labels through
+the coder client and deletes the deterministic remote branch after reconciling its expected head. It
+then releases the lease and worker slot, closes the job cursor, retains all
+execution diagnostics and records a deterministic worktree cleanup target. `CleanupScheduler` only
+schedules the validated `worktree-root/job-ID` path outside the managed repository; it performs no
+inline deletion. An already terminal job produces no GitHub operation and cannot be assigned again.
+Closed issues are ignored by intake.
+
+A fresh trusted `openronin:do-it` label event on a terminal issue is an explicit author retry.
+`Store::retryIntake()` creates a new event identity and job while retaining the old terminal job and
+its processed keys. Reusing an older event key creates nothing. Polling itself never revives a
+processed key or starts a worker. The default repository allowlist remains empty.
