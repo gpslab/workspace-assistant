@@ -39,8 +39,8 @@ final class StoreTest extends TestCase
         self::assertFileExists($this->dir.'/state.sqlite');
         self::assertFileExists($this->dir.'/coder.sqlite');
         self::assertSame($this->dir.'/coder.sqlite', $other->path());
-        self::assertSame(5, $other->schemaVersion());
-        self::assertSame([1, 2, 3, 4, 5], $other->migrationVersions());
+        self::assertSame(6, $other->schemaVersion());
+        self::assertSame([1, 2, 3, 4, 5, 6], $other->migrationVersions());
         self::assertSame(
             ['journal_mode' => 'wal', 'busy_timeout' => 4321, 'foreign_keys' => 1],
             $other->connectionSettings()
@@ -56,7 +56,7 @@ final class StoreTest extends TestCase
     {
         $this->store->enqueue('example/repo', 'coder/one');
         $this->store->reconnect();
-        self::assertSame([1, 2, 3, 4, 5], $this->store->migrationVersions());
+        self::assertSame([1, 2, 3, 4, 5, 6], $this->store->migrationVersions());
         self::assertCount(1, $this->store->jobs());
 
         $this->store->disconnect();
@@ -68,11 +68,13 @@ final class StoreTest extends TestCase
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN cursor_closed_at');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN cleanup_scheduled_at');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN cleanup_path');
+        $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN controller_worker_id');
+        $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN controller_lease_token');
         $pdo->exec('DELETE FROM coder_schema_migrations WHERE version >= 2');
         $pdo = null;
 
         $upgraded = new Store($this->dir);
-        self::assertSame([1, 2, 3, 4, 5], $upgraded->migrationVersions());
+        self::assertSame([1, 2, 3, 4, 5, 6], $upgraded->migrationVersions());
         $index = $upgraded->connectionSettings();
         self::assertSame('wal', $index['journal_mode']);
         $pdo = new \PDO('sqlite:'.$this->dir.'/coder.sqlite');
@@ -99,7 +101,7 @@ final class StoreTest extends TestCase
 
         try {
             $results = $this->concurrently([$open, $open]);
-            self::assertSame([5, 5], array_column($results, 'version'));
+            self::assertSame([6, 6], array_column($results, 'version'));
             self::assertSame(['wal', 'wal'], array_column(array_column($results, 'settings'), 'journal_mode'));
             self::assertSame([2345, 2345], array_column(array_column($results, 'settings'), 'busy_timeout'));
 
@@ -206,6 +208,26 @@ final class StoreTest extends TestCase
         self::assertSame(105, $this->job($id)['heartbeat_at']);
         self::assertSame(135, $this->job($id)['lease_expires_at']);
         self::assertFalse($this->store->heartbeat($id, 1, $lease['lease_token'], 30, 135));
+    }
+
+    public function testControllerOwnershipSurvivesExpiryAndRequiresExactIdentity(): void
+    {
+        $this->store->registerWorker(1);
+        $id = $this->store->enqueue('example/repo', 'coder/controller-lease');
+        $lease = $this->store->assign(1, 20, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->updateContext($id, 1, $lease['lease_token'], currentHead: 'head', now: 101));
+        self::assertTrue($this->store->transition($id, Store::WAITING_CI_REVIEW, 1, $lease['lease_token'], 102));
+
+        self::assertSame([$id], $this->store->reconcileExpiredLeases(120));
+        self::assertSame(Store::RECONCILING, $this->job($id)['state']);
+        self::assertNull($this->job($id)['worker_id']);
+        self::assertArrayNotHasKey('controller_lease_token', $this->job($id));
+        self::assertFalse($this->store->requestCancellation($id, 2, $lease['lease_token'], 'wrong worker', 121));
+        self::assertFalse($this->store->requestCancellation($id, 1, 'wrong-token', 'wrong token', 121));
+        self::assertTrue($this->store->requestCancellation($id, 1, $lease['lease_token'], 'author', 121));
+        self::assertTrue($this->store->terminate($id, 1, $lease['lease_token'], Store::CANCELLED, 'author', 122));
+        self::assertSame(Store::CANCELLED, $this->job($id)['state']);
     }
 
     public function testExpiredLeaseRejectsCompletionFailureAndTransitionBeforeReconciliation(): void

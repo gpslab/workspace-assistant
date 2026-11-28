@@ -67,6 +67,46 @@ final class LifecycleControllerTest extends PublicationTestCase
         self::assertSame($calls, count($this->transport->calls), 'Terminal polling emits no new GitHub work.');
     }
 
+    /** @return iterable<string, array{string,string,bool}> */
+    public static function expiredTerminalStates(): iterable
+    {
+        foreach ([false, true] as $reconciled) {
+            $suffix = $reconciled ? ' after expiry reconciliation' : ' after expiry';
+            yield 'merged pull request'.$suffix => ['merged', Store::DONE, $reconciled];
+            yield 'closed pull request'.$suffix => ['pr_closed', Store::CANCELLED, $reconciled];
+            yield 'author cancellation'.$suffix => ['cancel', Store::CANCELLED, $reconciled];
+        }
+    }
+
+    #[DataProvider('expiredTerminalStates')]
+    public function testTerminalHandlingSurvivesWorkerLeaseExpiry(string $cause, string $expected, bool $reconciled): void
+    {
+        $request = $this->job();
+        $this->controller()->publish($request, 'Title', 'Body');
+        if ($cause !== 'cancel') {
+            $this->transport->pullRequests['acme/repo#70']['state'] = 'closed';
+            $this->transport->pullRequests['acme/repo#70']['merged'] = $cause === 'merged';
+        }
+        $this->now = 500;
+        if ($reconciled) {
+            self::assertSame([$request->jobId], $this->store->reconcileExpiredLeases($this->now));
+            self::assertSame(Store::RECONCILING, $this->store->job($request->jobId)['state'] ?? null);
+        }
+
+        $lifecycle = $this->lifecycle();
+        $state = $cause === 'cancel' ? $lifecycle->cancel($request) : $lifecycle->poll($request);
+
+        self::assertSame($expected, $state);
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame($expected, $job['state']);
+        self::assertNull($job['worker_id']);
+        self::assertNull($job['lease_expires_at']);
+        self::assertSame([], $this->transport->issues['acme/repo#7']['labels']);
+        self::assertArrayNotHasKey('acme/repo:'.$request->branch, $this->transport->branches);
+        self::assertNull($this->store->worker(1)['active_job_id'] ?? null);
+    }
+
     public function testExplicitRetryAfterClosedPullRequestPublishesANewHeadAndPullRequest(): void
     {
         $first = $this->job();

@@ -20,7 +20,8 @@ namespace GpsLab\WorkspaceAssistant\Coder;
  *
  * Any non-terminal job can be cancelled. A current lease holder can finish a job as done or failed.
  * Terminal jobs never return to the assignment queue. Expiry only moves a job to reconciling; an
- * explicit requeue() after reconciliation makes it assignable with a new lease generation.
+ * explicit requeue() after reconciliation makes it assignable with a new lease generation. Published
+ * jobs retain separate durable controller ownership for terminal GitHub reconciliation until requeue.
  */
 final class Store
 {
@@ -162,6 +163,10 @@ final class Store
             ALTER TABLE coder_jobs ADD COLUMN cursor_closed_at INTEGER;
             ALTER TABLE coder_jobs ADD COLUMN cleanup_scheduled_at INTEGER;
             ALTER TABLE coder_jobs ADD COLUMN cleanup_path TEXT;
+            SQL,
+        6 => <<<'SQL'
+            ALTER TABLE coder_jobs ADD COLUMN controller_worker_id INTEGER;
+            ALTER TABLE coder_jobs ADD COLUMN controller_lease_token TEXT;
             SQL,
     ];
 
@@ -499,7 +504,10 @@ final class Store
             }
             $stmt = $pdo->prepare(
                 <<<'SQL'
-                UPDATE coder_jobs SET state = :state, updated_at = :now
+                UPDATE coder_jobs
+                   SET state = :state, updated_at = :now,
+                       controller_worker_id = CASE WHEN :state = 'waiting_ci_review' THEN worker_id ELSE controller_worker_id END,
+                       controller_lease_token = CASE WHEN :state = 'waiting_ci_review' THEN lease_token ELSE controller_lease_token END
                  WHERE id = :job AND worker_id = :worker AND lease_token = :token
                    AND lease_expires_at > :now
                    AND state IN ('starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action')
@@ -515,7 +523,8 @@ final class Store
      * Reconcile every expired lease and return already reconciling jobs again until they reach a
      * final state. A worker that could not take the local lock therefore cannot strand a job forever.
      * Jobs stop being executable and workers become free, but expired jobs remain reconciling until
-     * requeue() explicitly authorizes another assignment.
+     * requeue() explicitly authorizes another assignment. Published jobs retain separate controller
+     * ownership so terminal GitHub reconciliation can finish before any requeue.
      *
      * @return list<int> job ids requiring reconciliation
      */
@@ -560,7 +569,8 @@ final class Store
         $now ??= time();
         $stmt = $this->connection()->prepare(
             <<<'SQL'
-            UPDATE coder_jobs SET state = 'queued', updated_at = :now
+            UPDATE coder_jobs
+               SET state = 'queued', controller_worker_id = NULL, controller_lease_token = NULL, updated_at = :now
              WHERE id = :job AND state = 'reconciling' AND worker_id IS NULL AND lease_token IS NULL
                AND cancellation_requested = 0
             SQL
@@ -624,6 +634,7 @@ final class Store
                 UPDATE coder_jobs
                    SET state = 'cancelled', cancellation_requested = 1, cancellation_requested_at = :now,
                        cancelled_at = :now, completed_at = :now, lease_token = NULL,
+                       controller_worker_id = NULL, controller_lease_token = NULL,
                        leased_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL, updated_at = :now,
                        diagnostics = :diagnostics
                  WHERE id = :job AND state NOT IN ('cancelled', 'failed', 'done')
@@ -831,10 +842,13 @@ final class Store
     ): array {
         $now ??= time();
         $cancellation = $terminalCleanup ? '' : ' AND cancellation_requested = 0';
+        $ownership = $terminalCleanup
+            ? ' AND ((worker_id = :worker AND lease_token = :token AND lease_expires_at > :now)
+                 OR (controller_worker_id = :worker AND controller_lease_token = :token))'
+            : ' AND worker_id = :worker AND lease_token = :token AND lease_expires_at > :now';
         $stmt = $this->connection()->prepare(
             "SELECT * FROM coder_jobs
-             WHERE id = :job AND worker_id = :worker AND lease_token = :token
-               AND current_head = :head AND lease_expires_at > :now{$cancellation}
+             WHERE id = :job AND current_head = :head{$ownership}{$cancellation}
                AND state IN ('starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action')"
         );
         $stmt->execute(['job' => $jobId, 'worker' => $workerId, 'token' => $leaseToken, 'head' => $expectedHead, 'now' => $now]);
@@ -879,7 +893,9 @@ final class Store
             UPDATE coder_jobs
                SET cancellation_requested = 1, cancellation_requested_at = :now, updated_at = :now,
                    diagnostics = json_set(diagnostics, '$.cancellation', json_object('reason', :reason, 'requested_at', :now))
-             WHERE id = :job AND worker_id = :worker AND lease_token = :token AND lease_expires_at > :now
+             WHERE id = :job
+               AND ((worker_id = :worker AND lease_token = :token AND lease_expires_at > :now)
+                    OR (controller_worker_id = :worker AND controller_lease_token = :token))
                AND state IN ('starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action')
             SQL
         );
@@ -908,10 +924,13 @@ final class Store
                 UPDATE coder_jobs
                    SET state = :state, diagnostics = :diagnostics, completed_at = :now, updated_at = :now,
                        cursor_closed_at = :now, worker_id = NULL, lease_token = NULL, leased_at = NULL, heartbeat_at = NULL,
+                       controller_worker_id = NULL, controller_lease_token = NULL,
                        lease_expires_at = NULL, cancelled_at = CASE WHEN :state = 'cancelled' THEN :now ELSE cancelled_at END,
                        cancellation_requested = CASE WHEN :state = 'cancelled' THEN 1 ELSE cancellation_requested END,
                        cancellation_requested_at = CASE WHEN :state = 'cancelled' THEN COALESCE(cancellation_requested_at, :now) ELSE cancellation_requested_at END
-                 WHERE id = :job AND worker_id = :worker AND lease_token = :token AND lease_expires_at > :now
+                 WHERE id = :job
+                   AND ((worker_id = :worker AND lease_token = :token AND lease_expires_at > :now)
+                        OR (controller_worker_id = :worker AND controller_lease_token = :token))
                    AND state IN ('starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action')
                 SQL
             );
@@ -1164,6 +1183,7 @@ final class Store
                 UPDATE coder_jobs
                    SET state = :state, last_error = :error, diagnostics = COALESCE(:diagnostics, diagnostics),
                        completed_at = :now, updated_at = :now, lease_token = NULL,
+                       controller_worker_id = NULL, controller_lease_token = NULL,
                        leased_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL
                  WHERE id = :job AND worker_id = :worker AND lease_token = :token
                    AND lease_expires_at > :now
@@ -1252,7 +1272,7 @@ final class Store
      */
     private static function jobRow(array $row): array
     {
-        foreach (['id', 'issue_number', 'pull_request_number', 'worker_id', 'leased_at', 'heartbeat_at', 'lease_expires_at', 'cancellation_requested_at', 'cancelled_at', 'completed_at', 'cursor_closed_at', 'cleanup_scheduled_at'] as $key) {
+        foreach (['id', 'issue_number', 'pull_request_number', 'worker_id', 'controller_worker_id', 'leased_at', 'heartbeat_at', 'lease_expires_at', 'cancellation_requested_at', 'cancelled_at', 'completed_at', 'cursor_closed_at', 'cleanup_scheduled_at'] as $key) {
             $row[$key] = $row[$key] === null ? null : (int) $row[$key];
         }
         foreach (['lease_generation', 'retry_count', 'dispute_count', 'created_at', 'updated_at'] as $key) {
@@ -1261,7 +1281,7 @@ final class Store
         $row['cancellation_requested'] = (int) $row['cancellation_requested'] === 1;
         $diagnostics = json_decode((string) $row['diagnostics'], true, 512, JSON_THROW_ON_ERROR);
         $row['diagnostics'] = is_array($diagnostics) ? $diagnostics : [];
-        unset($row['lease_token']);
+        unset($row['lease_token'], $row['controller_lease_token']);
 
         return $row;
     }
