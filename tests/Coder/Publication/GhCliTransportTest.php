@@ -1,0 +1,170 @@
+<?php
+
+declare(strict_types=1);
+
+namespace GpsLab\WorkspaceAssistant\Tests\Coder\Publication;
+
+use GpsLab\WorkspaceAssistant\Coder\Github\GhCliTransport;
+use GpsLab\WorkspaceAssistant\Coder\Github\StaticCredentialProvider;
+use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\TestCase;
+
+#[CoversClass(GhCliTransport::class)]
+final class GhCliTransportTest extends TestCase
+{
+    private const string BRANCH = 'coder/job-1';
+
+    private string $root;
+    private string $worktree;
+    private string $head;
+
+    protected function setUp(): void
+    {
+        $this->root = sys_get_temp_dir().'/coder-gh-transport-'.uniqid('', true);
+        $this->worktree = $this->root.'/worktree';
+        mkdir($this->worktree, 0700, true);
+        $this->git($this->worktree, ['init', '-q', '-b', 'master']);
+        $this->git($this->worktree, ['config', 'user.name', 'Fixture']);
+        $this->git($this->worktree, ['config', 'user.email', 'fixture@example.test']);
+        file_put_contents($this->worktree.'/change.txt', "change\n");
+        $this->git($this->worktree, ['add', '-A']);
+        $this->git($this->worktree, ['commit', '-q', '-m', 'Coder change']);
+        $this->head = $this->git($this->worktree, ['rev-parse', 'HEAD']);
+    }
+
+    protected function tearDown(): void
+    {
+        exec('rm -rf '.escapeshellarg($this->root));
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function origins(): iterable
+    {
+        yield 'wrong local origin' => ['local'];
+        yield 'SSH origin' => ['ssh'];
+    }
+
+    #[DataProvider('origins')]
+    public function testPushUsesValidatedRepositoryInsteadOfOrigin(string $origin): void
+    {
+        $right = $this->bareRepository('right');
+        $wrong = $this->bareRepository('wrong');
+        $this->git($this->worktree, ['remote', 'add', 'origin', $origin === 'local' ? $wrong : 'git@github.com:acme/wrong.git']);
+
+        $this->transport()->call('push', 'acme/right', [
+            'branch' => self::BRANCH, 'worktree' => $this->worktree, 'head' => $this->head,
+        ], $this->pushEnvironment($right), 30);
+
+        self::assertSame($this->head, $this->remoteHead($right));
+        self::assertSame('', $this->remoteHead($wrong), 'The configured origin must receive no ref.');
+    }
+
+    public function testDeleteUsesAtomicExpectedHeadLease(): void
+    {
+        $right = $this->bareRepository('right');
+        $this->git($this->worktree, ['push', '-q', $right, $this->head.':refs/heads/'.self::BRANCH]);
+        file_put_contents($this->worktree.'/change.txt', "concurrent change\n");
+        $this->git($this->worktree, ['add', '-A']);
+        $this->git($this->worktree, ['commit', '-q', '-m', 'Concurrent change']);
+        $concurrentHead = $this->git($this->worktree, ['rev-parse', 'HEAD']);
+        $this->git($this->worktree, ['push', '-q', $right, $concurrentHead.':refs/heads/'.self::BRANCH]);
+        $transport = $this->transport();
+
+        try {
+            $transport->call('delete_branch', 'acme/right', [
+                'branch' => self::BRANCH, 'head' => $this->head,
+            ], $this->pushEnvironment($right), 30);
+            self::fail('The stale expected head must reject remote deletion.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('delete_branch failed', $e->getMessage());
+        }
+        self::assertSame($concurrentHead, $this->remoteHead($right));
+
+        $transport->call('delete_branch', 'acme/right', [
+            'branch' => self::BRANCH, 'head' => $concurrentHead,
+        ], $this->pushEnvironment($right), 30);
+
+        self::assertSame('', $this->remoteHead($right));
+    }
+
+    public function testCommentsFlattenEveryPaginatedPage(): void
+    {
+        mkdir($this->root.'/bin', 0700, true);
+        $script = <<<'PHP'
+            #!/usr/bin/env php
+            <?php
+            file_put_contents((string) getenv('GH_TEST_ARGUMENTS'), implode("\n", array_slice($argv, 1)));
+            $older = [];
+            for ($id = 1; $id <= 100; ++$id) {
+                $older[] = ['id' => $id, 'body' => 'Older comment '.$id];
+            }
+            $pages = [$older, [['id' => 101, 'body' => '<!-- openronin:response:marker -->']]];
+            $paginated = in_array('--paginate', $argv, true) && in_array('--slurp', $argv, true);
+            echo json_encode($paginated ? $pages : $older, JSON_THROW_ON_ERROR);
+            PHP;
+        file_put_contents($this->root.'/bin/gh', $script);
+        chmod($this->root.'/bin/gh', 0700);
+        $environment = [
+            'PATH' => $this->root.'/bin:'.(string) getenv('PATH'),
+            'GH_TOKEN' => 'coder-token',
+            'GH_CONFIG_DIR' => $this->root.'/gh-config',
+            'GH_TEST_ARGUMENTS' => $this->root.'/gh-arguments',
+        ];
+
+        $comments = $this->transport()->call('comments', 'acme/right', ['number' => 7], $environment, 30);
+
+        self::assertCount(101, $comments);
+        self::assertSame('<!-- openronin:response:marker -->', $comments[100]['body']);
+        $arguments = (string) file_get_contents($this->root.'/gh-arguments');
+        self::assertStringContainsString("--paginate\n--slurp\n", $arguments);
+        self::assertStringContainsString('comments?per_page=100', $arguments);
+    }
+
+    private function transport(): GhCliTransport
+    {
+        return new GhCliTransport($this->worktree);
+    }
+
+    private function bareRepository(string $name): string
+    {
+        $path = $this->root.'/'.$name.'.git';
+        $this->git($this->root, ['init', '--bare', '-q', $path]);
+
+        return $path;
+    }
+
+    /** @return array<string, string> */
+    private function pushEnvironment(string $right): array
+    {
+        $provider = new StaticCredentialProvider('coder', 'coder-token', $this->root.'/gh-config', ['repo'], true);
+        $environment = $provider->pushEnvironment('acme/right');
+        $environment['GIT_CONFIG_COUNT'] = '4';
+        $environment['GIT_CONFIG_KEY_3'] = 'url.'.$right.'.insteadOf';
+        $environment['GIT_CONFIG_VALUE_3'] = 'https://github.com/acme/right.git';
+
+        return $environment;
+    }
+
+    private function remoteHead(string $repository): string
+    {
+        return $this->git($this->root, [
+            '--git-dir', $repository, 'for-each-ref', '--format=%(objectname)', 'refs/heads/'.self::BRANCH,
+        ]);
+    }
+
+    /** @param list<string> $args */
+    private function git(string $cwd, array $args): string
+    {
+        $process = proc_open(['git', ...$args], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $cwd);
+        self::assertIsResource($process);
+        $stdout = stream_get_contents($pipes[1]);
+        $stderr = stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        $exit = proc_close($process);
+        self::assertSame(0, $exit, trim((string) $stderr));
+
+        return trim((string) $stdout);
+    }
+}

@@ -20,6 +20,7 @@ final readonly class GhCliTransport implements GithubTransport
         $branch = (string) ($parameters['branch'] ?? '');
         $number = (int) ($parameters['number'] ?? 0);
         $path = implode('/', array_map('rawurlencode', explode('/', $branch)));
+        $url = 'https://github.com/'.$repo.'.git';
         $cwd = $this->workingDirectory;
         $argv = match ($action) {
             'self' => ['gh', 'api', 'user'],
@@ -28,15 +29,15 @@ final readonly class GhCliTransport implements GithubTransport
             'branch' => ['gh', 'api', "repos/{$repo}/git/ref/heads/{$path}"],
             'find_pr' => ['gh', 'api', "repos/{$repo}/pulls?state=all&head=".rawurlencode(explode('/', $repo)[0].':'.$branch).'&per_page=100'],
             'pr' => ['gh', 'api', "repos/{$repo}/pulls/{$number}"],
-            'comments' => ['gh', 'api', "repos/{$repo}/issues/{$number}/comments?per_page=100"],
-            'delete_branch' => ['gh', 'api', '-X', 'DELETE', "repos/{$repo}/git/refs/heads/{$path}"],
+            'comments' => ['gh', 'api', '--paginate', '--slurp', "repos/{$repo}/issues/{$number}/comments?per_page=100"],
+            'delete_branch' => ['git', 'push', '--force-with-lease=refs/heads/'.$branch.':'.(string) $parameters['head'], '--delete', $url, 'refs/heads/'.$branch],
             'create_pr' => ['gh', 'api', '-X', 'POST', "repos/{$repo}/pulls", '-f', 'title='.(string) $parameters['title'], '-f', 'body='.(string) $parameters['body'], '-f', 'head='.$branch, '-f', 'base='.(string) $parameters['base'], '-F', 'draft=true'],
             'update_pr' => ['gh', 'api', '-X', 'PATCH', "repos/{$repo}/pulls/{$number}", '-f', 'title='.(string) $parameters['title'], '-f', 'body='.(string) $parameters['body']],
             'ready' => ['gh', 'pr', 'ready', (string) $number, '--repo', $repo],
             'add_label' => ['gh', 'api', '-X', 'POST', "repos/{$repo}/issues/{$number}/labels", '-f', 'labels[]='.(string) $parameters['label']],
             'remove_label' => ['gh', 'api', '-X', 'DELETE', "repos/{$repo}/issues/{$number}/labels/".rawurlencode((string) $parameters['label'])],
             'comment' => ['gh', 'api', '-X', 'POST', "repos/{$repo}/issues/{$number}/comments", '-f', 'body='.(string) $parameters['body']],
-            'push' => ['git', 'push', 'origin', (string) $parameters['head'].':refs/heads/'.$branch],
+            'push' => ['git', 'push', $url, (string) $parameters['head'].':refs/heads/'.$branch],
             default => throw new \InvalidArgumentException("Unknown GitHub transport action '{$action}'."),
         };
         if ($action === 'push') {
@@ -59,6 +60,23 @@ final readonly class GhCliTransport implements GithubTransport
         $decoded = json_decode($result['stdout'], true);
         if (!is_array($decoded)) {
             throw new \RuntimeException('GitHub '.$action.' returned an invalid JSON response.');
+        }
+
+        if ($action === 'comments') {
+            $comments = [];
+            foreach ($decoded as $page) {
+                if (!is_array($page)) {
+                    throw new \RuntimeException('GitHub comments returned an invalid page.');
+                }
+                foreach ($page as $comment) {
+                    if (!is_array($comment)) {
+                        throw new \RuntimeException('GitHub comments returned an invalid comment.');
+                    }
+                    $comments[] = $comment;
+                }
+            }
+
+            return $comments;
         }
 
         return $decoded;

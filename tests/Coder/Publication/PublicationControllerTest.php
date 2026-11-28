@@ -142,6 +142,26 @@ final class PublicationControllerTest extends PublicationTestCase
         }
     }
 
+    public function testHeadChangeBetweenReconciliationAndDeletionIsRejectedAtomically(): void
+    {
+        $request = $this->job();
+        $this->transport->branches['acme/repo:'.$request->branch] = $request->head;
+        $concurrentHead = str_repeat('b', 40);
+        $this->transport->headBeforeDelete = $concurrentHead;
+
+        try {
+            $this->controller()->deleteBranch($request);
+            self::fail('A concurrent remote head change must reject deletion.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('reconciliation', $e->getMessage());
+        }
+
+        self::assertSame($concurrentHead, $this->transport->branches['acme/repo:'.$request->branch]);
+        self::assertCount(1, $this->transport->writes('delete_branch'));
+        $key = 'coder-publication:'.$request->jobId.':'.$request->head.':delete-branch';
+        self::assertSame('uncertain', $this->store->publication('acme/repo', $key)['state'] ?? null);
+    }
+
     public function testStaleStoredHeadRejectsAllWrites(): void
     {
         $request = $this->job();
@@ -225,6 +245,29 @@ final class PublicationControllerTest extends PublicationTestCase
         foreach ($this->transport->writes() as $call) {
             self::assertSame('coder', $call['actor']);
         }
+    }
+
+    public function testCommentRetryFindsMarkerBehindOneHundredOlderComments(): void
+    {
+        $request = $this->job();
+        $this->transport->crashAfter = 'comment';
+        $controller = $this->controller();
+        try {
+            $controller->publish($request, 'Title', 'Body');
+            self::fail('The injected comment crash must surface as an uncertain outcome.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('reconciliation', $e->getMessage());
+        }
+        $older = [];
+        for ($id = 1; $id <= 100; ++$id) {
+            $older[] = ['id' => $id, 'body' => 'Older comment '.$id];
+        }
+        $this->transport->comments['acme/repo#7'] = [...$older, ...$this->transport->comments['acme/repo#7']];
+
+        $controller->publish($request, 'Title', 'Body');
+
+        self::assertCount(101, $this->transport->comments['acme/repo#7']);
+        self::assertCount(1, $this->transport->writes('comment'));
     }
 
     public function testWorkerHasNoGithubWriteClientOrPublicationMethod(): void

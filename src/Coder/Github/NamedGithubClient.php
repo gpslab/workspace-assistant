@@ -101,7 +101,7 @@ final class NamedGithubClient implements GithubClient
 
     public function deleteBranch(string $repository, string $branch, string $expectedHead): void
     {
-        $this->call('delete_branch', $repository, ['branch' => $branch, 'head' => $expectedHead]);
+        $this->call('delete_branch', $repository, ['branch' => $branch, 'head' => $expectedHead], true);
     }
 
     public function createDraftPullRequest(string $repository, string $branch, string $base, string $title, string $body): array
@@ -159,7 +159,7 @@ final class NamedGithubClient implements GithubClient
             $action,
             $repository,
             $parameters,
-            $push ? $this->credentials->pushEnvironment() : $this->credentials->apiEnvironment(),
+            $push ? $this->credentials->pushEnvironment($repository) : $this->credentials->apiEnvironment(),
             $this->timeoutSeconds,
         );
     }

@@ -57,9 +57,9 @@ Numbered migrations run in ascending order inside an immediate transaction and a
 `coder_schema_migrations`. Opening an up-to-date store is safe. Jobs and workers are collections with
 stable integer ids. Job rows retain repository, issue and pull-request numbers, branch, worktree,
 session id, current head, diagnostics, progress, errors, retry/dispute counters, cancellation and
-lease history. The generic `job()`/`jobs()` read model omits the lease token; only `assign()` returns
-a newly issued token to its owner. Processed intake keys are unique per repository; retry and dispute
-records are separate rows and never implicitly change job state.
+lease history. The generic `job()`/`jobs()` read model omits worker and controller lease tokens; only
+`assign()` returns a newly issued worker token to its owner. Processed intake keys are unique per
+repository; retry and dispute records are separate rows and never implicitly change job state.
 
 ## Lifecycle and leases
 
@@ -80,8 +80,12 @@ The durable states are `queued`, `starting`, `running`, `reconciling`, `waiting_
 Heartbeats, context updates, transitions and completion require the matching worker id and lease
 token and reject an expired lease. Expiry is handled by `reconcileExpiredLeases()`, which releases
 worker capacity and leaves the job in `reconciling`. Only explicit `requeue()` permits a new
-assignment; it receives a new token and an incremented lease generation. Terminal states never
-return to assignment.
+assignment; it receives a new token and an incremented lease generation. Entering
+`waiting_ci_review` also records separate durable controller ownership. Terminal label cleanup,
+branch deletion, author cancellation and terminal release accept that exact controller identity after
+worker-lease expiry and expiry reconciliation; `requeue()` clears it before a new assignment.
+Pre-publication cancellation still requires the live worker lease. Terminal states never return to
+assignment.
 
 A worker's local commit is not `done`. The worker persists a `PublicationRequest`, moves to
 `awaiting_action` and returns the worker id, lease generation and lease token only in the in-memory
@@ -97,9 +101,11 @@ path. Existing epic operations likewise retain their reviewer identity.
 
 `Coder\Github\IdentityRouter` names two clients: reviewer and coder. Branch push/delete, draft pull
 request find/create/update, `ready_for_review`, `openronin:do-it` / `openronin:in-progress` changes
-and coder comments always select the coder. Reviewer actions always select the reviewer. The push
-uses the coder's own git credential, not just the API token. Coder comments begin with the
-compatibility marker `<!-- openronin:bot -->`.
+and coder comments always select the coder. Reviewer actions always select the reviewer. Git push and
+branch deletion use an explicit HTTPS URL built from the validated repository, never the worktree
+`origin`. The coder's git credential is scoped to that exact URL and stored credential helpers are
+disabled. Branch deletion uses `git push --force-with-lease` with the expected remote head. Coder
+comments begin with the compatibility marker `<!-- openronin:bot -->`.
 
 Each `NamedGithubClient` has its own expected login, credential provider and `selfLogin` cache.
 `GhCliTransport` supplies `GH_TOKEN` and `GH_CONFIG_DIR` only in the child-process environment; no
@@ -122,8 +128,8 @@ Every action and response has a durable row in `coder_publications`, keyed by re
 idempotency key containing job and head, stable across lease generations. A pending or uncertain operation is
 reconciled with a GitHub read before any retry. Push and deletion reconcile the branch head; pull
 request creation finds the deterministic branch's existing open PR and restores its local association;
-labels read current labels; comments carry a hidden response key. An exception after a write marks
-its outcome uncertain rather than authorizing a blind repeat.
+labels read current labels; comments carry a hidden response key and reconcile every result page. An
+exception after a write marks its outcome uncertain rather than authorizing a blind repeat.
 
 ## Terminal reconciliation and explicit retry
 

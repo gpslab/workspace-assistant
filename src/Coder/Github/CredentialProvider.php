@@ -11,6 +11,6 @@ interface CredentialProvider
     /** @return array<string, string> child-process environment, never a global environment mutation */
     public function apiEnvironment(): array;
 
-    /** @return array<string, string> the git push identity, independently explicit from the API identity */
-    public function pushEnvironment(): array;
+    /** @return array<string, string> the repository-scoped git push identity, independently explicit from the API identity */
+    public function pushEnvironment(string $repository): array;
 }

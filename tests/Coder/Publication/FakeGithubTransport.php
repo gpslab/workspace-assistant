@@ -26,17 +26,20 @@ final class FakeGithubTransport implements GithubTransport
     public ?string $crashBefore = null;
     public ?string $crashAfter = null;
     public bool $staleCreatedTitle = false;
+    public ?string $headBeforeDelete = null;
     private int $nextPr = 70;
 
     public function call(string $action, string $repository, array $parameters, array $environment, int $timeoutSeconds): array
     {
         $token = $environment['GH_TOKEN'] ?? '';
         $actor = $this->actors[$token] ?? 'unknown';
-        $push = $action === 'push';
+        $push = in_array($action, ['push', 'delete_branch'], true);
         if ($push) {
             $expected = 'AUTHORIZATION: basic '.base64_encode('x-access-token:'.$token);
-            if (($environment['GIT_CONFIG_VALUE_0'] ?? '') !== $expected) {
-                throw new \RuntimeException('The fake push did not use the coder push credential.');
+            if (($environment['GIT_CONFIG_VALUE_1'] ?? '') !== $expected
+                || ($environment['GIT_CONFIG_KEY_1'] ?? '') !== 'http.https://github.com/'.$repository.'.git.extraheader'
+                || ($environment['GIT_CONFIG_VALUE_0'] ?? null) !== '') {
+                throw new \RuntimeException('The fake git operation did not use a repository-scoped coder credential.');
             }
         }
         $this->calls[] = ['actor' => $actor, 'action' => $action, 'repository' => $repository, 'parameters' => $parameters, 'push' => $push];
@@ -87,7 +90,16 @@ final class FakeGithubTransport implements GithubTransport
 
                 return [];
             case 'delete_branch':
-                unset($this->branches[$repository.':'.$branch]);
+                $key = $repository.':'.$branch;
+                if ($this->headBeforeDelete !== null) {
+                    $this->branches[$key] = $this->headBeforeDelete;
+                    $this->headBeforeDelete = null;
+                }
+                $current = $this->branches[$key] ?? null;
+                if ($current !== null && !hash_equals(strtolower((string) $parameters['head']), strtolower($current))) {
+                    throw new \RuntimeException('The remote branch head changed before guarded deletion.');
+                }
+                unset($this->branches[$key]);
 
                 return [];
             case 'create_pr':

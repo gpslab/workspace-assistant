@@ -37,14 +37,25 @@ final readonly class StaticCredentialProvider implements CredentialProvider
         ];
     }
 
-    public function pushEnvironment(): array
+    public function pushEnvironment(string $repository): array
     {
+        if (preg_match('~^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$~', $repository) !== 1) {
+            throw new \InvalidArgumentException("Invalid GitHub repository '{$repository}'.");
+        }
+        $url = 'https://github.com/'.$repository.'.git';
+
         return $this->apiEnvironment() + [
             'GIT_ASKPASS' => '/bin/false',
             'SSH_ASKPASS' => '/bin/false',
-            'GIT_CONFIG_COUNT' => '1',
-            'GIT_CONFIG_KEY_0' => 'http.https://github.com/.extraheader',
-            'GIT_CONFIG_VALUE_0' => 'AUTHORIZATION: basic '.base64_encode('x-access-token:'.$this->token),
+            'GIT_CONFIG_GLOBAL' => '/dev/null',
+            'GIT_CONFIG_SYSTEM' => '/dev/null',
+            'GIT_CONFIG_COUNT' => '3',
+            'GIT_CONFIG_KEY_0' => 'credential.helper',
+            'GIT_CONFIG_VALUE_0' => '',
+            'GIT_CONFIG_KEY_1' => 'http.'.$url.'.extraheader',
+            'GIT_CONFIG_VALUE_1' => 'AUTHORIZATION: basic '.base64_encode('x-access-token:'.$this->token),
+            'GIT_CONFIG_KEY_2' => 'core.askPass',
+            'GIT_CONFIG_VALUE_2' => '/bin/false',
         ];
     }
 }
