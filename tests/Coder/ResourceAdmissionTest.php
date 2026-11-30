@@ -22,6 +22,45 @@ final class ResourceAdmissionTest extends TestCase
     private const int GB = 1024 * 1024 * 1024;
     private const int MB = 1024 * 1024;
 
+    /** @var array<string, string> */
+    private array $originalEnvironment = [];
+    /** @var array<string, mixed> */
+    private array $originalEnviron = [];
+    /** @var array<string, mixed> */
+    private array $originalServer = [];
+
+    protected function setUp(): void
+    {
+        $this->originalEnvironment = getenv();
+        $this->originalEnviron = $_ENV;
+        $this->originalServer = $_SERVER;
+    }
+
+    protected function tearDown(): void
+    {
+        $this->restoreEnvironment();
+    }
+
+    /**
+     * Constructing a Worker runs prepareTmpDir() and ExecutionEnvironment::apply(), which mutate the
+     * process-wide environment (putenv, plus TMPDIR in $_ENV and $_SERVER). Restore every mutation so
+     * no later test in the same PHPUnit process inherits a stale/deleted TMPDIR or the sanitized git
+     * configuration.
+     */
+    private function restoreEnvironment(): void
+    {
+        /** @var array<string, string> $current */
+        $current = getenv();
+        foreach (array_diff_key($current, $this->originalEnvironment) as $name => $value) {
+            putenv($name);
+        }
+        foreach ($this->originalEnvironment as $name => $value) {
+            putenv($name.'='.$value);
+        }
+        $_ENV = $this->originalEnviron;
+        $_SERVER = $this->originalServer;
+    }
+
     public function testAdmitsWhenEveryBudgetAndHeadroomIsSatisfied(): void
     {
         $admission = new ResourceAdmission(
@@ -165,6 +204,38 @@ final class ResourceAdmissionTest extends TestCase
             $store->disconnect();
             exec('rm -rf '.escapeshellarg($root));
         }
+    }
+
+    public function testWorkerConstructionRestoresTheProcessEnvironment(): void
+    {
+        $originalTmp = getenv('TMPDIR');
+        $originalGitConfigCount = getenv('GIT_CONFIG_COUNT');
+
+        $root = sys_get_temp_dir().'/coder-env-restore-'.uniqid('', true);
+        $stateDir = $root.'/state';
+        $worktreeDir = $root.'/worktrees';
+        mkdir($worktreeDir, 0700, true);
+        $store = new Store($stateDir);
+        $tmpDir = $root.'/coder-tmp';
+        $config = new Config($root.'/repository', $stateDir, $worktreeDir, 'Fixture', 'fixture@example.test', tmpDir: $tmpDir);
+        try {
+            $worker = new Worker(
+                $config,
+                $store,
+                fn (string $worktree): AgentRunner => throw new \RuntimeException('The environment-restore fixture must never run an engine.'),
+            );
+            // Positive controls: prepareTmpDir() exports the configured TMPDIR and
+            // ExecutionEnvironment::apply() sanitizes the git configuration.
+            self::assertSame($tmpDir, getenv('TMPDIR'));
+            self::assertSame('2', getenv('GIT_CONFIG_COUNT'));
+        } finally {
+            $this->restoreEnvironment();
+        }
+
+        self::assertSame($originalTmp, getenv('TMPDIR'), 'TMPDIR must be restored after Worker construction.');
+        self::assertSame($this->originalEnviron, $_ENV, '$_ENV must be restored after Worker construction.');
+        self::assertSame($this->originalServer, $_SERVER, '$_SERVER must be restored after Worker construction.');
+        self::assertSame($originalGitConfigCount, getenv('GIT_CONFIG_COUNT'), 'The sanitized git configuration must not leak into later tests.');
     }
 
     public function testBudgetRejectsHeadroomFractionOutsideZeroAndOne(): void
