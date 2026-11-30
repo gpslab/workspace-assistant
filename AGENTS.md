@@ -41,7 +41,13 @@ together.
 
 ### MUST
 - Target PHP **>=8.4**: no API or syntax newer than 8.4.
-- Before committing: green `composer cs:check`, `composer stan`, `composer test`.
+- Before committing: green `composer cs:check` and `composer stan`, plus the tests that cover the
+  changed code (`vendor/bin/phpunit tests/SomeTest.php` or a directory such as `tests/Coder`).
+  Do not run the full `composer test` suite in an agent run: it takes ten minutes or more and CI
+  runs it on every PR. Never re-run the full suite to tell your failures from pre-existing ones.
+  Tests that fail only because of the runner environment (provider variables such as
+  `ANTHROPIC_BASE_URL`, a relocated `TMPDIR`) are not yours: do not chase them, mention them in the
+  PR summary instead.
 - **Code, comments and documentation are written in English.** The project is published as the
   open-source package `gpslab/workspace-assistant` (MIT). New and changed text is English right away.
 - Call the repository the bot manages the **managed repository** (not "workspace", "target repo");
