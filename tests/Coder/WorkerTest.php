@@ -495,6 +495,48 @@ final class WorkerTest extends TestCase
         self::assertArrayHasKey('reconciliation_error', $job['diagnostics']['cancellation']);
     }
 
+    public function testFailedRunSchedulesWorktreeCleanup(): void
+    {
+        $id = $this->enqueue();
+
+        $result = $this->worker(mode: 'skip_checks')->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertNotNull($job['cleanup_scheduled_at'] ?? null, 'A failed run must schedule worktree cleanup.');
+        self::assertSame(realpath($this->worktreeDir).'/job-'.$id, $job['cleanup_path'] ?? null);
+    }
+
+    public function testCancelledJobSchedulesWorktreeCleanup(): void
+    {
+        $id = $this->enqueue();
+        mkdir($this->worktreeDir, 0700, true);
+
+        $result = $this->worker()->cancel($id, 'author');
+
+        self::assertSame(LocalResult::CANCELLED, $result->status);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertNotNull($job['cleanup_scheduled_at'] ?? null, 'A cancelled job must schedule worktree cleanup.');
+        self::assertSame(realpath($this->worktreeDir).'/job-'.$id, $job['cleanup_path'] ?? null);
+    }
+
+    public function testCleanupPathIsCanonicalizedWhenWorktreeDirContainsDotDot(): void
+    {
+        mkdir($this->worktreeDir, 0700, true);
+        $id = $this->enqueue();
+
+        $result = $this->worker(worktreeDir: $this->worktreeDir.'/../worktrees')->cancel($id, 'author');
+
+        self::assertSame(LocalResult::CANCELLED, $result->status);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertNotNull($job['cleanup_scheduled_at'] ?? null, 'A non-canonical worktree dir must still schedule cleanup.');
+        self::assertSame(realpath($this->worktreeDir).'/job-'.$id, $job['cleanup_path'] ?? null, 'The cleanup path must be canonicalized.');
+    }
+
     public function testActiveCancellationTerminatesEngineAndDescendantProcessGroup(): void
     {
         $id = $this->enqueue();
@@ -824,6 +866,27 @@ final class WorkerTest extends TestCase
         self::assertSame(Store::AWAITING_ACTION, $this->store->job($healthy)['state'] ?? null);
     }
 
+    public function testRecoverExpiredSchedulesCleanupOnReconciliationFailure(): void
+    {
+        $id = $this->enqueue();
+        $this->store->registerWorker(7, 100);
+        $lease = $this->store->assign(7, 10, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->updateContext($id, 7, $lease['lease_token'], diagnostics: [
+            'prompt' => 'Broken recovery', 'base_head' => 'not-a-commit', 'branch' => 'coder/job-'.$id,
+        ], now: 100));
+        $this->store->reconcileExpiredLeases(110);
+
+        $worker = $this->worker();
+        (new \ReflectionMethod($worker, 'recoverExpired'))->invoke($worker);
+
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state']);
+        self::assertNotNull($job['cleanup_scheduled_at'] ?? null, 'A reconciliation failure must schedule worktree cleanup.');
+        self::assertSame(realpath($this->worktreeDir).'/job-'.$id, $job['cleanup_path'] ?? null);
+    }
+
     private function startWorker(string $mode = 'write'): int
     {
         $pid = pcntl_fork();
@@ -902,21 +965,21 @@ final class WorkerTest extends TestCase
         return $this->store->enqueue('example/repo', 'fixture', diagnostics: ['prompt' => 'Implement the fixture']);
     }
 
-    private function worker(?Store $store = null, string $mode = 'write', int $leaseSeconds = 300): Worker
+    private function worker(?Store $store = null, string $mode = 'write', int $leaseSeconds = 300, ?string $worktreeDir = null): Worker
     {
         return new Worker(
-            $this->config($leaseSeconds),
+            $this->config($leaseSeconds, $worktreeDir),
             $store ?? $this->store,
             fn (string $worktree): FakeCoderRunner => new FakeCoderRunner($worktree, $this->stateDir, $this->logDir, $mode),
         );
     }
 
-    private function config(int $leaseSeconds = 300): Config
+    private function config(int $leaseSeconds = 300, ?string $worktreeDir = null): Config
     {
         return new Config(
             repository: $this->repository,
             stateDir: $this->stateDir,
-            worktreeDir: $this->worktreeDir,
+            worktreeDir: $worktreeDir ?? $this->worktreeDir,
             authorName: self::AUTHOR_NAME,
             authorEmail: self::AUTHOR_EMAIL,
             runTimeout: 30,

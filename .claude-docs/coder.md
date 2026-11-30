@@ -146,3 +146,66 @@ A fresh trusted `openronin:do-it` label event on a terminal issue is an explicit
 `Store::retryIntake()` creates a new event identity and job while retaining the old terminal job and
 its processed keys. Reusing an older event key creates nothing. Polling itself never revives a
 processed key or starts a worker. The default repository allowlist remains empty.
+
+## Resource admission and disk-backed TMPDIR
+
+`Coder\ResourceAdmission` is a preflight that runs before a new job is leased or started. It reads
+free RAM, the one-minute CPU load and free disk on the scratch directory through `SystemResources`
+(`LinuxSystemResources` reads `/proc/meminfo`, `sys_getloadavg()` and `disk_free_space()`), compares
+them against a `ResourceBudget` and returns an explicit, operator-visible refusal reason instead of
+starting the job when a rule is exhausted. The checks are: free RAM below the configured budget, free
+RAM below the OS-headroom floor, CPU load above the budget, free disk below the configured budget,
+free disk below the OS-headroom floor, and scratch-disk usage above the high-watermark. A refused job
+stays `queued`; the one-worker setting is a concurrency limit only and never substitutes for these
+budgets. `ResourceBudget::fromEnv()` reads `CODER_RESOURCE_*` (see `.env.dist`).
+
+`Coder\Config` carries a disk-backed `tmpDir` (`CODER_TMPDIR`, default next to the managed repository,
+never the possibly tmpfs `/tmp`). The worker creates it and exports it as `TMPDIR` before forking, so
+engine temp files and dependency caches land on the disk whose free space the admission preflight
+protects. `CODER_DIAGNOSTIC_RETENTION_SECONDS` bounds how long run diagnostics are kept.
+
+These components are not yet active in production: no entry point in `bin/` or `src/` constructs the
+`Worker` with an injected `ResourceAdmission`, calls `ResourceBudget::fromEnv()`, runs
+`CleanupJanitor`, or reads `Config::$retentionSeconds`. The `CODER_RESOURCE_*`, `CODER_TMPDIR` and
+`CODER_DIAGNOSTIC_RETENTION_SECONDS` settings therefore currently have no effect and are documented
+ahead of the standalone worker entry point (a later task) that will wire them. The admission check
+"runs before a new job is leased" only once that wiring exists, or when the `Worker` is constructed by
+hand with an injected admission.
+
+## Cleanup and diagnostic retention
+
+`Coder\CleanupJanitor` performs the safe terminal cleanup that `CleanupScheduler` only schedules. It
+deletes only the deterministic `worktree-root/job-ID` path of a terminal (`failed`, `cancelled` or
+`done`/merged) job after verifying that path is outside the managed repository, and never touches the
+managed repository or the retained execution diagnostics under `state/coder-runs`. The worker
+schedules cleanup for failed and locally cancelled jobs; `LifecycleController` schedules it for merged
+and controller-cancelled jobs. `Store::scheduleCleanup()` accepts the three terminal states,
+`pendingCleanups()` lists scheduled-but-unfinished cleanups and `completeCleanup()` records a finished
+one without touching the job's diagnostics. `removeExpiredDiagnostics()` removes only run directories
+older than the retention period, so required recent diagnostics are preserved.
+
+## Deployment templates
+
+`resources/deploy/` holds secret-free, disabled-by-default templates for the standalone coder lane.
+They describe template behavior only: the package never installs, enables, starts or measures a
+production service, and the templates contain no concrete host, OS user or credential — every value
+is a `__PLACEHOLDER__` a maintainer fills as an M1 operation.
+
+- `systemd/workspace-assistant-bot.service.dist` and
+  `systemd/workspace-assistant-coder.service.dist` are the Bot and coder execution service units.
+  They carry no `[Install]`/`WantedBy` section, so they are disabled by default. Enforceable
+  `CPUQuota=` and `MemoryMax=` limits live in the matching `*.service.d/10-resources.conf.dist`
+  drop-ins, never inline.
+- `env/reviewer.env.dist` is the manual review engine's per-run environment. It injects only the
+  `CODER_REVIEWER_GITHUB_TOKEN` credential and never the coder write credential.
+- `env/coder.env.dist` is the coder engine/worker environment. It names the C1d `CODER_GITHUB_LOGIN`
+  and the git author, but deliberately carries no GitHub write credential: local execution and local
+  commits only. Every GitHub write is owned by the controller through the named coder identity,
+  injected per child process, never via a mutable global `GH_TOKEN`/`GH_CONFIG_DIR`.
+
+`Coder\DeploymentTemplates` loads these templates and validates their invariants (no real secret, no
+global credential switching, reviewer/coder credential scope, disabled-by-default units, enforceable
+CPU/Memory drop-ins) without adding another provider, cache or startup-validation implementation. The
+three actors stay separate: the coder engine/worker (no write credential), the manual review engine
+(per-run reviewer credential only) and the controller (routes each action to the named reviewer or
+coder identity).

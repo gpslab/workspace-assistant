@@ -1,0 +1,7 @@
+# Enforceable resource limits drop-in — TEMPLATE.
+#
+# A maintainer fills the placeholders (M1 operation). The values below are systemd's own
+# enforceable CPUQuota and MemoryMax directives; they are never applied by the package.
+[Service]
+CPUQuota=__CPU_QUOTA_PERCENT__%
+MemoryMax=__MEMORY_MAX__

@@ -29,12 +29,17 @@ final readonly class Config
         public int $checkTimeout = 1200,
         public string $envFile = '',
         public array $providerEnv = [],
+        public string $tmpDir = '',
+        public int $retentionSeconds = 604800,
     ) {
         if ($runTimeout < 1 || $leaseSeconds < 1 || $checkTimeout < 1) {
             throw new \InvalidArgumentException('Coder timeouts and leases must be positive.');
         }
         if ($authorName === '' || $authorEmail === '') {
             throw new \InvalidArgumentException('CODER_GIT_USER_NAME and CODER_GIT_USER_EMAIL are required.');
+        }
+        if ($retentionSeconds < 1) {
+            throw new \InvalidArgumentException('The coder diagnostic retention must be positive.');
         }
     }
 
@@ -57,6 +62,8 @@ final readonly class Config
             checkTimeout: (int) $env->get('CODER_CHECK_TIMEOUT', '1200'),
             envFile: $baseDir.'/.env',
             providerEnv: $env->providerEnv(),
+            tmpDir: rtrim(BotConfig::resolvePath((string) $env->get('CODER_TMPDIR', dirname($repository).'/coder-tmp'), $baseDir), '/'),
+            retentionSeconds: max(1, (int) $env->get('CODER_DIAGNOSTIC_RETENTION_SECONDS', '604800')),
         );
     }
 
