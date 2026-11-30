@@ -36,8 +36,10 @@ final class Worker
         ?CleanupScheduler $cleanup = null,
     ) {
         // Worker is an explicitly invoked process, unlike the long-lived Bot that constructs runners.
-        ExecutionEnvironment::apply();
+        // Prepare the disk-backed TMPDIR first: ExecutionEnvironment::apply() derives the
+        // credential-free config directory from sys_get_temp_dir(), which reads (and caches) TMPDIR.
         $this->prepareTmpDir();
+        ExecutionEnvironment::apply();
         $this->runnerFactory = $runnerFactory ?? fn (string $worktree): AgentRunner => $this->claudeRunner($worktree);
         $this->worktrees = new Worktree($config->repository, $config->worktreeDir, $config->authorName, $config->authorEmail);
         $this->supervisor = $supervisor ?? new ProcessSupervisor();
@@ -49,6 +51,13 @@ final class Worker
     /** Recover expired local runs, then lease and execute at most one queued job. */
     public function runNext(): ?LocalResult
     {
+        // Recovery always runs first: it frees resources (it never starts a job), so resource
+        // admission must not block it. Orphaned processes are often what is exhausting the RAM and
+        // CPU the admission check is protecting, so refusing before recovery could refuse forever.
+        $this->recoverExpired();
+        if ($this->workerId === 0) {
+            $this->workerId = $this->store->registerWorker();
+        }
         // Resource admission is a preflight: a refused job never starts and stays queued. The
         // one-worker setting is a concurrency limit only, not a substitute for these budgets.
         $refusal = $this->admission?->admit();
@@ -56,10 +65,6 @@ final class Worker
             Log::line('warning: coder job admission refused: '.$refusal);
 
             return null;
-        }
-        $this->recoverExpired();
-        if ($this->workerId === 0) {
-            $this->workerId = $this->store->registerWorker();
         }
         $lease = $this->store->assign($this->workerId, $this->config->leaseSeconds);
         if ($lease === null) {
@@ -110,7 +115,7 @@ final class Worker
             // The terminal state is already durable; cleanup failure must not hide that outcome.
             $this->store->recordCancellationError($jobId, $e->getMessage());
         }
-        $this->scheduleCleanup($jobId, $this->config->worktreeDir.'/job-'.$jobId);
+        $this->scheduleCleanup($jobId, $this->worktreePath($jobId));
 
         return new LocalResult(
             LocalResult::CANCELLED, $jobId, (string) ($diagnostics['run_id'] ?? ''),
@@ -285,7 +290,7 @@ final class Worker
             }
             $diagnostics['error'] = $e->getMessage();
             if ($this->store->fail($jobId, $this->workerId, $lease['lease_token'], $e->getMessage(), $diagnostics)) {
-                $this->scheduleCleanup($jobId, $this->config->worktreeDir.'/job-'.$jobId);
+                $this->scheduleCleanup($jobId, $this->worktreePath($jobId));
 
                 return new LocalResult(LocalResult::FAILED, $jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
             }
@@ -312,7 +317,9 @@ final class Worker
                 }
                 $requeue = true;
             } catch (\Throwable $e) {
-                $this->store->failReconciliation($jobId, $e->getMessage());
+                if ($this->store->failReconciliation($jobId, $e->getMessage())) {
+                    $this->scheduleCleanup($jobId, $this->worktreePath($jobId));
+                }
             } finally {
                 flock($lock, LOCK_UN);
                 fclose($lock);
@@ -452,6 +459,14 @@ final class Worker
         putenv('TMPDIR='.$this->config->tmpDir);
         $_ENV['TMPDIR'] = $this->config->tmpDir;
         $_SERVER['TMPDIR'] = $this->config->tmpDir;
+    }
+
+    /** Deterministic, canonical worktree path that matches CleanupScheduler's realpath check. */
+    private function worktreePath(int $jobId): string
+    {
+        $root = realpath($this->config->worktreeDir);
+
+        return ($root === false ? $this->config->worktreeDir : $root).'/job-'.$jobId;
     }
 
     /** Best-effort: a cleanup scheduling failure must never hide the durable terminal outcome. */

@@ -495,6 +495,34 @@ final class WorkerTest extends TestCase
         self::assertArrayHasKey('reconciliation_error', $job['diagnostics']['cancellation']);
     }
 
+    public function testFailedRunSchedulesWorktreeCleanup(): void
+    {
+        $id = $this->enqueue();
+
+        $result = $this->worker(mode: 'skip_checks')->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertNotNull($job['cleanup_scheduled_at'] ?? null, 'A failed run must schedule worktree cleanup.');
+        self::assertSame(realpath($this->worktreeDir).'/job-'.$id, $job['cleanup_path'] ?? null);
+    }
+
+    public function testCancelledJobSchedulesWorktreeCleanup(): void
+    {
+        $id = $this->enqueue();
+        mkdir($this->worktreeDir, 0700, true);
+
+        $result = $this->worker()->cancel($id, 'author');
+
+        self::assertSame(LocalResult::CANCELLED, $result->status);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertNotNull($job['cleanup_scheduled_at'] ?? null, 'A cancelled job must schedule worktree cleanup.');
+        self::assertSame(realpath($this->worktreeDir).'/job-'.$id, $job['cleanup_path'] ?? null);
+    }
+
     public function testActiveCancellationTerminatesEngineAndDescendantProcessGroup(): void
     {
         $id = $this->enqueue();

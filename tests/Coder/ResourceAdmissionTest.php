@@ -131,6 +131,42 @@ final class ResourceAdmissionTest extends TestCase
         }
     }
 
+    public function testExpiredLeaseIsRecoveredEvenWhenAdmissionRefuses(): void
+    {
+        $root = sys_get_temp_dir().'/coder-admission-'.uniqid('', true);
+        $stateDir = $root.'/state';
+        $worktreeDir = $root.'/worktrees';
+        mkdir($worktreeDir, 0700, true);
+        $store = new Store($stateDir);
+        try {
+            $config = new Config($root.'/repository', $stateDir, $worktreeDir, 'Fixture', 'fixture@example.test');
+            $workerId = $store->registerWorker(null, 100);
+            $id = $store->enqueue('acme/repo', 'fixture', diagnostics: ['prompt' => 'Implement fixture'], now: 100);
+            $lease = $store->assign($workerId, 1, 100);
+            self::assertNotNull($lease);
+            // The lease has already expired: recovery must reconcile it regardless of admission.
+            self::assertSame([$id], $store->reconcileExpiredLeases(101));
+
+            $admission = new ResourceAdmission(
+                self::resources(freeMemory: 512 * self::MB, totalMemory: 16 * self::GB),
+                self::budget(minFreeMemory: self::GB),
+                $root.'/tmp',
+            );
+            $worker = new Worker(
+                $config,
+                $store,
+                fn (string $worktree): AgentRunner => throw new \RuntimeException('A refused job must never run an engine.'),
+                admission: $admission,
+            );
+
+            self::assertNull($worker->runNext(), 'A resource refusal must not start a job.');
+            self::assertSame(Store::QUEUED, $store->job($id)['state'] ?? null, 'Recovery must requeue the expired lease even when admission refuses.');
+        } finally {
+            $store->disconnect();
+            exec('rm -rf '.escapeshellarg($root));
+        }
+    }
+
     public function testBudgetRejectsHeadroomFractionOutsideZeroAndOne(): void
     {
         $this->expectException(\InvalidArgumentException::class);
