@@ -1,0 +1,21 @@
+# Workspace Assistant Telegram bot service — TEMPLATE.
+#
+# This is a disabled-by-default template. The package never installs, enables or starts it;
+# a maintainer copies it and fills the placeholders as an M1 deployment operation. It contains
+# no concrete production host, OS user or credential.
+[Unit]
+Description=Workspace Assistant Telegram bot (template)
+After=network.target
+
+[Service]
+User=__BOT_SERVICE_USER__
+Group=__BOT_SERVICE_USER__
+WorkingDirectory=__INSTALL_DIR__
+EnvironmentFile=__BOT_ENV_FILE__
+ExecStart=/usr/bin/env php __INSTALL_DIR__/bin/bot.php
+Restart=on-failure
+
+# Enforceable CPU and memory limits live in a drop-in (see
+# workspace-assistant-bot.service.d/10-resources.conf.dist), not inline.
+
+# Deliberately no [Install] section: the unit is a template and must not auto-start.

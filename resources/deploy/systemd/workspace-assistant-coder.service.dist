@@ -1,0 +1,35 @@
+# Workspace Assistant standalone coder execution service — TEMPLATE.
+#
+# This is a disabled-by-default template. The package never installs, enables or starts it;
+# a maintainer copies it and fills the placeholders as an M1 deployment operation. It contains
+# no concrete production host, OS user or credential.
+[Unit]
+Description=Workspace Assistant standalone coder execution service (template)
+After=network.target
+
+[Service]
+# Placeholder: a maintainer chooses the unprivileged service user (M1 operation).
+User=__CODER_SERVICE_USER__
+Group=__CODER_SERVICE_USER__
+WorkingDirectory=__INSTALL_DIR__
+EnvironmentFile=__CODER_ENV_FILE__
+
+# Resource admission budgets. The one-worker setting is a concurrency limit only; these budgets
+# are the resource limits and are enforced by the admission preflight before a new job starts.
+Environment=CODER_TMPDIR=__CODER_TMPDIR__
+Environment=CODER_RESOURCE_MIN_FREE_MEMORY_MB=__CODER_MIN_FREE_MEMORY_MB__
+Environment=CODER_RESOURCE_MEMORY_HEADROOM_PERCENT=__CODER_MEMORY_HEADROOM_PERCENT__
+Environment=CODER_RESOURCE_MAX_CPU_LOAD=__CODER_MAX_CPU_LOAD__
+Environment=CODER_RESOURCE_MIN_FREE_DISK_MB=__CODER_MIN_FREE_DISK_MB__
+Environment=CODER_RESOURCE_DISK_HEADROOM_PERCENT=__CODER_DISK_HEADROOM_PERCENT__
+Environment=CODER_RESOURCE_DISK_HIGH_WATERMARK_PERCENT=__CODER_DISK_HIGH_WATERMARK_PERCENT__
+
+# The coder engine/worker receives no GitHub write credential. Every GitHub write is owned by the
+# controller through the named coder identity, injected per child process, never via a mutable
+# global GH_TOKEN/GH_CONFIG_DIR. The worker command is supplied by a maintainer (M2 operation).
+ExecStart=__CODER_WORKER_COMMAND__
+
+# Enforceable CPU and memory limits live in a drop-in (see
+# workspace-assistant-coder.service.d/10-resources.conf.dist), not inline.
+
+# Deliberately no [Install] section: the unit is a template and must not auto-start.

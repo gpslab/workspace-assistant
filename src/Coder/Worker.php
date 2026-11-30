@@ -6,7 +6,9 @@ namespace GpsLab\WorkspaceAssistant\Coder;
 
 use GpsLab\WorkspaceAssistant\AgentRunner;
 use GpsLab\WorkspaceAssistant\ClaudeRunner;
+use GpsLab\WorkspaceAssistant\Coder\Publication\CleanupScheduler;
 use GpsLab\WorkspaceAssistant\GitHooks;
+use GpsLab\WorkspaceAssistant\Log;
 use GpsLab\WorkspaceAssistant\SystemPrompt;
 
 /** Explicit one-job worker. It has no polling daemon and performs no forge writes. */
@@ -17,6 +19,8 @@ final class Worker
     private readonly Worktree $worktrees;
     private readonly ProcessSupervisor $supervisor;
     private readonly CheckRunner $checks;
+    private readonly CleanupScheduler $cleanup;
+    private readonly ?ResourceAdmission $admission;
     private int $workerId = 0;
     /** @var resource|null */
     private $jobLock;
@@ -28,18 +32,31 @@ final class Worker
         ?\Closure $runnerFactory = null,
         ?ProcessSupervisor $supervisor = null,
         ?CheckRunner $checks = null,
+        ?ResourceAdmission $admission = null,
+        ?CleanupScheduler $cleanup = null,
     ) {
         // Worker is an explicitly invoked process, unlike the long-lived Bot that constructs runners.
         ExecutionEnvironment::apply();
+        $this->prepareTmpDir();
         $this->runnerFactory = $runnerFactory ?? fn (string $worktree): AgentRunner => $this->claudeRunner($worktree);
         $this->worktrees = new Worktree($config->repository, $config->worktreeDir, $config->authorName, $config->authorEmail);
         $this->supervisor = $supervisor ?? new ProcessSupervisor();
         $this->checks = $checks ?? new CheckRunner($config->checkTimeout);
+        $this->admission = $admission;
+        $this->cleanup = $cleanup ?? new CleanupScheduler($store, $config->repository, $config->worktreeDir);
     }
 
     /** Recover expired local runs, then lease and execute at most one queued job. */
     public function runNext(): ?LocalResult
     {
+        // Resource admission is a preflight: a refused job never starts and stays queued. The
+        // one-worker setting is a concurrency limit only, not a substitute for these budgets.
+        $refusal = $this->admission?->admit();
+        if ($refusal !== null) {
+            Log::line('warning: coder job admission refused: '.$refusal);
+
+            return null;
+        }
         $this->recoverExpired();
         if ($this->workerId === 0) {
             $this->workerId = $this->store->registerWorker();
@@ -93,6 +110,7 @@ final class Worker
             // The terminal state is already durable; cleanup failure must not hide that outcome.
             $this->store->recordCancellationError($jobId, $e->getMessage());
         }
+        $this->scheduleCleanup($jobId, $this->config->worktreeDir.'/job-'.$jobId);
 
         return new LocalResult(
             LocalResult::CANCELLED, $jobId, (string) ($diagnostics['run_id'] ?? ''),
@@ -267,6 +285,8 @@ final class Worker
             }
             $diagnostics['error'] = $e->getMessage();
             if ($this->store->fail($jobId, $this->workerId, $lease['lease_token'], $e->getMessage(), $diagnostics)) {
+                $this->scheduleCleanup($jobId, $this->config->worktreeDir.'/job-'.$jobId);
+
                 return new LocalResult(LocalResult::FAILED, $jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
             }
 
@@ -417,6 +437,30 @@ final class Worker
             flock($this->jobLock, LOCK_UN);
             fclose($this->jobLock);
             $this->jobLock = null;
+        }
+    }
+
+    /** Create and export the disk-backed TMPDIR so engine temp files never fill a small /tmp. */
+    private function prepareTmpDir(): void
+    {
+        if ($this->config->tmpDir === '') {
+            return;
+        }
+        if (!is_dir($this->config->tmpDir) && !mkdir($this->config->tmpDir, 0700, true) && !is_dir($this->config->tmpDir)) {
+            throw new \RuntimeException('Unable to create the disk-backed coder TMPDIR.');
+        }
+        putenv('TMPDIR='.$this->config->tmpDir);
+        $_ENV['TMPDIR'] = $this->config->tmpDir;
+        $_SERVER['TMPDIR'] = $this->config->tmpDir;
+    }
+
+    /** Best-effort: a cleanup scheduling failure must never hide the durable terminal outcome. */
+    private function scheduleCleanup(int $jobId, string $path): void
+    {
+        try {
+            $this->cleanup->schedule($jobId, $path);
+        } catch (\Throwable $e) {
+            Log::line('warning: coder cleanup scheduling failed for job '.$jobId.': '.$e->getMessage());
         }
     }
 

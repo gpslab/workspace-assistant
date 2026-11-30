@@ -168,6 +168,9 @@ final class Store
             ALTER TABLE coder_jobs ADD COLUMN controller_worker_id INTEGER;
             ALTER TABLE coder_jobs ADD COLUMN controller_lease_token TEXT;
             SQL,
+        7 => <<<'SQL'
+            ALTER TABLE coder_jobs ADD COLUMN cleanup_completed_at INTEGER;
+            SQL,
     ];
 
     private ?\PDO $pdo = null;
@@ -956,9 +959,36 @@ final class Store
         }
         $stmt = $this->connection()->prepare(
             "UPDATE coder_jobs SET cleanup_path = :path, cleanup_scheduled_at = :now, updated_at = :now
-             WHERE id = :job AND state IN ('cancelled', 'done') AND cleanup_scheduled_at IS NULL"
+             WHERE id = :job AND state IN ('cancelled', 'done', 'failed') AND cleanup_scheduled_at IS NULL"
         );
         $stmt->execute(['path' => $path, 'now' => $now ?? time(), 'job' => $jobId]);
+
+        return $stmt->rowCount() === 1;
+    }
+
+    /** @return list<array<string, mixed>> terminal jobs whose worktree cleanup is scheduled but not done */
+    public function pendingCleanups(?int $now = null): array
+    {
+        $stmt = $this->connection()->prepare(
+            'SELECT id, cleanup_path FROM coder_jobs
+             WHERE cleanup_scheduled_at IS NOT NULL AND cleanup_completed_at IS NULL'
+        );
+        $stmt->execute();
+
+        return array_values(array_map(static fn (array $row): array => [
+            'id' => (int) $row['id'],
+            'cleanup_path' => (string) ($row['cleanup_path'] ?? ''),
+        ], $stmt->fetchAll()));
+    }
+
+    /** Record a completed worktree cleanup without touching the terminal job or its diagnostics. */
+    public function completeCleanup(int $jobId, ?int $now = null): bool
+    {
+        $stmt = $this->connection()->prepare(
+            'UPDATE coder_jobs SET cleanup_completed_at = :now, updated_at = :now
+             WHERE id = :job AND cleanup_scheduled_at IS NOT NULL AND cleanup_completed_at IS NULL'
+        );
+        $stmt->execute(['now' => $now ?? time(), 'job' => $jobId]);
 
         return $stmt->rowCount() === 1;
     }
@@ -1272,7 +1302,7 @@ final class Store
      */
     private static function jobRow(array $row): array
     {
-        foreach (['id', 'issue_number', 'pull_request_number', 'worker_id', 'controller_worker_id', 'leased_at', 'heartbeat_at', 'lease_expires_at', 'cancellation_requested_at', 'cancelled_at', 'completed_at', 'cursor_closed_at', 'cleanup_scheduled_at'] as $key) {
+        foreach (['id', 'issue_number', 'pull_request_number', 'worker_id', 'controller_worker_id', 'leased_at', 'heartbeat_at', 'lease_expires_at', 'cancellation_requested_at', 'cancelled_at', 'completed_at', 'cursor_closed_at', 'cleanup_scheduled_at', 'cleanup_completed_at'] as $key) {
             $row[$key] = $row[$key] === null ? null : (int) $row[$key];
         }
         foreach (['lease_generation', 'retry_count', 'dispute_count', 'created_at', 'updated_at'] as $key) {

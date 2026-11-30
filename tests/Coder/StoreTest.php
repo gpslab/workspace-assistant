@@ -39,8 +39,8 @@ final class StoreTest extends TestCase
         self::assertFileExists($this->dir.'/state.sqlite');
         self::assertFileExists($this->dir.'/coder.sqlite');
         self::assertSame($this->dir.'/coder.sqlite', $other->path());
-        self::assertSame(6, $other->schemaVersion());
-        self::assertSame([1, 2, 3, 4, 5, 6], $other->migrationVersions());
+        self::assertSame(7, $other->schemaVersion());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7], $other->migrationVersions());
         self::assertSame(
             ['journal_mode' => 'wal', 'busy_timeout' => 4321, 'foreign_keys' => 1],
             $other->connectionSettings()
@@ -56,7 +56,7 @@ final class StoreTest extends TestCase
     {
         $this->store->enqueue('example/repo', 'coder/one');
         $this->store->reconnect();
-        self::assertSame([1, 2, 3, 4, 5, 6], $this->store->migrationVersions());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7], $this->store->migrationVersions());
         self::assertCount(1, $this->store->jobs());
 
         $this->store->disconnect();
@@ -70,11 +70,12 @@ final class StoreTest extends TestCase
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN cleanup_path');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN controller_worker_id');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN controller_lease_token');
+        $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN cleanup_completed_at');
         $pdo->exec('DELETE FROM coder_schema_migrations WHERE version >= 2');
         $pdo = null;
 
         $upgraded = new Store($this->dir);
-        self::assertSame([1, 2, 3, 4, 5, 6], $upgraded->migrationVersions());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7], $upgraded->migrationVersions());
         $index = $upgraded->connectionSettings();
         self::assertSame('wal', $index['journal_mode']);
         $pdo = new \PDO('sqlite:'.$this->dir.'/coder.sqlite');
@@ -101,7 +102,7 @@ final class StoreTest extends TestCase
 
         try {
             $results = $this->concurrently([$open, $open]);
-            self::assertSame([6, 6], array_column($results, 'version'));
+            self::assertSame([7, 7], array_column($results, 'version'));
             self::assertSame(['wal', 'wal'], array_column(array_column($results, 'settings'), 'journal_mode'));
             self::assertSame([2345, 2345], array_column(array_column($results, 'settings'), 'busy_timeout'));
 
