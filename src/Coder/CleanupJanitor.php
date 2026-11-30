@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Coder;
 
+use GpsLab\WorkspaceAssistant\Log;
+
 /**
  * Safe terminal cleanup. It deletes only the deterministic worktree/cache path of a terminal
  * (failed, cancelled or merged) job and never touches the managed repository or the retained
@@ -23,11 +25,17 @@ final readonly class CleanupJanitor
     {
         $now ??= time();
         $cleaned = [];
-        foreach ($this->store->pendingCleanups($now) as $job) {
+        foreach ($this->store->pendingCleanups() as $job) {
             $jobId = (int) $job['id'];
-            if ($this->removeWorktree($jobId, (string) ($job['cleanup_path'] ?? ''))) {
-                $this->store->completeCleanup($jobId, $now);
-                $cleaned[] = $jobId;
+            try {
+                if ($this->removeWorktree($jobId, (string) ($job['cleanup_path'] ?? ''))) {
+                    $this->store->completeCleanup($jobId, $now);
+                    $cleaned[] = $jobId;
+                }
+            } catch (\Throwable $e) {
+                // One rejected row must not block the other terminal worktrees. Leave it pending:
+                // it is retried on the next run and may become valid if the root is restored.
+                Log::line('warning: coder cleanup skipped for job '.$jobId.': '.$e->getMessage());
             }
         }
 

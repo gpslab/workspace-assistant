@@ -967,7 +967,7 @@ final class Store
     }
 
     /** @return list<array<string, mixed>> terminal jobs whose worktree cleanup is scheduled but not done */
-    public function pendingCleanups(?int $now = null): array
+    public function pendingCleanups(): array
     {
         $stmt = $this->connection()->prepare(
             'SELECT id, cleanup_path FROM coder_jobs

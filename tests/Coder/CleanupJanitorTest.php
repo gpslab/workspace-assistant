@@ -83,9 +83,26 @@ final class CleanupJanitorTest extends TestCase
         self::assertTrue($this->store->fail($id, $workerId, $lease['lease_token'], 'boom', [], 101));
         self::assertTrue($this->store->scheduleCleanup($id, $this->root.'/elsewhere', 102));
 
-        $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage('not the deterministic job path');
-        (new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot))->run();
+        $janitor = new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot);
+        self::assertSame([], $janitor->run(), 'A non-deterministic path is skipped, not fatal.');
+        self::assertNull($this->store->job($id)['cleanup_completed_at'] ?? null, 'The rejected row stays pending for a later retry.');
+    }
+
+    public function testBadRowDoesNotBlockLaterCleanups(): void
+    {
+        $workerId = $this->store->registerWorker(null, 100);
+        $bad = $this->store->enqueue('acme/repo', 'fixture', diagnostics: ['prompt' => 'x'], now: 100);
+        $lease = $this->store->assign($workerId, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->fail($bad, $workerId, $lease['lease_token'], 'boom', [], 101));
+        self::assertTrue($this->store->scheduleCleanup($bad, $this->root.'/elsewhere', 102));
+
+        $good = $this->terminalJob('failed');
+
+        $janitor = new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot);
+        self::assertSame([$good], $janitor->run(), 'A rejected row must not block the good one.');
+        self::assertDirectoryDoesNotExist($this->worktreeRoot.'/job-'.$good);
+        self::assertNull($this->store->job($bad)['cleanup_completed_at'] ?? null, 'The rejected row stays pending.');
     }
 
     private function terminalJob(string $state): int
