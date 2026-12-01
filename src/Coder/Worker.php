@@ -365,6 +365,11 @@ final class Worker
      * targeted and full checks, and produces a fresh local commit and publication request. The prompt is
      * rebuilt from the stored evidence ids, never from the previous run's prompt or an arbitrary comment.
      *
+     * The reset happens once per request, not on every activation: it records the request's lease
+     * generation (`fix_run_base_generation`) and is skipped when that marker is already present, so a
+     * resumed fix run honours `engine_complete`, `checks` and `local_commit` of its own interrupted
+     * attempt instead of re-running the engine.
+     *
      * @param array<string, mixed> $job
      * @param array<string, mixed> $diagnostics
      *
@@ -372,6 +377,11 @@ final class Worker
      */
     private function resetForFixRun(array $job, array $diagnostics): array
     {
+        $generation = (int) ($job['fix_run_base_generation'] ?? 0);
+        if (($diagnostics['fix_run_reset'] ?? null) === $generation) {
+            // This request was already reset once: resume its own interrupted attempt as-is.
+            return $diagnostics;
+        }
         unset(
             $diagnostics['engine_complete'],
             $diagnostics['local_commit'],
@@ -380,6 +390,7 @@ final class Worker
             $diagnostics['checks'],
         );
         $diagnostics['prompt'] = FixRunPrompt::build($this->store, $job, $diagnostics);
+        $diagnostics['fix_run_reset'] = $generation;
 
         return $diagnostics;
     }

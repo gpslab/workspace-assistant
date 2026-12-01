@@ -1132,6 +1132,48 @@ final class WorkerTest extends TestCase
         self::assertSame(1, $job['dispute_count'], 'A fix run must not reset the dispute ceiling counter.');
     }
 
+    public function testResetForFixRunHappensOncePerRequest(): void
+    {
+        $worker = $this->worker();
+        $reset = static function (Worker $worker, array $job, array $diagnostics): array {
+            return (new \ReflectionMethod(Worker::class, 'resetForFixRun'))->invoke($worker, $job, $diagnostics);
+        };
+
+        $job = ['id' => 1, 'fix_run_base_generation' => 5, 'fix_run_evidence' => ['kind' => 'ci']];
+
+        // A resumed activation of the same request (its reset marker already recorded) keeps the
+        // completion markers of the interrupted attempt, so the engine is not re-run.
+        $resumed = [
+            'fix_run_reset' => 5,
+            'engine_complete' => true,
+            'local_commit' => ['head' => 'fix-head'],
+            'local_result' => ['kind' => 'publication_request'],
+            'process_groups' => ['targeted' => ['pgid' => 1]],
+            'checks' => ['targeted' => [['argv' => ['composer', 'test'], 'exit' => 0]]],
+            'prompt' => 'kept',
+        ];
+        self::assertSame($resumed, $reset($worker, $job, $resumed));
+
+        // A new request (a different recorded generation) clears the markers and rebuilds the prompt once.
+        $new = [
+            'fix_run_reset' => 4,
+            'engine_complete' => true,
+            'local_commit' => ['head' => 'old-head'],
+            'local_result' => ['kind' => 'publication_request'],
+            'process_groups' => ['targeted' => ['pgid' => 1]],
+            'checks' => ['targeted' => [['argv' => ['composer', 'test'], 'exit' => 0]]],
+            'ci' => ['classification' => 'regression', 'head' => 'head-sha', 'check' => ['name' => 'ci', 'conclusion' => 'failure']],
+        ];
+        $resetNew = $reset($worker, $job, $new);
+        self::assertArrayNotHasKey('engine_complete', $resetNew);
+        self::assertArrayNotHasKey('local_commit', $resetNew);
+        self::assertArrayNotHasKey('local_result', $resetNew);
+        self::assertArrayNotHasKey('process_groups', $resetNew);
+        self::assertArrayNotHasKey('checks', $resetNew);
+        self::assertSame(5, $resetNew['fix_run_reset']);
+        self::assertStringContainsString('regression', $resetNew['prompt']);
+    }
+
     private function startWorker(string $mode = 'write'): int
     {
         $pid = pcntl_fork();

@@ -220,6 +220,7 @@ final class Store
             ALTER TABLE coder_jobs ADD COLUMN fix_run_head TEXT;
             ALTER TABLE coder_jobs ADD COLUMN fix_run_base_head TEXT;
             ALTER TABLE coder_jobs ADD COLUMN fix_run_evidence TEXT NOT NULL DEFAULT '{}';
+            ALTER TABLE coder_jobs ADD COLUMN fix_run_base_generation INTEGER NOT NULL DEFAULT 0;
             SQL,
     ];
 
@@ -448,9 +449,16 @@ final class Store
     /**
      * Lease a controller-requested fix run to a free worker. A fix run has no new job state: it is the
      * durable `fix_run_requested` flag that makes a `running` job leasable. The worktree and session are
-     * reused, so the worker whose slot the job already holds re-leases it without an expiry gate. After
-     * a worker crash, the lease expires and any free worker takes the run over: the job's `worker_id`
-     * and the `coder_workers.active_job_id` slot move to the new worker.
+     * reused, so the worker whose slot the job already holds re-leases it first, and after a worker
+     * crash the lease expires and any free worker takes the run over: the job's `worker_id` and the
+     * `coder_workers.active_job_id` slot move to the new worker.
+     *
+     * A live fix-run lease is never re-leased, so a second activation cannot kill a running engine. The
+     * first activation right after `requestFixRun()` is told apart from a live lease by the lease
+     * generation recorded at request time (`fix_run_base_generation`): while `lease_generation` still
+     * equals that value no fix-run lease has been issued, so the owning worker may re-lease it; once the
+     * generation has advanced, only `lease_token IS NULL` or an expired lease (`lease_expires_at <= now`)
+     * permits re-lease.
      *
      * A fix run whose stored target head (`fix_run_head`) no longer matches the head the job had when
      * the run was requested (`fix_run_base_head`, captured by `requestFixRun()`) is stale: the request
@@ -473,13 +481,18 @@ final class Store
 
         return $this->transaction(function (\PDO $pdo) use ($workerId, $leaseSeconds, $now): ?array {
             // Prefer this worker's own slot, then any expired fix-run lease left behind by a crashed
-            // worker. Lease expiry is the fence that makes a take-over safe.
+            // worker. Lease expiry is the fence that makes a take-over safe. A live fix-run lease is
+            // never matched: the owning worker re-leases only while the request is still un-activated
+            // (its lease generation is unchanged) or once its lease has expired.
             $stmt = $pdo->prepare(
                 <<<'SQL'
                 SELECT id, fix_run_head, fix_run_base_head, worker_id FROM coder_jobs
                  WHERE fix_run_requested = 1 AND state IN ('running', 'starting')
                    AND cancellation_requested = 0
-                   AND (worker_id = :worker OR (lease_expires_at IS NOT NULL AND lease_expires_at <= :now))
+                   AND (
+                       (worker_id = :worker AND (lease_token IS NULL OR lease_expires_at <= :now OR lease_generation = fix_run_base_generation))
+                       OR (worker_id <> :worker AND lease_expires_at IS NOT NULL AND lease_expires_at <= :now)
+                   )
                  ORDER BY (worker_id = :worker) DESC, id LIMIT 1
                 SQL
             );
@@ -498,7 +511,7 @@ final class Store
                     <<<'SQL'
                     UPDATE coder_jobs
                        SET state = 'waiting_ci_review', fix_run_requested = 0, fix_run_head = NULL,
-                           fix_run_base_head = NULL, updated_at = :now
+                           fix_run_base_head = NULL, fix_run_base_generation = 0, updated_at = :now
                      WHERE id = :job AND state IN ('running', 'starting') AND fix_run_requested = 1
                     SQL
                 )->execute(['now' => $now, 'job' => $jobId]);
@@ -677,6 +690,7 @@ final class Store
                        fix_run_requested = CASE WHEN :establish THEN 0 ELSE fix_run_requested END,
                        fix_run_head = CASE WHEN :establish THEN NULL ELSE fix_run_head END,
                        fix_run_base_head = CASE WHEN :establish THEN NULL ELSE fix_run_base_head END,
+                       fix_run_base_generation = CASE WHEN :establish THEN 0 ELSE fix_run_base_generation END,
                        fix_run_evidence = CASE WHEN :establish THEN '{}' ELSE fix_run_evidence END
                  WHERE id = :job AND worker_id = :worker AND lease_token = :token
                    AND lease_expires_at > :now
@@ -757,6 +771,7 @@ final class Store
             UPDATE coder_jobs
                SET state = 'running', fix_run_requested = 1, fix_run_head = :head,
                    fix_run_base_head = current_head,
+                   fix_run_base_generation = lease_generation,
                    fix_run_evidence = :evidence, diagnostics = :diagnostics, last_error = :error, updated_at = :now
              WHERE id = :job AND state = 'waiting_ci_review'
                AND controller_worker_id = :worker AND controller_lease_token = :token
@@ -1805,7 +1820,7 @@ final class Store
         foreach (['id', 'issue_number', 'pull_request_number', 'worker_id', 'controller_worker_id', 'leased_at', 'heartbeat_at', 'lease_expires_at', 'controller_lease_expires_at', 'cancellation_requested_at', 'cancelled_at', 'completed_at', 'cursor_closed_at', 'cleanup_scheduled_at', 'cleanup_completed_at'] as $key) {
             $row[$key] = $row[$key] === null ? null : (int) $row[$key];
         }
-        foreach (['lease_generation', 'retry_count', 'dispute_count', 'created_at', 'updated_at'] as $key) {
+        foreach (['lease_generation', 'retry_count', 'dispute_count', 'created_at', 'updated_at', 'fix_run_base_generation'] as $key) {
             $row[$key] = (int) $row[$key];
         }
         $row['cancellation_requested'] = (int) $row['cancellation_requested'] === 1;

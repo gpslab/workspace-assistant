@@ -76,6 +76,7 @@ final class StoreTest extends TestCase
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_head');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_base_head');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_evidence');
+        $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_base_generation');
         $pdo->exec('DELETE FROM coder_schema_migrations WHERE version >= 2');
         $pdo = null;
 
@@ -101,6 +102,7 @@ final class StoreTest extends TestCase
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_head');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_base_head');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_evidence');
+        $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_base_generation');
         $pdo->exec('DELETE FROM coder_schema_migrations WHERE version >= 9');
         $pdo->exec("INSERT INTO coder_jobs (repository, branch, state, current_head, controller_worker_id, controller_lease_token, lease_expires_at, created_at, updated_at) VALUES ('example/repo', 'coder/owned', 'waiting_ci_review', 'head-sha', 1, 'controller-token', 400, 100, 100)");
         $pdo = null;
@@ -328,6 +330,7 @@ final class StoreTest extends TestCase
         self::assertSame('head-sha', $job['fix_run_head']);
         self::assertSame('head-sha', $job['fix_run_base_head'], 'The base head is the head the job had when the run was requested.');
         self::assertSame(['kind' => 'ci', 'event_key' => 'ci:regression:1:head-sha:100'], $job['fix_run_evidence']);
+        self::assertSame(1, $job['fix_run_base_generation'], 'The request captures the lease generation it had when it was requested.');
 
         // Worker recovery must not reconcile a requested fix run: the owning worker re-leases it.
         self::assertSame([], $this->store->reconcileExpiredLeases(120));
@@ -343,11 +346,47 @@ final class StoreTest extends TestCase
         self::assertNotNull($worker);
         self::assertSame($id, $worker['active_job_id']);
 
-        // A crash between the lease and the running transition leaves the fix run in starting; it is re-leasable.
-        $again = $this->store->assignFixRun(1, 20, 122);
+        // A live fix-run lease is not re-leased by its owning worker: a second activation must not kill
+        // a running engine. Only once the lease expires (a crash in `starting`) is it re-leasable.
+        self::assertNull($this->store->assignFixRun(1, 20, 122), 'A live fix-run lease must not be re-leased.');
+        self::assertSame(Store::STARTING, $this->job($id)['state']);
+        self::assertSame(2, $this->job($id)['lease_generation']);
+        $again = $this->store->assignFixRun(1, 20, 142);
         self::assertNotNull($again);
         self::assertSame(3, $again['lease_generation']);
         self::assertSame(Store::STARTING, $this->job($id)['state']);
+    }
+
+    public function testLiveFixRunLeaseIsNotReleasableByItsOwningWorker(): void
+    {
+        $this->store->registerWorker(1);
+        $id = $this->store->enqueue('example/repo', 'coder/fix-run');
+        $lease = $this->store->assign(1, 20, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->updateContext($id, 1, $lease['lease_token'], currentHead: 'head-sha', diagnostics: [
+            'prompt' => 'Implement', 'local_result' => ['kind' => 'publication_request'],
+        ], now: 101));
+        self::assertTrue($this->store->transition($id, Store::AWAITING_ACTION, 1, $lease['lease_token'], 102));
+        $controller = $this->store->controllerLease($id, 1);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->transitionToWaitingCiReview($id, 1, $controller['token'], 103));
+        self::assertTrue($this->store->requestFixRun(
+            $id, 1, $controller['token'], 'head-sha', ['kind' => 'ci', 'event_key' => 'ci:regression:1:head-sha:100'],
+            ['ci' => ['classification' => 'regression']], null, 104,
+        ));
+
+        // The owning worker activates the fix run (a fresh generation) and moves it to running.
+        $first = $this->store->assignFixRun(1, 300, 110);
+        self::assertNotNull($first);
+        self::assertSame(2, $first['lease_generation']);
+        self::assertTrue($this->store->transition($id, Store::RUNNING, 1, $first['lease_token'], 111));
+
+        // A second activation with the same worker id must not steal the live lease, or it would kill a
+        // running engine whose first token no longer heartbeats.
+        self::assertNull($this->store->assignFixRun(1, 300, 110), 'A live fix-run lease is not re-leased by its owning worker.');
+        self::assertSame(Store::RUNNING, $this->job($id)['state']);
+        self::assertSame(2, $this->job($id)['lease_generation']);
+        self::assertTrue($this->store->heartbeat($id, 1, $first['lease_token'], 300, 111), 'The live lease still belongs to the first activation.');
     }
 
     public function testFixRunLeaseRequiresTheLeasableFlagAndTheOwningWorker(): void
@@ -436,12 +475,17 @@ final class StoreTest extends TestCase
             ['ci' => ['classification' => 'regression']], null, 104,
         ));
 
+        // The owning worker activates the run, then crashes before completing it.
+        $first = $this->store->assignFixRun(1, 20, 105);
+        self::assertNotNull($first, 'The owning worker activates the fix run.');
+        self::assertSame(2, $first['lease_generation']);
+
         // After the owning worker crashes, its lease expires and a different free worker takes the run over.
         $taken = $this->store->assignFixRun(2, 20, 200);
         self::assertNotNull($taken, 'An expired fix-run lease must be taken over by any free worker.');
         self::assertSame($id, $taken['job_id']);
         self::assertSame(2, $taken['worker_id']);
-        self::assertSame(2, $taken['lease_generation']);
+        self::assertSame(3, $taken['lease_generation']);
         self::assertSame(Store::STARTING, $this->job($id)['state']);
         self::assertSame(2, $this->job($id)['worker_id']);
         $oldWorker = $this->store->worker(1);
