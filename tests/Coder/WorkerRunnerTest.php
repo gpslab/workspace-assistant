@@ -262,7 +262,7 @@ final class WorkerRunnerTest extends TestCase
 
     public function testSignalTerminatesTheEngineGroupWithoutFailureOrCancellationAndRestartReconciles(): void
     {
-        $this->writeEnv(['CODER_LEASE_SECONDS' => '3']);
+        $this->writeEnv(self::PERMISSIVE_BUDGET + ['CODER_LEASE_SECONDS' => '3']);
         $id = $this->enqueue();
         $pidsFile = $this->root.'/engine-pids.json';
         $worker = $this->startWorker(['CODER_TEST_MODE' => 'block', 'CODER_TEST_PIDS_FILE' => $pidsFile]);
