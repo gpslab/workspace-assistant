@@ -887,6 +887,58 @@ final class WorkerTest extends TestCase
         self::assertSame(realpath($this->worktreeDir).'/job-'.$id, $job['cleanup_path'] ?? null);
     }
 
+    public function testPublishedControllerOwnedJobIsNotRequeuedAfterWorkerLeaseExpiry(): void
+    {
+        $id = $this->enqueue();
+        $result = $this->worker()->runNext();
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $result->status, (string) ($result->details['error'] ?? ''));
+        $workerId = $result->workerId;
+        $controller = $this->store->controllerLease($id, $workerId);
+        self::assertNotNull($controller);
+        self::assertNotSame($result->leaseToken, $controller['token'], 'The worker never receives the controller token.');
+        self::assertArrayNotHasKey('controller_lease_token', $this->store->job($id) ?? []);
+        self::assertTrue($this->store->transitionToWaitingCiReview($id, $workerId, $controller['token'], time()));
+
+        $this->worker(clock: static fn (): int => time() + 400)->runNext();
+
+        $job = $this->store->job($id);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state'] ?? null, 'A published job must not be requeued.');
+        self::assertSame($workerId, $job['worker_id'] ?? null);
+        self::assertSame($controller['token'], $this->store->controllerLease($id, $workerId)['token'] ?? null, 'The controller token stays stable.');
+        self::assertSame($id, $this->store->worker($workerId)['active_job_id'] ?? null, 'The controller-owned job keeps its worker slot.');
+    }
+
+    public function testAwaitingActionPublicationRequestIsNotRequeuedAfterWorkerLeaseExpiry(): void
+    {
+        $id = $this->enqueue();
+        $result = $this->worker()->runNext();
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $result->status);
+        $workerId = $result->workerId;
+        $controller = $this->store->controllerLease($id, $workerId);
+        self::assertNotNull($controller);
+
+        $this->worker(clock: static fn (): int => time() + 400)->runNext();
+
+        $job = $this->store->job($id);
+        self::assertSame(Store::AWAITING_ACTION, $job['state'] ?? null, 'A local publication request must not be requeued.');
+        self::assertSame($controller['token'], $this->store->controllerLease($id, $workerId)['token'] ?? null, 'The controller token stays stable.');
+    }
+
+    public function testJobWithoutPublicationRequestIsStillReconciledAndRequeuedAfterLeaseExpiry(): void
+    {
+        $id = $this->enqueue();
+        $workerId = $this->store->registerWorker(7, 100);
+        $lease = $this->store->assign($workerId, 1, 100);
+        self::assertNotNull($lease);
+
+        self::assertSame([$id], $this->store->reconcileExpiredLeases(101));
+        self::assertSame(Store::RECONCILING, $this->store->job($id)['state'] ?? null);
+        self::assertTrue($this->store->requeue($id, 102));
+        self::assertSame(Store::QUEUED, $this->store->job($id)['state'] ?? null);
+    }
+
     private function startWorker(string $mode = 'write'): int
     {
         $pid = pcntl_fork();
@@ -965,12 +1017,13 @@ final class WorkerTest extends TestCase
         return $this->store->enqueue('example/repo', 'fixture', diagnostics: ['prompt' => 'Implement the fixture']);
     }
 
-    private function worker(?Store $store = null, string $mode = 'write', int $leaseSeconds = 300, ?string $worktreeDir = null): Worker
+    private function worker(?Store $store = null, string $mode = 'write', int $leaseSeconds = 300, ?string $worktreeDir = null, ?\Closure $clock = null): Worker
     {
         return new Worker(
             $this->config($leaseSeconds, $worktreeDir),
             $store ?? $this->store,
             fn (string $worktree): FakeCoderRunner => new FakeCoderRunner($worktree, $this->stateDir, $this->logDir, $mode),
+            clock: $clock,
         );
     }
 

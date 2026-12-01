@@ -138,17 +138,22 @@ final class CiControllerTest extends PublicationTestCase
     {
         $request = $this->publishedJob();
         $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'failure')], [self::workflowRun(10, 500, 'failure')]);
-        // A stale controller lease (wrong token) makes transitionWaitingCi match no row.
+        // A request whose worker identity no longer owns the job must be rejected before any transition.
         $stale = new PublicationRequest(
             $request->jobId, $request->runId, $request->branch, $request->worktree, $request->head,
-            $request->sessionId, $request->workerId, 'stale-token', $request->leaseGeneration,
+            $request->sessionId, 99, 'stale-token', $request->leaseGeneration,
         );
 
-        self::assertNull($this->ci()->poll($stale));
+        try {
+            $this->ci()->poll($stale);
+            self::fail('A request with a mismatched worker must be rejected.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('not owned by the controller', $e->getMessage());
+        }
         self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($request->jobId)['state'] ?? null);
         self::assertSame([], $this->store->processedEventKeys($request->jobId));
 
-        // The same head can still start the fix run once the controller lease matches again.
+        // The same head can still start the fix run with the owning worker.
         self::assertSame(Store::RUNNING, $this->ci()->poll($request));
         self::assertCount(1, $this->store->processedEventKeys($request->jobId));
     }
@@ -158,14 +163,19 @@ final class CiControllerTest extends PublicationTestCase
         $request = $this->publishedJob();
         // Every check is neutral: no rerun can produce a `success`, so the path ends in awaitingAction.
         $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'neutral')], [self::workflowRun(10, 500, 'neutral')]);
-        // A stale controller lease (wrong token) makes transitionWaitingCi match no row, so the
-        // awaiting_action write must be aborted rather than reported as a success.
+        // A request whose worker identity no longer owns the job must be rejected before the
+        // awaiting_action write, rather than reported as a success.
         $stale = new PublicationRequest(
             $request->jobId, $request->runId, $request->branch, $request->worktree, $request->head,
-            $request->sessionId, $request->workerId, 'stale-token', $request->leaseGeneration,
+            $request->sessionId, 99, 'stale-token', $request->leaseGeneration,
         );
 
-        self::assertNull($this->ci()->poll($stale));
+        try {
+            $this->ci()->poll($stale);
+            self::fail('A request with a mismatched worker must be rejected.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('not owned by the controller', $e->getMessage());
+        }
         self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($request->jobId)['state'] ?? null);
         self::assertArrayNotHasKey('ci', $this->store->job($request->jobId)['diagnostics'] ?? []);
     }
@@ -250,14 +260,19 @@ final class CiControllerTest extends PublicationTestCase
     {
         $request = $this->publishedJob();
         $this->transport->httpErrors['check_runs'] = 403;
-        // A stale controller lease (wrong token) makes transitionWaitingCi match no row, so the
-        // fail-closed forbidden write must be aborted rather than reported as awaiting_action.
+        // A request whose worker identity no longer owns the job must be rejected before the
+        // fail-closed forbidden write, rather than reported as awaiting_action.
         $stale = new PublicationRequest(
             $request->jobId, $request->runId, $request->branch, $request->worktree, $request->head,
-            $request->sessionId, $request->workerId, 'stale-token', $request->leaseGeneration,
+            $request->sessionId, 99, 'stale-token', $request->leaseGeneration,
         );
 
-        self::assertNull($this->ci()->poll($stale));
+        try {
+            $this->ci()->poll($stale);
+            self::fail('A request with a mismatched worker must be rejected.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('not owned by the controller', $e->getMessage());
+        }
         self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($request->jobId)['state'] ?? null);
         self::assertArrayNotHasKey('ci', $this->store->job($request->jobId)['diagnostics'] ?? []);
     }

@@ -79,8 +79,8 @@ final class PublicationController
         $this->setLifecycleLabel($request, self::IN_PROGRESS, true);
         $this->setLifecycleLabel($request, self::DO_IT, false);
         $response = $this->respond($request, "Draft pull request #{$number} is ready for review orchestration.");
-        if (!$this->store->transition($request->jobId, Store::WAITING_CI_REVIEW, $request->workerId, $request->leaseToken, ($this->clock)())) {
-            throw new \RuntimeException('The coder lease was lost after publication; reconciliation is required before continuing.');
+        if (!$this->store->transitionToWaitingCiReview($request->jobId, $request->workerId, $this->controllerToken($request), ($this->clock)())) {
+            throw new \RuntimeException('The controller lease was lost after publication; reconciliation is required before continuing.');
         }
 
         return ['pull_request' => $pr, 'response' => $response];
@@ -284,7 +284,7 @@ final class PublicationController
     private function gate(PublicationRequest $request, bool $terminalCleanup = false): void
     {
         $job = $this->store->assertPublicationLease(
-            $request->jobId, $request->workerId, $request->leaseToken, $request->head, ($this->clock)(), $terminalCleanup,
+            $request->jobId, $request->workerId, $this->controllerToken($request), $request->head, ($this->clock)(), $terminalCleanup,
         );
         if ($job['branch'] !== $request->branch || $job['worktree'] !== $request->worktree
             || ($job['diagnostics']['local_result']['lease_generation'] ?? null) !== $request->leaseGeneration) {
@@ -300,6 +300,13 @@ final class PublicationController
         $this->diff->validate($request->worktree, $baseHead, $request->head);
     }
 
+    /** The controller's own lease token, read directly from storage; the worker never receives it. */
+    private function controllerToken(PublicationRequest $request): string
+    {
+        return $this->store->controllerLease($request->jobId, $request->workerId)['token']
+            ?? throw new \RuntimeException('The coder job is not owned by the controller.');
+    }
+
     /** @param array<string, mixed> $pr
      * @return array<string, mixed>
      */
@@ -307,9 +314,9 @@ final class PublicationController
     {
         $number = self::prNumber($pr);
         if (!$this->store->bindPullRequest(
-            $request->jobId, $request->workerId, $request->leaseToken, $request->head, $number, ($this->clock)(),
+            $request->jobId, $request->workerId, $this->controllerToken($request), $request->head, $number, ($this->clock)(),
         )) {
-            throw new \RuntimeException('The existing pull request could not be associated without a valid coder lease.');
+            throw new \RuntimeException('The existing pull request could not be associated without a valid controller lease.');
         }
 
         return $pr;

@@ -16,6 +16,8 @@ final class Worker
 {
     /** @var \Closure(string):AgentRunner */
     private readonly \Closure $runnerFactory;
+    /** @var \Closure():int */
+    private readonly \Closure $clock;
     private readonly Worktree $worktrees;
     private readonly ProcessSupervisor $supervisor;
     private readonly CheckRunner $checks;
@@ -34,12 +36,14 @@ final class Worker
         ?CheckRunner $checks = null,
         ?ResourceAdmission $admission = null,
         ?CleanupScheduler $cleanup = null,
+        ?\Closure $clock = null,
     ) {
         // Worker is an explicitly invoked process, unlike the long-lived Bot that constructs runners.
         // Prepare the disk-backed TMPDIR first: ExecutionEnvironment::apply() derives the
         // credential-free config directory from sys_get_temp_dir(), which reads (and caches) TMPDIR.
         $this->prepareTmpDir();
         ExecutionEnvironment::apply();
+        $this->clock = $clock ?? time(...);
         $this->runnerFactory = $runnerFactory ?? fn (string $worktree): AgentRunner => $this->claudeRunner($worktree);
         $this->worktrees = new Worktree($config->repository, $config->worktreeDir, $config->authorName, $config->authorEmail);
         $this->supervisor = $supervisor ?? new ProcessSupervisor();
@@ -56,7 +60,7 @@ final class Worker
         // CPU the admission check is protecting, so refusing before recovery could refuse forever.
         $this->recoverExpired();
         if ($this->workerId === 0) {
-            $this->workerId = $this->store->registerWorker();
+            $this->workerId = $this->store->registerWorker(now: ($this->clock)());
         }
         // Resource admission is a preflight: a refused job never starts and stays queued. The
         // one-worker setting is a concurrency limit only, not a substitute for these budgets.
@@ -66,7 +70,7 @@ final class Worker
 
             return null;
         }
-        $lease = $this->store->assign($this->workerId, $this->config->leaseSeconds);
+        $lease = $this->store->assign($this->workerId, $this->config->leaseSeconds, now: ($this->clock)());
         if ($lease === null) {
             return null;
         }
@@ -75,7 +79,7 @@ final class Worker
         $lock = $this->lock($jobId);
         if ($lock === null) {
             // A recovery pass may hold the lock briefly. Never turn that healthy race into a terminal failure.
-            $this->store->releaseLease($jobId, $this->workerId, $lease['lease_token']);
+            $this->store->releaseLease($jobId, $this->workerId, $lease['lease_token'], now: ($this->clock)());
 
             return null;
         }
@@ -105,7 +109,7 @@ final class Worker
         if ($job === null) {
             throw new \InvalidArgumentException('Coder job does not exist.');
         }
-        if (!$this->store->cancel($jobId, null, $reason)) {
+        if (!$this->store->cancel($jobId, ($this->clock)(), $reason)) {
             throw new \RuntimeException('Only an active or queued coder job can be cancelled.');
         }
         $diagnostics = $job['diagnostics'];
@@ -113,7 +117,7 @@ final class Worker
             $this->reconcileProcesses($diagnostics);
         } catch (\Throwable $e) {
             // The terminal state is already durable; cleanup failure must not hide that outcome.
-            $this->store->recordCancellationError($jobId, $e->getMessage());
+            $this->store->recordCancellationError($jobId, $e->getMessage(), ($this->clock)());
         }
         $this->scheduleCleanup($jobId, $this->worktreePath($jobId));
 
@@ -155,7 +159,7 @@ final class Worker
                 ],
             ]);
             $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Preparing isolated checkout');
-            if (!$this->store->transition($jobId, Store::RUNNING, $this->workerId, $lease['lease_token'])) {
+            if (!$this->store->transition($jobId, Store::RUNNING, $this->workerId, $lease['lease_token'], ($this->clock)())) {
                 throw new \RuntimeException('The coder lease was lost before execution.');
             }
 
@@ -275,7 +279,7 @@ final class Worker
             $diagnostics['local_result'] = $request->toArray();
             $diagnostics['phase'] = 'publication_requested';
             $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Local commit awaits controller publication');
-            if (!$this->store->transition($jobId, Store::AWAITING_ACTION, $this->workerId, $lease['lease_token'])) {
+            if (!$this->store->transition($jobId, Store::AWAITING_ACTION, $this->workerId, $lease['lease_token'], ($this->clock)(), $this->config->leaseSeconds)) {
                 return $this->interruptedResult($jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
             }
 
@@ -289,7 +293,7 @@ final class Worker
                 return $this->cancelledResult($jobId, $runId, $branch, $path, $head, $sessionId);
             }
             $diagnostics['error'] = $e->getMessage();
-            if ($this->store->fail($jobId, $this->workerId, $lease['lease_token'], $e->getMessage(), $diagnostics)) {
+            if ($this->store->fail($jobId, $this->workerId, $lease['lease_token'], $e->getMessage(), $diagnostics, ($this->clock)())) {
                 $this->scheduleCleanup($jobId, $this->worktreePath($jobId));
 
                 return new LocalResult(LocalResult::FAILED, $jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
@@ -301,7 +305,7 @@ final class Worker
 
     private function recoverExpired(): void
     {
-        foreach ($this->store->reconcileExpiredLeases() as $jobId) {
+        foreach ($this->store->reconcileExpiredLeases(($this->clock)()) as $jobId) {
             $lock = $this->lock($jobId);
             if ($lock === null) {
                 continue;
@@ -317,7 +321,7 @@ final class Worker
                 }
                 $requeue = true;
             } catch (\Throwable $e) {
-                if ($this->store->failReconciliation($jobId, $e->getMessage())) {
+                if ($this->store->failReconciliation($jobId, $e->getMessage(), ($this->clock)())) {
                     $this->scheduleCleanup($jobId, $this->worktreePath($jobId));
                 }
             } finally {
@@ -326,7 +330,7 @@ final class Worker
             }
             if ($requeue) {
                 // Publish the queued state only after releasing the local lock.
-                $this->store->requeue($jobId);
+                $this->store->requeue($jobId, ($this->clock)());
             }
         }
     }
@@ -362,7 +366,7 @@ final class Worker
         }
         if (microtime(true) >= $nextHeartbeat) {
             $nextHeartbeat = microtime(true) + max(0.1, $this->config->leaseSeconds / 3);
-            if (!$this->store->heartbeat($jobId, $this->workerId, $lease['lease_token'], $this->config->leaseSeconds)) {
+            if (!$this->store->heartbeat($jobId, $this->workerId, $lease['lease_token'], $this->config->leaseSeconds, ($this->clock)())) {
                 return true;
             }
         }
@@ -386,6 +390,7 @@ final class Worker
     {
         if (!$this->store->updateContext(
             $jobId, $this->workerId, $lease['lease_token'], $head, $sessionId, $path, $diagnostics, $progress,
+            now: ($this->clock)(),
             branch: is_string($diagnostics['branch'] ?? null) ? $diagnostics['branch'] : null,
         )) {
             throw new \RuntimeException('The coder lease was lost while persisting execution state.');

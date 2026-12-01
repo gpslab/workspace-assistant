@@ -45,36 +45,18 @@ final class PublicationControllerTest extends PublicationTestCase
         self::assertSame([['name' => PublicationController::IN_PROGRESS]], $this->transport->issues['acme/repo#7']['labels']);
     }
 
-    public function testNewLeaseGenerationReusesConfirmedJobAndHeadKeys(): void
+    public function testPublishedJobKeepsControllerOwnershipInsteadOfRequeueing(): void
     {
         $request = $this->job();
-        $controller = $this->controller();
-        $controller->publish($request, 'Implement fixture', 'Body');
-        self::assertSame([$request->jobId], $this->store->reconcileExpiredLeases(400));
-        self::assertTrue($this->store->requeue($request->jobId, 401));
-        $lease = $this->store->assign(1, 300, 402);
-        self::assertNotNull($lease);
-        self::assertSame(2, $lease['lease_generation']);
+        $this->controller()->publish($request, 'Implement fixture', 'Body');
+        $token = $this->store->controllerLease($request->jobId, 1)['token'] ?? null;
+        self::assertNotNull($token);
+
+        self::assertSame([], $this->store->reconcileExpiredLeases(400), 'A published job is exempt from worker recovery.');
+        self::assertFalse($this->store->requeue($request->jobId, 401), 'A controller-owned job cannot be requeued.');
         $job = $this->store->job($request->jobId);
-        self::assertNotNull($job);
-        $diagnostics = $job['diagnostics'];
-        $diagnostics['local_result']['lease_generation'] = 2;
-        self::assertTrue($this->store->updateContext(
-            $request->jobId, 1, $lease['lease_token'], diagnostics: $diagnostics, now: 403,
-        ));
-        self::assertTrue($this->store->transition($request->jobId, Store::RUNNING, 1, $lease['lease_token'], 404));
-        self::assertTrue($this->store->transition($request->jobId, Store::AWAITING_ACTION, 1, $lease['lease_token'], 405));
-        $retry = new \GpsLab\WorkspaceAssistant\Coder\PublicationRequest(
-            $request->jobId, $request->runId, $request->branch, $request->worktree, $request->head,
-            $request->sessionId, 1, $lease['lease_token'], 2,
-        );
-        $this->now = 406;
-
-        $controller->publish($retry, 'Implement fixture', 'Body');
-
-        self::assertCount(1, $this->transport->pullRequests);
-        self::assertCount(1, $this->transport->comments['acme/repo#7']);
-        self::assertCount(1, $this->transport->writes('push'));
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state'] ?? null);
+        self::assertSame($token, $this->store->controllerLease($request->jobId, 1)['token'] ?? null, 'The controller token is stable.');
     }
 
     public function testExistingBranchAndPullRequestAreReconciledWithoutDuplicates(): void
@@ -115,24 +97,47 @@ final class PublicationControllerTest extends PublicationTestCase
         self::assertFalse($this->transport->pullRequests['acme/repo#70']['draft']);
     }
 
-    public function testExpiredLeaseRejectsAllWrites(): void
+    public function testExpiredControllerLeaseRejectsAllWrites(): void
     {
         $request = $this->job();
-        $this->now = 400;
+        $this->now = 500;
 
         try {
             $this->controller()->publish($request, 'Title', 'Body');
-            self::fail('An expired lease must fail closed.');
+            self::fail('An expired controller lease must fail closed.');
         } catch (\RuntimeException $e) {
             self::assertStringContainsString('lease', $e->getMessage());
         }
         self::assertSame([], $this->transport->writes());
     }
 
+    public function testPublicationSucceedsUnderControllerLeaseAfterWorkerLeaseExpiry(): void
+    {
+        $request = $this->job();
+        // The worker lease (assigned at 100 for 300 s) has expired, but the controller lease is valid.
+        $this->now = 401;
+        $controller = $this->controller();
+
+        $published = $controller->publish($request, 'Title', 'Body');
+        $controller->markReady($request);
+        $controller->respond($request, 'A controller response');
+        $controller->setLifecycleLabel($request, PublicationController::DO_IT, true);
+
+        self::assertSame(70, $published['pull_request']['number']);
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($request->jobId)['state'] ?? null);
+        self::assertCount(1, $this->transport->writes('push'));
+        self::assertCount(1, $this->transport->writes('ready'));
+        self::assertCount(2, $this->transport->writes('comment'));
+        self::assertSame(
+            [PublicationController::IN_PROGRESS, PublicationController::DO_IT],
+            array_map(static fn (array $call): string => (string) $call['parameters']['label'], $this->transport->writes('add_label')),
+        );
+    }
+
     public function testCancellationAfterLocalCompletionRejectsAllWrites(): void
     {
         $request = $this->job();
-        self::assertTrue($this->store->requestCancellation($request->jobId, 1, $request->leaseToken, 'author', 104));
+        self::assertTrue($this->store->requestCancellation($request->jobId, 1, $this->store->controllerLease($request->jobId, 1)['token'] ?? '', 'author', 104));
 
         $this->expectException(\RuntimeException::class);
         try {
