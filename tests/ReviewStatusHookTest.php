@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Tests;
 
+use GpsLab\WorkspaceAssistant\Coder\Review\ReviewMarker;
 use GpsLab\WorkspaceAssistant\Opencode\OpencodeNdjsonParser;
+use GpsLab\WorkspaceAssistant\ReviewCommitHook;
 use GpsLab\WorkspaceAssistant\ReviewStatusHook;
 use GpsLab\WorkspaceAssistant\TurnRecord;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -730,6 +732,117 @@ final class ReviewStatusHookTest extends TestCase
         self::assertFileExists(ReviewStatusHook::markerPath($dir, 'ses-1'));
         self::assertSame(['C2'], ReviewStatusHook::consumeIdsMarker($dir, 'ses-2'));
         self::assertSame([], glob($dir.'/empty/*'));
+
+        exec('rm -rf '.escapeshellarg($dir));
+    }
+
+    public function testMarkerPromptLinesNameTheRunAndEachReviewedSha(): void
+    {
+        $other = 'fedcba9876543210fedcba9876543210fedcba98';
+        $lines = ReviewStatusHook::markerPromptLines('run-7', ['gpslab/ws#7' => self::SHA, 'gpslab/other#9' => $other]);
+
+        self::assertCount(3, $lines);
+        self::assertStringContainsString('run-7', $lines[1]);
+        self::assertStringContainsString(self::SHA, $lines[1]);
+        self::assertStringContainsString('gpslab/other#9', $lines[2]);
+        self::assertStringContainsString($other, $lines[2]);
+    }
+
+    public function testMarkerPromptLinesAreEmptyWithoutAReviewedSha(): void
+    {
+        self::assertSame([], ReviewStatusHook::markerPromptLines('run-7', []));
+        self::assertSame([], ReviewStatusHook::markerPromptLines('run-7', ['bad#1' => 'not-a-sha']));
+    }
+
+    private static function markerTurn(string $body): TurnRecord
+    {
+        $command = 'gh api repos/o/r/pulls/1/reviews -f commit_id='.self::SHA.' -f event=APPROVE -f body="'.$body.'"';
+        $lines = [self::user('review a#1'), self::bash('t1', $command), self::toolResult('t1')];
+
+        return ReviewStatusHook::turnRecord($lines, '🟢 Merge');
+    }
+
+    public function testMarkerErrorAcceptsABoundMarker(): void
+    {
+        self::assertNull(ReviewStatusHook::markerError(self::markerTurn(ReviewMarker::produce('run-7', self::SHA)), 'run-7', ['gpslab/ws#1' => self::SHA]));
+    }
+
+    public function testMarkerErrorRejectsAMissingMarker(): void
+    {
+        $error = ReviewStatusHook::markerError(self::markerTurn('C1 — fixed'), 'run-7', ['gpslab/ws#1' => self::SHA]);
+
+        self::assertNotNull($error);
+        self::assertStringContainsString('no (or not exactly one) authenticated marker', $error);
+    }
+
+    public function testMarkerErrorRejectsAWrongRunId(): void
+    {
+        $error = ReviewStatusHook::markerError(self::markerTurn(ReviewMarker::produce('other-run', self::SHA)), 'run-7', ['gpslab/ws#1' => self::SHA]);
+
+        self::assertNotNull($error);
+        self::assertStringContainsString("not the expected run id 'run-7'", $error);
+    }
+
+    public function testMarkerErrorRejectsANonReviewedSha(): void
+    {
+        $other = 'ffffffffffffffffffffffffffffffffffffffff';
+        $error = ReviewStatusHook::markerError(self::markerTurn(ReviewMarker::produce('run-7', $other)), 'run-7', ['gpslab/ws#1' => self::SHA]);
+
+        self::assertNotNull($error);
+        self::assertStringContainsString('not a reviewed SHA', $error);
+    }
+
+    public function testMarkerErrorPassesWithoutARunIdOrRecordedSha(): void
+    {
+        self::assertNull(ReviewStatusHook::markerError(self::markerTurn('no marker'), '', ['gpslab/ws#1' => self::SHA]));
+        self::assertNull(ReviewStatusHook::markerError(self::markerTurn('no marker'), 'run-7', []));
+    }
+
+    public function testDecideTurnBlocksAReviewWhoseMarkerIsWrongAndReleasesOnRepeat(): void
+    {
+        $turn = self::markerTurn('C1 — fixed');
+
+        self::assertSame(ReviewStatusHook::BLOCK, ReviewStatusHook::decideTurn($turn, false, null, 'run-7', ['gpslab/ws#1' => self::SHA]));
+        self::assertSame(ReviewStatusHook::MISSING, ReviewStatusHook::decideTurn($turn, true, null, 'run-7', ['gpslab/ws#1' => self::SHA]));
+    }
+
+    /** Real path: the Stop hook script enforces the marker against the run id and the reviewed SHA. */
+    public function testStopHookEnforcesTheAuthenticatedMarker(): void
+    {
+        $dir = sys_get_temp_dir().'/rsh-'.bin2hex(random_bytes(4));
+        mkdir($dir);
+        $shasFile = ReviewCommitHook::writeShas($dir, 'run-7', ['gpslab/ws#1' => self::SHA]);
+        $transcript = $dir.'/t.jsonl';
+        $run = static function (string $body) use ($dir, $transcript, $shasFile): array {
+            $command = 'gh api repos/o/r/pulls/1/reviews -f commit_id='.self::SHA.' -f event=APPROVE -f body="'.$body.'"';
+            file_put_contents($transcript, implode("\n", [
+                self::user('review a#1'),
+                self::bash('t1', $command),
+                self::toolResult('t1'),
+            ])."\n");
+            $stdin = (string) json_encode(['session_id' => 's1', 'transcript_path' => $transcript, 'last_assistant_message' => '🟢 Merge']);
+            $proc = proc_open(
+                [PHP_BINARY, dirname(__DIR__).'/bin/review-stop-hook.php', $dir],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes,
+                null,
+                array_merge(getenv(), [ReviewStatusHook::MARKER_RUN_ENV => 'run-7', ReviewCommitHook::SHAS_ENV => $shasFile]),
+            );
+            self::assertIsResource($proc);
+            fwrite($pipes[0], $stdin);
+            fclose($pipes[0]);
+            $out = (string) stream_get_contents($pipes[1]);
+            proc_close($proc);
+
+            return [$out, json_decode($out, true)];
+        };
+
+        // The correct marker passes; a missing marker blocks — the positive control: remove the marker
+        // check and this turn would pass a review the standalone collector would reject.
+        self::assertSame('', $run(ReviewMarker::produce('run-7', self::SHA))[0]);
+        [, $wrong] = $run('C1 — fixed');
+        self::assertSame('block', $wrong['decision']);
+        self::assertStringContainsString('authenticated marker', $wrong['reason']);
 
         exec('rm -rf '.escapeshellarg($dir));
     }

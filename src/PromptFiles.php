@@ -39,6 +39,7 @@ final class PromptFiles
         'review_status_reason',
         'review_status_reason_no_verdict',
         'review_status_reason_ids',
+        'review_status_reason_marker',
         'review_status_reason_steps',
         'review_status_reason_ids_gitlab',
         'review_status_reason_steps_gitlab',

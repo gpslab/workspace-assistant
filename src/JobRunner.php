@@ -229,6 +229,17 @@ final class JobRunner implements JobLauncher, RunControl
             }
         }
 
+        // Manual review: emit the authenticated review marker (the actual run id and reviewed SHA) into
+        // the prompt and hand the run id to the Stop hook, so a published review is bound to this run.
+        // An epic review run keeps its own `epic:` marker and identity model.
+        if ($kind === RunKind::KIND_CHAT && $mode === SystemPrompt::MODE_REVIEW && $gateRunId !== null) {
+            $markerLines = ReviewStatusHook::markerPromptLines($gateRunId, $reviewShas);
+            if ($markerLines !== []) {
+                $env[ReviewStatusHook::MARKER_RUN_ENV] = $gateRunId;
+                $prompt .= "\n\n".implode("\n", $markerLines);
+            }
+        }
+
         // AUTO_COMMIT=0: the state of the tree before the process can touch it.
         $this->runState->runTreeSnapshot = null;
         $this->runState->runTreeSnapshotError = null;
@@ -295,6 +306,9 @@ final class JobRunner implements JobLauncher, RunControl
             // repeat of a review turn whose status was missing after the run before it.
             'ids_path' => $idsPath,
             'review_repeated' => false,
+            // The reviewed commit per PR of a manual review, carried to the repeat (see repeatReviewRun)
+            // so its marker and SHA binding stay bound to the same commits.
+            'review_shas' => $reviewShas,
         ];
 
         // The topic of the last job that touched the tree owns the commit/discard decision.
@@ -671,9 +685,13 @@ final class JobRunner implements JobLauncher, RunControl
         }
 
         $ids = $this->reviewFindingIds();
+        // The manual review's marker (run id + reviewed SHA) carries over to the check; an epic review
+        // run keeps its own `epic:` marker, so it passes no marker.
+        $markerRunId = $kind === RunKind::KIND_CHAT ? (string) ($context['pm_gate_run_id'] ?? '') : '';
+        $markerShas = $kind === RunKind::KIND_CHAT ? (array) ($context['review_shas'] ?? []) : [];
         // Whether this is the run after the repeat: on Claude Code the same question is what
         // `stop_hook_active` of the second stop answers.
-        $decision = ReviewStatusHook::decideTurn($turn, $context['review_repeated'] ?? false, $ids);
+        $decision = ReviewStatusHook::decideTurn($turn, $context['review_repeated'] ?? false, $ids, $markerRunId, $markerShas);
         if ($decision === ReviewStatusHook::PASS) {
             return false;
         }
@@ -691,6 +709,8 @@ final class JobRunner implements JobLauncher, RunControl
             $ids,
             static fn (\Throwable $e) => Log::line('review status check: reason text not loaded: '.$e->getMessage()),
             $this->config->forge,
+            $markerRunId,
+            $markerShas,
         );
         $previous = $this->runState->activeJob;
         Log::line('review status check: repeating the turn in session '.$claude->sessionId);
@@ -698,7 +718,9 @@ final class JobRunner implements JobLauncher, RunControl
             // The findings of this review are passed on: the repeat answers for the same list. The
             // outbox files of the finished run are kept (clearOutbox=false) and go out with the
             // repeat's reply when it is delivered. An epic review repeats as an epic run: the same
-            // kind, slug and run, so the repeat is a full epic run judged by its signal again.
+            // kind, slug and run, so the repeat is a full epic run judged by its signal again. The
+            // manual review repeat also carries the same reviewed SHAs, so its marker and SHA binding
+            // stay bound to the same commits.
             $isEpic = $kind === RunKind::KIND_EPIC;
             $error = $this->launchJob(
                 $context['chat_id'],
@@ -714,6 +736,7 @@ final class JobRunner implements JobLauncher, RunControl
                 $isEpic ? $context['epic_run'] : null,
                 idsPath: $context['ids_path'] ?? null,
                 localeCode: $context['locale'],
+                reviewShas: $markerShas,
                 model: $context['model'],
                 clearOutbox: false,
             );
@@ -804,6 +827,7 @@ final class JobRunner implements JobLauncher, RunControl
                 $context['queue_id'],
                 localeCode: $context['locale'],
                 idsPath: $context['ids_path'] ?? null,
+                reviewShas: $context['review_shas'] ?? [],
                 model: $context['model'],
                 clearOutbox: false,
             );

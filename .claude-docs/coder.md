@@ -214,13 +214,13 @@ automatic same-SHA review request is added.
 
 Manual Assistant review remains engine-mediated: the review engine's per-run environment receives only
 the per-run reviewer credential (`CODER_REVIEWER_GITHUB_TOKEN`, see the reviewer env template), and the
-existing SHA hooks keep binding publication to the reviewed SHA. The coder engine remains credential-free.
-`ReviewMarker` provides the marker production/validation grammar, but no entry point in `src/` or `bin/`
-yet emits the marker on the engine-mediated review path, so the actual run id and reviewed SHA are not
-yet written into a published review; wiring that emission and its real-path test is a later task. These
-components are not yet active in production: no entry point constructs the `ReviewController`, and the
-`CODER_REVIEW_*` settings therefore currently have no effect until the standalone review loop (a later
-task) wires them, mirroring the resource-admission note.
+existing SHA hooks keep binding publication to the reviewed SHA. The engine-mediated path also emits the
+authenticated marker now: `JobRunner` injects `ReviewMarker::produce()` — the actual run id and reviewed
+SHA — into the review prompt, and `ReviewStatusHook` requires the published review body to carry that
+exact marker (an epic review run keeps its own `epic:` marker). The coder engine remains credential-free.
+These components are not yet active in production: no entry point constructs the `ReviewController`, and
+the `CODER_REVIEW_*` settings therefore currently have no effect until the standalone review loop (a
+later task) wires them, mirroring the resource-admission note.
 
 ## Terminal reconciliation and explicit retry
 
