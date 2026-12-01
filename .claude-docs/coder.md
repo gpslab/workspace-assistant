@@ -173,6 +173,50 @@ selected for a CI operation and no global `GH_TOKEN`/`GH_CONFIG_DIR` is switched
 are initial, unmeasured defaults configured through `CODER_CI_*` and clamped in `Coder\Ci\Config`.
 Red default-branch CI remains outside the standalone worker.
 
+## Trusted review findings, fixes and bounded rebuttals
+
+`Coder\Review\Finding` is the immutable standalone finding. Its identity is the immutable id
+`source_type:source_id` (`review`, `review_comment` or `comment` plus the GitHub object id), which is
+used for deduplication and coder responses. The positional `C1…CN` aliases stay in the epic
+cold-review flow (`Epic\ColdFindings`) and are never standalone identity. Every finding persists its
+source type/id, author, body, path/line, `commit_id` (the reviewed SHA), `original_commit_id` (the SHA
+it was first published against), the `outdated` flag and the `collected_head` (the PR head read when it
+was collected) in the `coder_findings` table. `Store::activeFindings()` returns only findings that are
+not outdated and collected against the requested head, so an old or outdated finding cannot drive a
+change to a new head without explicit re-evaluation; `markFindingsOutdated()` re-binds older findings
+when a new head is collected.
+
+`Coder\Review\ReviewTrust` enforces three distinct actors — the human author, the reviewer service user
+and the coder service user — and rejects a reviewer equal to the human author's personal login. A
+machine finding is accepted only from the configured cold reviewer (the reviewer service user). A manual
+Assistant review is accepted only when published by the reviewer service user with the authenticated
+marker `Coder\Review\ReviewMarker` (`<!-- openronin:review run=<run-id> sha=<sha> -->`), validated
+against the actual reviewer login and bound to the actual review run id and reviewed SHA; a copied or
+marker-only body is rejected. A coder comment is accepted only from the repository-assigned coder login
+and must carry the compatibility `openronin:bot` marker; a login merely listed in `OPENRONIN_LOGINS` is
+not sufficient for standalone routing, and reviewer/coder identities cannot substitute for each other.
+Trusted humans, if enabled, are explicitly allowlisted (`CODER_REVIEW_TRUSTED_HUMANS`, empty by
+default); arbitrary comments remain untrusted.
+
+`Coder\Review\ReviewController` applies coder feedback to trusted findings. A fix response references
+the immutable finding id and carries a commit plus verification evidence; a rebuttal is an argued
+disagreement grounded in code, contract or a reproducible check, creates no commit and does not advance
+the pull request. Responses are published through the controller's coder identity
+(`PublicationController::respondToFinding`) with the immutable id in the idempotency key and marker, and
+are reconciled after a crash before any retry. Dispute rounds are recorded on the job's `dispute_count`
+(separate from `retry_count` and from reviewed commits) and stop and escalate with evidence at the
+configured `CODER_REVIEW_MAX_DISPUTE_ROUNDS` ceiling. Re-review stays manual: the human author reopens
+or marks the pull request ready for cold review, or invokes the existing manual Assistant review; no
+automatic same-SHA review request is added.
+
+Manual Assistant review remains engine-mediated: the review engine's per-run environment receives only
+the per-run reviewer credential (`CODER_REVIEWER_GITHUB_TOKEN`, see the reviewer env template), the
+existing SHA hooks keep binding publication to the reviewed SHA, and the authenticated marker path
+emits the actual run id and reviewed SHA. The coder engine remains credential-free. These components
+are not yet active in production: no entry point constructs the `ReviewController`, and the
+`CODER_REVIEW_*` settings therefore currently have no effect until the standalone review loop (a later
+task) wires them, mirroring the resource-admission note.
+
 ## Terminal reconciliation and explicit retry
 
 `LifecycleController` maps a merged PR to `done`; a closed-unmerged PR, closed issue or author

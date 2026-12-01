@@ -178,6 +178,37 @@ final class PublicationController
         );
     }
 
+    /**
+     * Publish one coder response to a trusted finding, referencing the immutable finding id. The marker
+     * and idempotency key carry the finding id, not a message hash, so a response is reconciled and
+     * deduplicated by the finding it answers. A rebuttal response advances no state and creates no commit.
+     *
+     * @return array<string, mixed>
+     */
+    public function respondToFinding(PublicationRequest $request, string $findingId, string $kind, string $message): array
+    {
+        if (!in_array($kind, ['fix', 'rebuttal'], true)) {
+            throw new \InvalidArgumentException("A finding response kind must be fix or rebuttal, not '{$kind}'.");
+        }
+        $issue = $this->issue($request);
+        $key = $this->prefix($request).':finding-response:'.$findingId.':'.$kind;
+        $marker = '<!-- openronin:finding-response:'.$findingId.':'.$kind.' -->';
+        $body = self::BOT_MARKER."\n".$marker."\n".$message;
+
+        return $this->operation($request, IdentityRouter::COMMENT, $key, ['issue' => $issue, 'finding' => $findingId, 'kind' => $kind, 'marker' => $marker],
+            function () use ($request, $issue, $marker): ?array {
+                foreach ($this->github(IdentityRouter::PR_FIND)->comments($this->repository($request), $issue) as $comment) {
+                    if (str_contains((string) ($comment['body'] ?? ''), $marker)) {
+                        return $comment;
+                    }
+                }
+
+                return null;
+            },
+            fn (): array => $this->github(IdentityRouter::COMMENT)->comment($this->repository($request), $issue, $body),
+        );
+    }
+
     /** @param array<string, mixed> $payload
      * @param \Closure():?array<string, mixed> $reconcile
      * @param \Closure():array<string, mixed>  $write
