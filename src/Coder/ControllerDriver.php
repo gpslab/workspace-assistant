@@ -24,14 +24,26 @@ use GpsLab\WorkspaceAssistant\Log;
  * Before every gated write the driver reclaims or extends the controller lease through
  * {@see Store::renewControllerLease()}, so a controller-owned job cannot hold the single worker slot
  * past `CODER_LEASE_SECONDS`. One job's failure is isolated and logged; a deterministic publication
- * refusal terminates the job immediately, and any other failure is retried only up to the configured
- * ceiling.
+ * refusal terminates the job immediately, a transient publish failure is bounded by a consecutive
+ * retry ceiling, and a polling failure on an already-published job is only logged and retried on the
+ * next pass.
  */
 final class ControllerDriver
 {
+    private const string REFUSAL_RETRY_CEILING = 'retry ceiling exhausted';
+
     private float $lastPollAt = 0.0;
     /** @var \Closure():int */
     private readonly \Closure $clock;
+
+    /**
+     * Consecutive transient publish failures per job, used only to bound the publish branch. Polling
+     * failures on an already-published job are never counted here. The counter resets on the first
+     * successful publish, so unrelated blips separated by success cannot add up to a terminal state.
+     *
+     * @var array<int, int>
+     */
+    private array $publishFailures = [];
 
     /** @param \Closure():int|null $clock */
     public function __construct(
@@ -110,10 +122,13 @@ final class ControllerDriver
             try {
                 $this->process($job, $deadline);
             } catch (\Throwable $e) {
-                // One job never blocks another job or the Telegram loop. A transient failure is
-                // retried on a later pass; the retry ceiling below turns exhaustion into a terminal state.
+                // One job never blocks another job or the Telegram loop. Only a failed publish attempt
+                // (an awaiting_action job with no PR) is bounded by the retry ceiling; a polling failure
+                // on an already-published job is merely logged and retried on the next pass.
                 Log::line("warning: coder controller job {$job['id']} failed: ".$e->getMessage());
-                $this->retryOrTerminate($job, $e);
+                if ($this->isPublishCandidate($job)) {
+                    $this->publishFailure($job, $e);
+                }
             }
         }
 
@@ -130,7 +145,7 @@ final class ControllerDriver
         $this->renew($job);
 
         if ($job['state'] === Store::AWAITING_ACTION) {
-            if ($job['pull_request_number'] === null && ($job['diagnostics']['local_result']['kind'] ?? null) === 'publication_request') {
+            if ($this->isPublishCandidate($job)) {
                 $this->publish($request, $job, $deadline);
 
                 return;
@@ -166,27 +181,37 @@ final class ControllerDriver
         $body = "Implements {$repository}#{$number}.\n\nCloses #{$number}";
         try {
             $this->publication->publish($request, $title, $body);
+            unset($this->publishFailures[$job['id']]);
         } catch (PublicationRefused $e) {
-            $this->refuse($request, $e->getMessage());
+            $this->refuse($request, $e->reason);
 
             return;
         }
     }
 
     /** @param array<string, mixed> $job */
-    private function retryOrTerminate(array $job, \Throwable $e): void
+    private function publishFailure(array $job, \Throwable $e): void
     {
-        $request = $this->publicationRequest($job);
-        $this->store->recordRetry($job['id'], 'controller pass: '.$e->getMessage(), ['at' => ($this->clock)()]);
-        $current = $this->store->job($job['id']);
-        if ($current !== null && ($current['retry_count'] ?? 0) >= $this->config->maxAttempts) {
-            $this->refuse($request, 'the controller publication retry ceiling was exhausted: '.$e->getMessage());
+        $this->store->recordRetry($job['id'], 'controller publish: '.$e->getMessage(), ['at' => ($this->clock)()]);
+        $failures = ($this->publishFailures[$job['id']] ?? 0) + 1;
+        $this->publishFailures[$job['id']] = $failures;
+        if ($failures >= $this->config->maxAttempts) {
+            $this->refuse($this->publicationRequest($job), self::REFUSAL_RETRY_CEILING);
         }
     }
 
-    /** A deterministic refusal ends in a terminal state: a safe comment, cancellation and cleanup. */
+    /** @param array<string, mixed> $job */
+    private function isPublishCandidate(array $job): bool
+    {
+        return $job['state'] === Store::AWAITING_ACTION
+            && $job['pull_request_number'] === null
+            && ($job['diagnostics']['local_result']['kind'] ?? null) === 'publication_request';
+    }
+
+    /** A terminal refusal ends the job with a fixed, safe comment, cancellation and cleanup. */
     private function refuse(PublicationRequest $request, string $reason): void
     {
+        unset($this->publishFailures[$request->jobId]);
         $this->renewFor($request);
         $this->publication->respond($request, 'The standalone coder publication was refused and the job was cancelled: '.$reason, true);
         $this->lifecycle->cancel($request, $reason);

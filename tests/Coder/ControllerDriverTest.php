@@ -11,6 +11,7 @@ use GpsLab\WorkspaceAssistant\Coder\ControllerConfig;
 use GpsLab\WorkspaceAssistant\Coder\ControllerDriver;
 use GpsLab\WorkspaceAssistant\Coder\Publication\CleanupScheduler;
 use GpsLab\WorkspaceAssistant\Coder\Publication\LifecycleController;
+use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationRefused;
 use GpsLab\WorkspaceAssistant\Coder\Routing;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Env;
@@ -108,7 +109,14 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertSame(Store::CANCELLED, $job['state']);
         self::assertNotNull($job['cleanup_scheduled_at']);
         self::assertSame(0, $job['retry_count'], 'A deterministic refusal is never retried.');
-        self::assertNotEmpty($this->transport->comments['acme/repo#7'] ?? []);
+
+        $comments = $this->transport->comments['acme/repo#7'] ?? [];
+        self::assertCount(1, $comments);
+        $body = (string) $comments[0]['body'];
+        self::assertStringContainsString('The standalone coder publication was refused and the job was cancelled', $body);
+        self::assertStringContainsString(PublicationRefused::PROTECTED_PATH, $body, 'The comment posts the fixed safe category.');
+        self::assertStringNotContainsString('.env', $body, 'The comment must not leak the protected path.');
+        self::assertStringNotContainsString('SECRET=1', $body, 'The comment must not leak the secret material.');
     }
 
     public function testTransientFailureIsBoundedByTheRetryCeiling(): void
@@ -130,19 +138,90 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertSame(Store::CANCELLED, $job['state']);
     }
 
+    public function testPollingFailureNeverCancelsPublishedJob(): void
+    {
+        $request = $this->job();
+        $driver = $this->driver(maxAttempts: 2);
+        $driver->poll(); // publish -> waiting_ci_review with an associated pull request
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state']);
+        $branchKey = 'acme/repo:'.$request->branch;
+        self::assertArrayHasKey($branchKey, $this->transport->branches);
+
+        // The PR read keeps failing with a 500 for more passes than the publish retry ceiling.
+        $this->transport->httpErrors['pr'] = 500;
+        for ($i = 0; $i < 5; ++$i) {
+            $this->now += 10;
+            $driver->poll();
+        }
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state'], 'Polling failures must not cancel an already-published job.');
+        self::assertSame(0, $job['retry_count'], 'Polling failures are never counted against the publish ceiling.');
+        self::assertArrayHasKey($branchKey, $this->transport->branches, 'The PR branch must not be deleted.');
+    }
+
+    public function testExpiredControllerLeaseIsRenewedBeforePublish(): void
+    {
+        $request = $this->job();
+        $this->now = 500; // past the controller lease established at now=103 (+300 s)
+        $driver = $this->driver();
+
+        self::assertSame(1, $driver->poll());
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state'], 'The publish step must succeed after the lease is reclaimed.');
+        $lease = $this->store->controllerLease($request->jobId, $request->workerId);
+        self::assertNotNull($lease);
+        self::assertSame(500 + 300, $lease['expires_at'], 'The expired controller lease must be extended to now + leaseSeconds.');
+    }
+
+    public function testExpiredControllerLeaseWithoutRenewalFailsClosed(): void
+    {
+        $request = $this->job();
+        $this->now = 500; // expired and not renewed: the gate must reject the write before any side effect
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('lease, cancellation state or expected head is stale');
+        try {
+            $this->controller()->publish($request, 'Title', 'Body');
+        } finally {
+            self::assertSame([], $this->transport->writes(), 'An unrenewed expired lease must not reach any write.');
+        }
+    }
+
     public function testEscalatedJobObservesMergedPullRequest(): void
     {
         $request = $this->job();
-        $lease = $this->store->controllerLease($request->jobId, $request->workerId);
-        self::assertNotNull($lease);
-        $this->transport->pullRequests['acme/repo#70'] = $this->transport->newPr('acme/repo', 70, $request->branch, 'T', 'B');
-        self::assertTrue($this->store->bindPullRequest($request->jobId, $request->workerId, $lease['token'], $request->head, 70, $this->now));
-        $this->transport->pullRequests['acme/repo#70']['merged'] = true;
-
-        self::assertSame(1, $this->driver()->poll());
+        $driver = $this->driver();
+        $driver->poll(); // publish -> waiting_ci_review with an associated pull request
         $job = $this->store->job($request->jobId);
         self::assertNotNull($job);
-        self::assertSame(Store::DONE, $job['state']);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state']);
+        self::assertIsInt($job['pull_request_number']);
+
+        // Escalate through the real CI path: a completed set with no `success` fails closed back to
+        // awaiting_action, the awaited author-action state the driver must still drive to its terminal.
+        $this->now = 110;
+        $this->transport->checkRuns['acme/repo:'.$request->head] = [self::checkRun(100, 'neutral')];
+        $this->transport->workflowRuns['acme/repo:'.$request->head] = [];
+        $driver->poll();
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state'], 'CI must escalate the job back to awaiting_action.');
+        $number = $job['pull_request_number'];
+        self::assertIsInt($number);
+
+        $this->transport->pullRequests['acme/repo#'.$number]['merged'] = true;
+        $this->now = 120;
+        $driver->poll();
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::DONE, $job['state'], 'An escalated job must observe a merged PR and reach done.');
     }
 
     public function testPollsCiForAWaitingCiReviewJob(): void

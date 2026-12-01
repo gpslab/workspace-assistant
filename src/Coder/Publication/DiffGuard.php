@@ -25,30 +25,32 @@ final readonly class DiffGuard
     public function validate(string $worktree, string $baseHead, string $expectedHead): array
     {
         if (preg_match('/^[0-9a-f]{40}$/i', $baseHead) !== 1 || preg_match('/^[0-9a-f]{40}$/i', $expectedHead) !== 1) {
-            throw new PublicationRefused('Coder publication requires complete base and expected head SHAs.');
+            throw new PublicationRefused('Coder publication requires complete base and expected head SHAs.', PublicationRefused::MALFORMED_SHA);
         }
         // Neutralize engine-controlled repository configuration (hooks, fsmonitor, filters, network
         // redirects) and add the exact safe.directory once, for every git call in this validation.
         $environment = GitNeutralizer::environment(ExecutionEnvironment::sanitize(), $worktree);
         $head = $this->git($worktree, $environment, ['rev-parse', 'HEAD']);
+        // A state race (a moving worktree or a concurrent writer) is transient, not a deterministic
+        // refusal, so it goes through the bounded retry instead of cancelling a valid job at once.
         if (!hash_equals(strtolower($expectedHead), strtolower($head))) {
-            throw new PublicationRefused('Coder publication rejected: the worktree head is stale.');
+            throw new \RuntimeException('Coder publication rejected: the worktree head is stale.');
         }
         if ($this->git($worktree, $environment, ['status', '--porcelain']) !== '') {
-            throw new PublicationRefused('Coder publication rejected: the worktree has an unvalidated working-tree diff.');
+            throw new \RuntimeException('Coder publication rejected: the worktree has an unvalidated working-tree diff.');
         }
         $raw = $this->git($worktree, $environment, ['diff', '--name-only', '--no-renames', '-z', $baseHead, $expectedHead], false);
         $paths = array_values(array_filter(explode("\0", $raw), static fn (string $path): bool => $path !== ''));
         foreach ($paths as $path) {
             foreach ([...self::ALWAYS_PROTECTED, ...$this->protectedPaths] as $pattern) {
                 if (fnmatch($pattern, $path)) {
-                    throw new PublicationRefused("Coder publication rejected: protected path '{$path}' changed.");
+                    throw new PublicationRefused("Coder publication rejected: protected path '{$path}' changed.", PublicationRefused::PROTECTED_PATH);
                 }
             }
         }
         $patch = $this->git($worktree, $environment, ['diff', '-p', '-U0', '--no-color', '--no-ext-diff', '--no-textconv', $baseHead, $expectedHead], false);
         if ((new PatchSecrets())->scan($patch, false) !== []) {
-            throw new PublicationRefused('Coder publication rejected: the complete diff contains a secret.');
+            throw new PublicationRefused('Coder publication rejected: the complete diff contains a secret.', PublicationRefused::SECRET);
         }
 
         return $paths;
@@ -60,7 +62,7 @@ final readonly class DiffGuard
     {
         $result = Process::run(['git', ...$args], $worktree, 30, $environment);
         if ($result['exit'] !== 0) {
-            throw new PublicationRefused('Coder full-diff validation failed: '.trim($result['stderr']));
+            throw new \RuntimeException('Coder full-diff validation failed: '.trim($result['stderr']));
         }
 
         return $trim ? trim($result['stdout']) : $result['stdout'];
