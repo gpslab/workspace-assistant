@@ -211,6 +211,9 @@ final class Store
             SQL,
         9 => <<<'SQL'
             ALTER TABLE coder_jobs ADD COLUMN controller_lease_expires_at INTEGER;
+            UPDATE coder_jobs
+               SET controller_lease_expires_at = lease_expires_at
+             WHERE controller_lease_token IS NOT NULL AND controller_lease_expires_at IS NULL;
             SQL,
     ];
 

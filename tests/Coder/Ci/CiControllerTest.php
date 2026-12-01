@@ -99,9 +99,12 @@ final class CiControllerTest extends PublicationTestCase
     {
         $request = $this->publishedJob();
         $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'success')], [self::workflowRun(10, 500, 'success')]);
-        // Both the worker lease and the controller lease have long expired; the controller reclaims its
-        // own lease before the readiness gate, so CI polling still advances the pull request.
+        // Both the worker lease and the controller lease have long expired; the controller driver must
+        // reclaim the controller lease before the readiness gate can advance the pull request.
         $this->now = 10_000;
+        $token = $this->store->controllerLease($request->jobId, $request->workerId)['token'] ?? null;
+        self::assertNotNull($token);
+        self::assertTrue($this->store->renewControllerLease($request->jobId, $request->workerId, $token, 300, $this->now));
 
         self::assertNull($this->ci()->poll($request));
         self::assertFalse($this->transport->pullRequests['acme/repo#70']['draft']);

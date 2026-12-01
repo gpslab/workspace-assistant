@@ -87,6 +87,36 @@ final class StoreTest extends TestCase
         $upgraded->disconnect();
     }
 
+    public function testMigrationNineBackfillsControllerLeaseExpiryForExistingOwnedRows(): void
+    {
+        $this->store->disconnect();
+        $pdo = new \PDO('sqlite:'.$this->dir.'/coder.sqlite');
+        $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+        $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN controller_lease_expires_at');
+        $pdo->exec('DELETE FROM coder_schema_migrations WHERE version = 9');
+        $pdo->exec("INSERT INTO coder_jobs (repository, branch, state, current_head, controller_worker_id, controller_lease_token, lease_expires_at, created_at, updated_at) VALUES ('example/repo', 'coder/owned', 'waiting_ci_review', 'head-sha', 1, 'controller-token', 400, 100, 100)");
+        $pdo = null;
+
+        $upgraded = new Store($this->dir);
+        self::assertSame(9, $upgraded->schemaVersion());
+        $backfilled = $upgraded->controllerLease(1, 1);
+        self::assertNotNull($backfilled, 'Migration 9 must backfill the controller lease for an owned row.');
+        self::assertSame(1, $backfilled['worker_id']);
+        self::assertSame('controller-token', $backfilled['token']);
+        self::assertSame(400, $backfilled['expires_at']);
+
+        // The controller reclaims the backfilled lease and the publication gates accept it.
+        self::assertTrue($upgraded->renewControllerLease(1, 1, 'controller-token', 300, 450));
+        $renewed = $upgraded->controllerLease(1, 1);
+        self::assertNotNull($renewed);
+        self::assertSame(750, $renewed['expires_at']);
+        self::assertSame(
+            Store::WAITING_CI_REVIEW,
+            $upgraded->assertPublicationLease(1, 1, 'controller-token', 'head-sha', 450)['state'] ?? null,
+        );
+        $upgraded->disconnect();
+    }
+
     public function testConcurrentProcessesMigrateFreshStoreAndRecoverConnections(): void
     {
         $dir = $this->dir.'/fresh';

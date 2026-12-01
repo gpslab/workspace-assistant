@@ -87,7 +87,11 @@ The controller reads its own token through a dedicated storage path; the general
 model never exposes it. Worker recovery never releases or requeues a controller-owned job —
 `waiting_ci_review` and `awaiting_action` holding a local publication request keep their controller
 token and worker slot, so the token does not rotate. The controller can renew its lease, and after
-expiry reclaim it; only the controller can do so, never worker recovery. Publication, pull-request
+expiry reclaim it; only the controller can do so, never worker recovery. Renewing the controller
+lease is the responsibility of the controller driver, which calls `Store::renewControllerLease()`
+before a gated write once the lease has expired; the publication controller reads the token but does
+not renew it, so an expired controller lease still fails closed until the driver reclaims it.
+Publication, pull-request
 binding, the final `waiting_ci_review` transition, readiness, response and label operations are
 authorized by the controller lease; terminal label cleanup, branch deletion, author cancellation and
 terminal release accept the same controller identity. A job with neither a publication request nor a

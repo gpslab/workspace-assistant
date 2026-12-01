@@ -303,16 +303,8 @@ final class PublicationController
     /** The controller's own lease token, read directly from storage; the worker never receives it. */
     private function controllerToken(PublicationRequest $request): string
     {
-        $lease = $this->store->controllerLease($request->jobId, $request->workerId)
+        return $this->store->controllerLease($request->jobId, $request->workerId)['token']
             ?? throw new \RuntimeException('The coder job is not owned by the controller.');
-
-        // Renew (or reclaim) the controller's own lease before the gated operation, so a long-lived
-        // awaiting_action / waiting_ci_review job stays operable well past the worker lease. The
-        // renewal is best-effort: terminal cleanup may observe a fix-run state that is not renewable,
-        // and the gate itself still enforces the lease.
-        $this->store->renewControllerLease($request->jobId, $request->workerId, $lease['token'], now: ($this->clock)());
-
-        return $lease['token'];
     }
 
     /** @param array<string, mixed> $pr

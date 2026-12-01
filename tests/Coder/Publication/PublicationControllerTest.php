@@ -97,12 +97,27 @@ final class PublicationControllerTest extends PublicationTestCase
         self::assertFalse($this->transport->pullRequests['acme/repo#70']['draft']);
     }
 
-    public function testPublicationSucceedsWellPastWorkerAndControllerLeaseExpiry(): void
+    public function testPublicationRequiresControllerLeaseRenewalWellPastBothExpiries(): void
     {
         $request = $this->job();
         // Both the worker lease (assigned at 100 for 300 s) and the controller lease (established at 103
-        // for 300 s) have long expired; the controller reclaims its own lease before every gated write.
+        // for 300 s) have long expired. The publication controller reads the token but never renews it,
+        // so publish fails closed until the controller driver reclaims the lease.
         $this->now = 10_000;
+        $lease = $this->store->controllerLease($request->jobId, 1);
+        self::assertNotNull($lease);
+        $token = $lease['token'];
+
+        try {
+            $this->controller()->publish($request, 'Title', 'Body');
+            self::fail('An expired controller lease must fail closed without an explicit renewal.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('lease', $e->getMessage());
+        }
+        self::assertSame([], $this->transport->writes());
+
+        // The controller driver reclaims its own lease, after which the gated writes succeed.
+        self::assertTrue($this->store->renewControllerLease($request->jobId, 1, $token, 300, $this->now));
         $controller = $this->controller();
 
         $published = $controller->publish($request, 'Title', 'Body');
@@ -119,8 +134,10 @@ final class PublicationControllerTest extends PublicationTestCase
             [PublicationController::IN_PROGRESS, PublicationController::DO_IT],
             array_map(static fn (array $call): string => (string) $call['parameters']['label'], $this->transport->writes('add_label')),
         );
-        // The controller reclaimed and extended its own lease; the unguessable token never rotates.
-        self::assertSame(10_300, $this->store->controllerLease($request->jobId, 1)['expires_at'] ?? null);
+        $reclaimed = $this->store->controllerLease($request->jobId, 1);
+        self::assertNotNull($reclaimed);
+        self::assertSame(10_300, $reclaimed['expires_at']);
+        self::assertSame($token, $reclaimed['token'], 'The controller token never rotates.');
     }
 
     public function testCancellationAfterLocalCompletionRejectsAllWrites(): void
