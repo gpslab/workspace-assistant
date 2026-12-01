@@ -362,7 +362,7 @@ Applying a label touches the issue's generic `updated_at`, so approval is ordere
 content-specific `lastEditedAt` instead. Original content is admissible; edited content must precede
 the label event strictly, and equal content-edit and approval timestamps fail closed. An edit after
 approval is refused until the issue is labeled again at an unambiguously later time. The worker
-remains an explicitly invoked local process.
+is the explicitly invoked `bin/coder-worker.php` command (see [Standalone coder worker](#standalone-coder-worker)).
 Polling does not push, create pull requests, mutate labels, comment, or perform any other GitHub write.
 Request and repository failures retain the durable cursor, are logged as warnings, and are retried on
 a later scheduled pass.
@@ -376,6 +376,27 @@ at startup while an epic containing it is `running`; pause or complete that epic
 epic does not prevent startup, but resuming it with coder-routed tasks is refused. New epic plans for
 a coder-routed repository are rejected, and an existing epic stops loudly rather than applying
 `openronin:do-it` there. The map does not disable or drain an external Openronin service.
+
+### Standalone coder worker
+
+The coder worker is one explicitly invoked long-running command: `php bin/coder-worker.php <coder-env-file>`.
+It leases and executes at most one queued coder job at a time in an isolated worktree, runs the
+cleanup janitor periodically, and idles with a bounded sleep between leasing attempts. It is never
+started automatically: the bot only performs read-only intake, and the `coder` repository allowlist
+stays empty until a repository is mapped to `coder`. A single instance is enforced by an exclusive
+lock in the state directory; a second instance exits non-zero. Restarts reuse one persisted worker
+identity, and SIGTERM/SIGINT stop leasing without marking the active job failed or cancelled — the
+job is recovered by the existing lease reconciliation.
+
+The command reads its configuration from an explicitly named coder env file, and passes only that
+file to the engine. The template `resources/deploy/env/coder.env.dist` names the repository and
+state paths (`REPO_PATH`, `STATE_DIR`), the local git author, and deliberately carries no GitHub
+credential; the worker refuses to start when that file or the process environment contains a GitHub
+token key or an SSH agent socket. The shared `.env` that holds both service tokens is never handed to
+the engine. The resource admission budgets (`CODER_RESOURCE_*`), the disk-backed `CODER_TMPDIR` and
+the diagnostic retention (`CODER_DIAGNOSTIC_RETENTION_SECONDS`) are enforced by this command. These
+settings describe the standalone lane only; no production service, OS user, credential or systemd
+install is configured by the package.
 
 ### Epic run models
 

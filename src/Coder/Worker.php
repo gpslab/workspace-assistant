@@ -23,11 +23,16 @@ final class Worker
     private readonly CheckRunner $checks;
     private readonly CleanupScheduler $cleanup;
     private readonly ?ResourceAdmission $admission;
+    /** @var \Closure():bool|null set by the signal handlers; a stop is never a job failure */
+    private readonly ?\Closure $stopFlag;
     private int $workerId = 0;
     /** @var resource|null */
     private $jobLock;
 
-    /** @param \Closure(string):AgentRunner|null $runnerFactory */
+    /**
+     * @param \Closure(string):AgentRunner|null $runnerFactory
+     * @param \Closure():bool|null              $stopFlag      external stop flag set by the signal handlers
+     */
     public function __construct(
         private readonly Config $config,
         private readonly Store $store,
@@ -37,7 +42,12 @@ final class Worker
         ?ResourceAdmission $admission = null,
         ?CleanupScheduler $cleanup = null,
         ?\Closure $clock = null,
+        ?int $workerId = null,
+        ?\Closure $stopFlag = null,
     ) {
+        if ($workerId !== null && $workerId < 1) {
+            throw new \InvalidArgumentException('A worker id must be positive.');
+        }
         // Worker is an explicitly invoked process, unlike the long-lived Bot that constructs runners.
         // Prepare the disk-backed TMPDIR first: ExecutionEnvironment::apply() derives the
         // credential-free config directory from sys_get_temp_dir(), which reads (and caches) TMPDIR.
@@ -50,17 +60,29 @@ final class Worker
         $this->checks = $checks ?? new CheckRunner($config->checkTimeout);
         $this->admission = $admission;
         $this->cleanup = $cleanup ?? new CleanupScheduler($store, $config->repository, $config->worktreeDir);
+        $this->stopFlag = $stopFlag;
+        $this->workerId = $workerId ?? 0;
     }
 
     /** Recover expired local runs, then lease and execute at most one queued job. */
     public function runNext(): ?LocalResult
     {
+        if ($this->stopRequested()) {
+            return null;
+        }
         // Recovery always runs first: it frees resources (it never starts a job), so resource
         // admission must not block it. Orphaned processes are often what is exhausting the RAM and
         // CPU the admission check is protecting, so refusing before recovery could refuse forever.
         $this->recoverExpired();
+        if ($this->stopRequested()) {
+            return null;
+        }
         if ($this->workerId === 0) {
             $this->workerId = $this->store->registerWorker(now: ($this->clock)());
+        } else {
+            // The persisted identity was registered by the entry point; make the row durable here
+            // too so a Worker constructed by hand with an injected id still owns a worker slot.
+            $this->store->registerWorker($this->workerId, now: ($this->clock)());
         }
         // Resource admission is a preflight: a refused job never starts and stays queued. The
         // one-worker setting is a concurrency limit only, not a substitute for these budgets.
@@ -297,6 +319,11 @@ final class Worker
             if (($current['state'] ?? null) === Store::CANCELLED) {
                 return $this->cancelledResult($jobId, $runId, $branch, $path, $head, $sessionId);
             }
+            if ($this->stopRequested()) {
+                // A stop (SIGTERM/SIGINT) leaves the job to the existing lease reconciliation: it is
+                // never recorded as a failure or a cancellation.
+                return $this->interruptedResult($jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
+            }
             $diagnostics['error'] = $e->getMessage();
             if ($this->store->fail($jobId, $this->workerId, $lease['lease_token'], $e->getMessage(), $diagnostics, ($this->clock)())) {
                 $this->scheduleCleanup($jobId, $this->worktreePath($jobId));
@@ -395,11 +422,17 @@ final class Worker
         return $diagnostics;
     }
 
-    /**
-     * @param array{job_id:int,worker_id:int,lease_token:string,lease_generation:int,lease_expires_at:int} $lease
-     */
+    private function stopRequested(): bool
+    {
+        return $this->stopFlag !== null && ($this->stopFlag)();
+    }
+
+    /** @param array{job_id:int,worker_id:int,lease_token:string,lease_generation:int,lease_expires_at:int} $lease */
     private function shouldStop(int $jobId, array $lease, float &$nextHeartbeat): bool
     {
+        if ($this->stopRequested()) {
+            return true;
+        }
         $current = $this->store->job($jobId);
         if ($current === null || $current['state'] === Store::CANCELLED) {
             return true;

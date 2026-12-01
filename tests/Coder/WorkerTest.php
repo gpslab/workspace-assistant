@@ -823,6 +823,21 @@ final class WorkerTest extends TestCase
         $this->processGroups = [];
     }
 
+    public function testStopFlagPreventsLeasingWithoutRecordingFailure(): void
+    {
+        $id = $this->enqueue();
+        $worker = new Worker(
+            $this->config(),
+            $this->store,
+            fn (string $worktree): FakeCoderRunner => new FakeCoderRunner($worktree, $this->stateDir, $this->logDir),
+            stopFlag: static fn (): bool => true,
+        );
+
+        self::assertNull($worker->runNext(), 'A stopped worker must not lease a job.');
+        self::assertSame(Store::QUEUED, $this->store->job($id)['state'] ?? null);
+        self::assertSame([], $this->store->workers(), 'A stopped worker must not register or lease.');
+    }
+
     public function testBusyAssignmentLockReleasesLeaseInsteadOfFailingHealthyWork(): void
     {
         $id = $this->enqueue();

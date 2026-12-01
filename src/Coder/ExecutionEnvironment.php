@@ -25,10 +25,7 @@ final class ExecutionEnvironment
     {
         $environment = $environment ?? getenv();
         foreach ($environment as $name => $value) {
-            if (in_array($name, self::FORGE_CREDENTIALS, true)
-                || preg_match('/^(?:GITHUB|GH|GITLAB|GL)_.*(?:TOKEN|PASSWORD|PASSWD|SECRET|CREDENTIAL|_KEY|_PAT)/', $name) === 1
-                || str_starts_with($name, 'GIT_CREDENTIAL_')
-                || preg_match('/^GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+)$/', $name) === 1) {
+            if (self::isForgeCredential($name)) {
                 unset($environment[$name]);
             }
         }
@@ -52,6 +49,15 @@ final class ExecutionEnvironment
         $environment['GIT_CONFIG_VALUE_1'] = '/bin/false';
 
         return $environment;
+    }
+
+    /** True when the variable name is a forge credential (token, key, or credential store switch). */
+    public static function isForgeCredential(string $name): bool
+    {
+        return in_array($name, self::FORGE_CREDENTIALS, true)
+            || preg_match('/^(?:GITHUB|GH|GITLAB|GL)_.*(?:TOKEN|PASSWORD|PASSWD|SECRET|CREDENTIAL|_KEY$|_PAT$)/', $name) === 1
+            || str_starts_with($name, 'GIT_CREDENTIAL_')
+            || preg_match('/^GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+)$/', $name) === 1;
     }
 
     /** Apply in the dedicated worker/engine process, never in the Bot process. */

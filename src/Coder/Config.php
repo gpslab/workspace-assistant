@@ -43,7 +43,7 @@ final readonly class Config
         }
     }
 
-    public static function fromEnv(Env $env, string $baseDir): self
+    public static function fromEnv(Env $env, string $baseDir, string $envFile): self
     {
         $repository = BotConfig::resolvePath($env->require('REPO_PATH'), $baseDir);
         $stateDir = BotConfig::resolvePath((string) $env->get('STATE_DIR', $baseDir.'/state'), $baseDir);
@@ -60,7 +60,7 @@ final readonly class Config
             runTimeout: (int) $env->get('CODER_RUN_TIMEOUT', '3600'),
             leaseSeconds: (int) $env->get('CODER_LEASE_SECONDS', '300'),
             checkTimeout: (int) $env->get('CODER_CHECK_TIMEOUT', '1200'),
-            envFile: $baseDir.'/.env',
+            envFile: $envFile,
             providerEnv: $env->providerEnv(),
             tmpDir: rtrim(BotConfig::resolvePath((string) $env->get('CODER_TMPDIR', dirname($repository).'/coder-tmp'), $baseDir), '/'),
             retentionSeconds: max(1, (int) $env->get('CODER_DIAGNOSTIC_RETENTION_SECONDS', '604800')),
