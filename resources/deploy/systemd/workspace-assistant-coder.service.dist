@@ -26,8 +26,9 @@ Environment=CODER_RESOURCE_DISK_HIGH_WATERMARK_PERCENT=__CODER_DISK_HIGH_WATERMA
 
 # The coder engine/worker receives no GitHub write credential. Every GitHub write is owned by the
 # controller through the named coder identity, injected per child process, never via a mutable
-# global GH_TOKEN/GH_CONFIG_DIR. The worker command is supplied by a maintainer (M2 operation).
-ExecStart=__CODER_WORKER_COMMAND__
+# global GH_TOKEN/GH_CONFIG_DIR. The worker reads only the named coder env file, which carries no
+# GitHub credential; it refuses to start with one in its environment.
+ExecStart=/usr/bin/env php __INSTALL_DIR__/bin/coder-worker.php __CODER_ENV_FILE__
 
 # Enforceable CPU and memory limits live in a drop-in (see
 # workspace-assistant-coder.service.d/10-resources.conf.dist), not inline.

@@ -356,13 +356,13 @@ never the possibly tmpfs `/tmp`). The worker creates it and exports it as `TMPDI
 engine temp files and dependency caches land on the disk whose free space the admission preflight
 protects. `CODER_DIAGNOSTIC_RETENTION_SECONDS` bounds how long run diagnostics are kept.
 
-These components are not yet active in production: no entry point in `bin/` or `src/` constructs the
-`Worker` with an injected `ResourceAdmission`, calls `ResourceBudget::fromEnv()`, runs
-`CleanupJanitor`, or reads `Config::$retentionSeconds`. The `CODER_RESOURCE_*`, `CODER_TMPDIR` and
-`CODER_DIAGNOSTIC_RETENTION_SECONDS` settings therefore currently have no effect and are documented
-ahead of the standalone worker entry point (a later task) that will wire them. The admission check
-"runs before a new job is leased" only once that wiring exists, or when the `Worker` is constructed by
-hand with an injected admission.
+These components are wired by the standalone worker entry point `bin/coder-worker.php`, which
+constructs the `Worker` with a `ResourceAdmission` built from `ResourceBudget::fromEnv()`, runs
+`CleanupJanitor` periodically and reads `Config::$retentionSeconds` for diagnostic retention. The
+`CODER_RESOURCE_*`, `CODER_TMPDIR` and `CODER_DIAGNOSTIC_RETENTION_SECONDS` settings therefore apply
+to the standalone worker lane. The worker is never started automatically and the intake allowlist
+stays empty by default; it is an explicitly invoked process that reads only a named, credential-free
+coder env file (see [coder.md](#deployment-templates)).
 
 ## Cleanup and diagnostic retention
 

@@ -25,6 +25,24 @@ final class DeploymentTemplatesTest extends TestCase
         self::assertStringContainsString('CODER_GITHUB_LOGIN', $environment);
     }
 
+    public function testCoderEnvironmentCarriesRepositoryAndStatePaths(): void
+    {
+        $environment = DeploymentTemplates::coderEnvironment();
+
+        self::assertStringContainsString('REPO_PATH=__REPO_PATH__', $environment);
+        self::assertStringContainsString('STATE_DIR=__STATE_DIR__', $environment);
+    }
+
+    public function testCoderUnitRunsTheWorkerCommandAndHasNoStaleM2Reference(): void
+    {
+        $unit = DeploymentTemplates::coderUnit();
+
+        self::assertStringContainsString('bin/coder-worker.php', $unit);
+        self::assertStringContainsString('__CODER_ENV_FILE__', $unit);
+        self::assertStringNotContainsString('__CODER_WORKER_COMMAND__', $unit);
+        self::assertStringNotContainsString('M2', $unit);
+    }
+
     public function testReviewerEnvironmentCarriesOnlyThePerRunReviewerCredential(): void
     {
         $environment = DeploymentTemplates::reviewerEnvironment();

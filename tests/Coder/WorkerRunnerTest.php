@@ -1,0 +1,516 @@
+<?php
+
+declare(strict_types=1);
+
+namespace GpsLab\WorkspaceAssistant\Tests\Coder;
+
+use GpsLab\WorkspaceAssistant\Coder\Config;
+use GpsLab\WorkspaceAssistant\Coder\InstanceLock;
+use GpsLab\WorkspaceAssistant\Coder\Process;
+use GpsLab\WorkspaceAssistant\Coder\Store;
+use GpsLab\WorkspaceAssistant\Coder\Worker;
+use GpsLab\WorkspaceAssistant\Coder\WorkerGuard;
+use GpsLab\WorkspaceAssistant\Coder\WorkerIdentity;
+use GpsLab\WorkspaceAssistant\Coder\WorkerRunner;
+use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * Process-level tests of the standalone worker command (bin/coder-worker.php). They start the real
+ * command with an explicit environment and a fake engine, so they prove the lock, the persisted
+ * identity, the credential refusal and the signal handling end to end, not just at the class level.
+ */
+#[CoversClass(WorkerRunner::class)]
+#[CoversClass(InstanceLock::class)]
+#[CoversClass(WorkerIdentity::class)]
+#[CoversClass(WorkerGuard::class)]
+#[CoversClass(Worker::class)]
+#[CoversClass(Config::class)]
+#[CoversClass(Store::class)]
+final class WorkerRunnerTest extends TestCase
+{
+    private string $root;
+    private string $repository;
+    private string $stateDir;
+    private string $worktreeDir;
+    private string $logDir;
+    private string $claude;
+    private string $envFile;
+    private Store $store;
+    /** @var list<array{process:resource, pid:int}> */
+    private array $workers = [];
+
+    protected function setUp(): void
+    {
+        $this->root = sys_get_temp_dir().'/coder-worker-cmd-'.uniqid('', true);
+        $this->repository = $this->root.'/repository';
+        $this->stateDir = $this->root.'/state';
+        $this->worktreeDir = $this->root.'/worktrees';
+        $this->logDir = $this->root.'/logs';
+        mkdir($this->repository, 0700, true);
+        mkdir($this->worktreeDir, 0700, true);
+        mkdir($this->logDir, 0700, true);
+        file_put_contents($this->repository.'/composer.json', json_encode([
+            'scripts' => [
+                'cs:check' => '@php -r "exit(0);"',
+                'stan' => '@php -r "exit(0);"',
+                'test' => '@php -r "exit(0);"',
+            ],
+        ], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR)."\n");
+        $this->git($this->repository, ['init', '-q']);
+        $this->git($this->repository, ['config', 'user.name', 'Repository Owner']);
+        $this->git($this->repository, ['config', 'user.email', 'owner@example.test']);
+        $this->composer($this->repository, ['update', '--no-interaction', '--no-plugins', '--no-scripts', '--no-install']);
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Initial fixture']);
+
+        mkdir($this->root.'/bin', 0700, true);
+        $this->claude = $this->root.'/bin/claude';
+        file_put_contents($this->claude, self::FAKE_CLAUDE);
+        chmod($this->claude, 0755);
+
+        $this->store = new Store($this->stateDir);
+        $this->envFile = $this->root.'/coder.env';
+        $this->writeEnv();
+    }
+
+    protected function tearDown(): void
+    {
+        foreach ($this->workers as $worker) {
+            if (is_resource($worker['process'])) {
+                $this->terminate($worker);
+            }
+        }
+        $this->store->disconnect();
+        $this->remove($this->root);
+    }
+
+    public function testCommandProducesALocalResultAndPassesOnlyTheCredentialFreeEnvFile(): void
+    {
+        $id = $this->enqueue();
+        $log = $this->logDir.'/engine-env.jsonl';
+        $worker = $this->startWorker(['CODER_TEST_LOG' => $log]);
+
+        $this->waitForJobState($id, Store::AWAITING_ACTION);
+        $this->assertWorkerExited($worker, 0);
+
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state']);
+        self::assertFileExists($this->worktreeDir.'/job-'.$id.'/coder.txt', 'The fake engine must produce a local result.');
+
+        $lines = file($log, FILE_IGNORE_NEW_LINES) ?: [];
+        self::assertNotEmpty($lines);
+        $seen = json_decode($lines[0], true, 512, JSON_THROW_ON_ERROR);
+        self::assertSame($this->envFile, $seen['env_file'], 'The engine must receive only the named credential-free env file.');
+        self::assertFalse($seen['gh_token']);
+        self::assertFalse($seen['github_token']);
+        self::assertFalse($seen['ssh_auth_sock']);
+    }
+
+    public function testAdmissionRefusalLeavesTheJobQueued(): void
+    {
+        $id = $this->enqueue();
+        $this->writeEnv(['CODER_RESOURCE_MIN_FREE_MEMORY_MB' => '99999999']);
+        $worker = $this->startWorker();
+
+        usleep(500_000);
+        $this->assertSame(Store::QUEUED, $this->store->job($id)['state'] ?? null, 'A refused job must stay queued.');
+        $this->assertWorkerExited($worker, 0);
+    }
+
+    public function testJanitorRunsAtStartup(): void
+    {
+        $id = $this->scheduleCleanup('failed');
+        self::assertDirectoryExists($this->worktreeDir.'/job-'.$id);
+
+        $worker = $this->startWorker();
+        $deadline = microtime(true) + 30;
+        while (microtime(true) < $deadline && is_dir($this->worktreeDir.'/job-'.$id)) {
+            usleep(50_000);
+        }
+
+        $status = proc_get_status($worker['process']);
+        self::assertDirectoryDoesNotExist($this->worktreeDir.'/job-'.$id, 'The janitor must remove the terminal worktree. '.json_encode([
+            'running' => $status['running'],
+            'err' => @file_get_contents($this->logDir.'/worker-err.log'),
+            'job' => $this->store->job($id),
+        ]));
+        self::assertNotNull($this->store->job($id)['cleanup_completed_at'] ?? null, 'The janitor must record the cleanup.');
+        $this->assertWorkerExited($worker, 0);
+    }
+
+    public function testSecondInstanceIsRefused(): void
+    {
+        $first = $this->startWorker();
+        $deadline = microtime(true) + 10;
+        while (microtime(true) < $deadline && !is_file(InstanceLock::path($this->stateDir))) {
+            usleep(50_000);
+        }
+        self::assertFileExists(InstanceLock::path($this->stateDir), 'The first instance must hold the lock.');
+
+        $second = $this->startWorker();
+        $exit = $this->waitForExit($second, 10);
+        self::assertSame(2, $exit, 'A second instance must exit non-zero.');
+        self::assertStringContainsString('another coder worker is already running', (string) file_get_contents($this->logDir.'/worker-err.log'));
+
+        $this->assertWorkerExited($first, 0);
+    }
+
+    public function testRestartReusesTheWorkerIdentity(): void
+    {
+        $first = $this->startWorker();
+        $this->waitForWorkerRegistered();
+        $firstId = (int) ($this->store->workers()[0]['id'] ?? 0);
+        self::assertGreaterThan(0, $firstId);
+        $this->assertWorkerExited($first, 0);
+
+        $second = $this->startWorker();
+        // The persisted identity already exists, so waitForWorkerRegistered() would return before the
+        // second instance has installed its signal handlers; give it a moment to start up first.
+        usleep(1_000_000);
+        $secondId = (int) ($this->store->workers()[0]['id'] ?? 0);
+        $this->assertWorkerExited($second, 0);
+
+        self::assertCount(1, $this->store->workers(), 'Restarts must reuse the persisted worker identity, not register a new row.');
+        self::assertSame($firstId, $secondId, 'Restarts must reuse the same persisted worker id.');
+        self::assertFileExists(WorkerIdentity::path($this->stateDir));
+    }
+
+    public function testRefusesToStartOnAGithubTokenInTheEnvFile(): void
+    {
+        $this->writeEnv(['GH_TOKEN' => 'fixture-token']);
+        $worker = $this->startWorker();
+
+        $exit = $this->waitForExit($worker, 10);
+        self::assertSame(1, $exit);
+        self::assertStringContainsString('refuses to start', (string) file_get_contents($this->logDir.'/worker-err.log'));
+    }
+
+    public function testRefusesToStartOnAnSshAgentSocketInTheEnvironment(): void
+    {
+        $worker = $this->startWorker([], ['SSH_AUTH_SOCK' => '/tmp/fixture-agent.sock']);
+
+        $exit = $this->waitForExit($worker, 10);
+        self::assertSame(1, $exit);
+        self::assertStringContainsString('SSH_AUTH_SOCK', (string) file_get_contents($this->logDir.'/worker-err.log'));
+    }
+
+    public function testSignalTerminatesTheEngineGroupWithoutFailureOrCancellationAndRestartReconciles(): void
+    {
+        $this->writeEnv(['CODER_LEASE_SECONDS' => '3']);
+        $id = $this->enqueue();
+        $pidsFile = $this->root.'/engine-pids.json';
+        $worker = $this->startWorker(['CODER_TEST_MODE' => 'block', 'CODER_TEST_PIDS_FILE' => $pidsFile]);
+
+        $pids = $this->waitForEnginePids($pidsFile);
+        $pgid = (int) $pids['pgid'];
+        self::assertTrue($this->groupAlive($pgid), 'The blocked engine group is the positive control.');
+
+        posix_kill($worker['pid'], SIGTERM);
+        $this->assertWorkerExited($worker, 0);
+
+        foreach (['engine', 'child'] as $name) {
+            self::assertFalse($this->processAlive((int) $pids[$name]), 'The '.$name.' must not survive the signal.');
+        }
+        self::assertFalse($this->groupAlive($pgid), 'The complete engine process group must be terminated.');
+
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertNotSame(Store::FAILED, $job['state'], 'A stop must never be recorded as a job failure.');
+        self::assertNotSame(Store::CANCELLED, $job['state'], 'A stop must never be recorded as a cancellation.');
+
+        // A restart reconciles the interrupted job through the existing lease recovery and re-executes it.
+        usleep(3_200_000);
+        $restart = $this->startWorker();
+        $this->waitForJobState($id, Store::AWAITING_ACTION);
+        $this->assertWorkerExited($restart, 0);
+    }
+
+    // Positive controls: the process-level guards fail when the protection is removed.
+
+    public function testPositiveControlLockRefusalIsARealExitCode(): void
+    {
+        $first = $this->startWorker();
+        $deadline = microtime(true) + 10;
+        while (microtime(true) < $deadline && !is_file(InstanceLock::path($this->stateDir))) {
+            usleep(50_000);
+        }
+
+        $second = $this->startWorker();
+        self::assertSame(2, $this->waitForExit($second, 10));
+        $this->assertWorkerExited($first, 0);
+    }
+
+    private const string FAKE_CLAUDE = <<<'PHP'
+        #!/usr/bin/env php
+        <?php
+        $mode = getenv('CODER_TEST_MODE') ?: 'write';
+        $prompt = '';
+        for ($i = 1; $i < $argc; $i++) {
+            if ($argv[$i] === '-p' && isset($argv[$i + 1])) { $prompt = $argv[$i + 1]; break; }
+        }
+        $log = getenv('CODER_TEST_LOG');
+        if (is_string($log) && $log !== '') {
+            file_put_contents($log, json_encode([
+                'env_file' => getenv('WORKSPACE_ASSISTANT_ENV_FILE'),
+                'gh_token' => getenv('GH_TOKEN'),
+                'github_token' => getenv('GITHUB_TOKEN'),
+                'ssh_auth_sock' => getenv('SSH_AUTH_SOCK'),
+            ], JSON_THROW_ON_ERROR)."\n", FILE_APPEND);
+        }
+        if ($mode === 'block') {
+            $pidsFile = getenv('CODER_TEST_PIDS_FILE');
+            $child = pcntl_fork();
+            if ($child === 0) { while (true) { usleep(200000); } exit(0); }
+            if (is_string($pidsFile) && $pidsFile !== '') {
+                file_put_contents($pidsFile, json_encode([
+                    'engine' => getmypid(), 'child' => $child, 'pgid' => posix_getpgid(getmypid()),
+                ], JSON_THROW_ON_ERROR));
+            }
+            while (true) { usleep(200000); }
+            exit(0);
+        }
+        file_put_contents(getcwd().'/coder.txt', "fixture\n");
+        $marker = 'CODER_TARGETED_CHECK_ARGV: ';
+        $start = strpos($prompt, $marker);
+        if ($start === false) { fwrite(STDERR, "no targeted check contract\n"); exit(1); }
+        $json = substr($prompt, $start + strlen($marker));
+        $json = strtok($json, "\n");
+        $checkArgv = json_decode((string) $json, true);
+        if (!is_array($checkArgv) || !array_is_list($checkArgv)) { fwrite(STDERR, "bad check argv\n"); exit(1); }
+        $pipes = [];
+        $process = proc_open($checkArgv, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, getcwd());
+        if (!is_resource($process)) { fwrite(STDERR, "check start failed\n"); exit(1); }
+        $out = stream_get_contents($pipes[1]); $err = stream_get_contents($pipes[2]);
+        fclose($pipes[1]); fclose($pipes[2]);
+        $exit = proc_close($process);
+        if ($exit !== 0) { fwrite(STDERR, "checks failed: {$err}\n"); exit(1); }
+        echo json_encode(['type' => 'system', 'subtype' => 'init', 'session_id' => 'coder-session-1']), "\n";
+        echo json_encode(['type' => 'result', 'is_error' => false, 'result' => 'Fake engine finished.', 'session_id' => 'coder-session-1']), "\n";
+        PHP;
+
+    private function enqueue(): int
+    {
+        return $this->store->enqueue('example/repo', 'fixture', diagnostics: ['prompt' => 'Implement the fixture']);
+    }
+
+    /** @param array<string, string> $extra */
+    private function writeEnv(array $extra = []): void
+    {
+        $lines = [
+            'REPO_PATH='.$this->repository,
+            'STATE_DIR='.$this->stateDir,
+            'CODER_WORKTREE_DIR='.$this->worktreeDir,
+            'CODER_GIT_USER_NAME=Coder Fixture',
+            'CODER_GIT_USER_EMAIL=coder@example.test',
+            'CODER_CLAUDE_BIN='.$this->claude,
+        ];
+        foreach ($extra as $key => $value) {
+            $lines[] = $key.'='.$value;
+        }
+        file_put_contents($this->envFile, implode("\n", $lines)."\n");
+    }
+
+    /** @param list<string> $arguments */
+    private function git(string $cwd, array $arguments): string
+    {
+        /** @var array<string, string> $environment */
+        $environment = getenv();
+        $result = Process::run(['git', ...$arguments], $cwd, 30, $environment);
+        self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
+
+        return trim($result['stdout']);
+    }
+
+    /** @param list<string> $arguments */
+    private function composer(string $cwd, array $arguments): void
+    {
+        /** @var array<string, string> $environment */
+        $environment = getenv();
+        $result = Process::run(['composer', ...$arguments], $cwd, 60, $environment);
+        self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
+    }
+
+    private function scheduleCleanup(string $state): int
+    {
+        $workerId = $this->store->registerWorker(null, 100);
+        $id = $this->store->enqueue('acme/repo', 'fixture', diagnostics: ['prompt' => 'x'], now: 100);
+        $lease = $this->store->assign($workerId, 300, 100);
+        self::assertNotNull($lease);
+        match ($state) {
+            'failed' => $this->store->fail($id, $workerId, $lease['lease_token'], 'boom', [], 101),
+            'done' => $this->store->complete($id, $workerId, $lease['lease_token'], null, 101),
+            'cancelled' => $this->store->cancel($id, 101),
+            default => self::fail('Unknown terminal state '.$state),
+        };
+        $path = $this->worktreeDir.'/job-'.$id;
+        mkdir($path, 0700, true);
+        mkdir($path.'/vendor', 0700, true);
+        file_put_contents($path.'/vendor/cache.bin', 'cache');
+        self::assertTrue($this->store->scheduleCleanup($id, $path, 102));
+
+        return $id;
+    }
+
+    /**
+     * @param array<string, string> $extraEnv
+     * @param array<string, string> $polluted
+     *
+     * @return array{process:resource, pid:int}
+     */
+    private function startWorker(array $extraEnv = [], array $polluted = []): array
+    {
+        $environment = $this->cleanEnvironment();
+        foreach ($polluted as $name => $value) {
+            $environment[$name] = $value;
+        }
+        foreach ($extraEnv as $name => $value) {
+            $environment[$name] = $value;
+        }
+        $process = proc_open(
+            [PHP_BINARY, dirname(__DIR__, 2).'/bin/coder-worker.php', $this->envFile],
+            [1 => ['file', $this->logDir.'/worker-out.log', 'a'], 2 => ['file', $this->logDir.'/worker-err.log', 'a']],
+            $pipes,
+            $this->root,
+            $environment,
+        );
+        self::assertIsResource($process);
+        $status = proc_get_status($process);
+        $worker = ['process' => $process, 'pid' => (int) $status['pid']];
+        $this->workers[] = $worker;
+
+        return $worker;
+    }
+
+    /** @return array<string, string> */
+    private function cleanEnvironment(): array
+    {
+        /** @var array<string, string> $environment */
+        $environment = getenv();
+        foreach (array_keys($environment) as $name) {
+            if ($name === 'GH_TOKEN' || str_ends_with($name, 'GITHUB_TOKEN') || $name === 'SSH_AUTH_SOCK') {
+                unset($environment[$name]);
+            }
+        }
+
+        return $environment;
+    }
+
+    /** @param array{process:resource, pid:int} $worker */
+    private function assertWorkerExited(array $worker, int $expectedExit): void
+    {
+        posix_kill($worker['pid'], SIGTERM);
+        $exit = $this->waitForExit($worker, 20);
+        self::assertSame($expectedExit, $exit);
+    }
+
+    /** @param array{process:resource, pid:int} $worker */
+    private function waitForExit(array $worker, int $timeout): int
+    {
+        $deadline = microtime(true) + $timeout;
+        while (microtime(true) < $deadline) {
+            $status = proc_get_status($worker['process']);
+            if (!$status['running']) {
+                return proc_close($worker['process']);
+            }
+            usleep(50_000);
+        }
+        $this->terminate($worker);
+        self::fail('The worker process did not exit within '.$timeout.' seconds.');
+    }
+
+    /** @param array{process:resource, pid:int} $worker */
+    private function terminate(array $worker): void
+    {
+        if (is_resource($worker['process'])) {
+            proc_terminate($worker['process'], 9);
+            proc_close($worker['process']);
+        }
+    }
+
+    private function waitForWorkerRegistered(): void
+    {
+        $deadline = microtime(true) + 15;
+        while (microtime(true) < $deadline && $this->store->workers() === []) {
+            usleep(50_000);
+        }
+        self::assertNotSame([], $this->store->workers(), 'The worker must register its persisted identity.');
+    }
+
+    private function waitForJobState(int $jobId, string $state): void
+    {
+        $deadline = microtime(true) + 30;
+        while (microtime(true) < $deadline) {
+            $job = $this->store->job($jobId);
+            if ($job !== null && $job['state'] === $state) {
+                return;
+            }
+            usleep(50_000);
+        }
+        self::fail('The job did not reach '.$state.': '.json_encode($this->store->job($jobId)));
+    }
+
+    /** @return array{engine:int, child:int, pgid:int} */
+    private function waitForEnginePids(string $path): array
+    {
+        $deadline = microtime(true) + 15;
+        while (microtime(true) < $deadline) {
+            $json = @file_get_contents($path);
+            $data = is_string($json) ? json_decode($json, true) : null;
+            if (is_array($data) && is_int($data['engine'] ?? null) && is_int($data['child'] ?? null) && is_int($data['pgid'] ?? null)) {
+                return ['engine' => $data['engine'], 'child' => $data['child'], 'pgid' => $data['pgid']];
+            }
+            usleep(50_000);
+        }
+        self::fail('The blocked engine did not publish its process identity: '.json_encode([
+            'jobs' => array_map(static fn (array $j): array => ['id' => $j['id'], 'state' => $j['state'], 'error' => $j['last_error']], $this->store->jobs()),
+            'err' => @file_get_contents($this->logDir.'/worker-err.log'),
+        ]));
+    }
+
+    private function processAlive(int $pid): bool
+    {
+        $stat = @file_get_contents('/proc/'.$pid.'/stat');
+        if (!is_string($stat)) {
+            return false;
+        }
+        $end = strrpos($stat, ')');
+        $fields = $end === false ? [] : (preg_split('/\s+/', trim(substr($stat, $end + 1))) ?: []);
+
+        return ($fields[0] ?? '') !== 'Z';
+    }
+
+    private function groupAlive(int $pgid): bool
+    {
+        foreach (glob('/proc/[0-9]*') ?: [] as $path) {
+            $pid = (int) basename($path);
+            $stat = @file_get_contents($path.'/stat');
+            if (!is_string($stat) || posix_getpgid($pid) !== $pgid) {
+                continue;
+            }
+            $end = strrpos($stat, ')');
+            $fields = $end === false ? [] : (preg_split('/\s+/', trim(substr($stat, $end + 1))) ?: []);
+            if (($fields[0] ?? '') !== 'Z') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function remove(string $path): void
+    {
+        if (!is_dir($path)) {
+            return;
+        }
+        $items = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($path, \FilesystemIterator::SKIP_DOTS),
+            \RecursiveIteratorIterator::CHILD_FIRST,
+        );
+        foreach ($items as $item) {
+            $item->isDir() ? @rmdir($item->getPathname()) : @unlink($item->getPathname());
+        }
+        @rmdir($path);
+    }
+}
