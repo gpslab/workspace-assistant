@@ -523,6 +523,41 @@ final class Store
     }
 
     /**
+     * Controller-owned transition of a `waiting_ci_review` job to `running` (a coder fix run) or
+     * `awaiting_action`, using the durable controller identity recorded when the job entered
+     * `waiting_ci_review`. It works after worker-lease expiry, unlike the worker-lease transitions.
+     *
+     * @param array<string, mixed> $diagnostics
+     */
+    public function transitionWaitingCi(int $jobId, string $state, int $workerId, string $leaseToken, array $diagnostics, ?string $lastError = null, ?int $now = null): bool
+    {
+        if (!in_array($state, [self::RUNNING, self::AWAITING_ACTION], true)) {
+            throw new \InvalidArgumentException("A coder CI transition targets running or awaiting_action, not '{$state}'.");
+        }
+        $now ??= time();
+        $stmt = $this->connection()->prepare(
+            <<<'SQL'
+            UPDATE coder_jobs
+               SET state = :state, diagnostics = :diagnostics, last_error = :error, updated_at = :now
+             WHERE id = :job AND state = 'waiting_ci_review'
+               AND controller_worker_id = :worker AND controller_lease_token = :token
+               AND cancellation_requested = 0
+            SQL
+        );
+        $stmt->execute([
+            'state' => $state,
+            'diagnostics' => json_encode($diagnostics, JSON_THROW_ON_ERROR),
+            'error' => $lastError,
+            'now' => $now,
+            'job' => $jobId,
+            'worker' => $workerId,
+            'token' => $leaseToken,
+        ]);
+
+        return $stmt->rowCount() === 1;
+    }
+
+    /**
      * Reconcile every expired lease and return already reconciling jobs again until they reach a
      * final state. A worker that could not take the local lock therefore cannot strand a job forever.
      * Jobs stop being executable and workers become free, but expired jobs remain reconciling until
@@ -1032,6 +1067,17 @@ final class Store
         }
 
         return $row;
+    }
+
+    /** Count durable publication rows whose idempotency key starts with the given prefix. */
+    public function publicationCount(string $repository, string $idempotencyKeyPrefix): int
+    {
+        $stmt = $this->connection()->prepare(
+            'SELECT COUNT(*) FROM coder_publications WHERE repository = :repository AND idempotency_key LIKE :prefix'
+        );
+        $stmt->execute(['repository' => $repository, 'prefix' => $idempotencyKeyPrefix.'%']);
+
+        return (int) $stmt->fetchColumn();
     }
 
     /** @param array<string, mixed> $result */

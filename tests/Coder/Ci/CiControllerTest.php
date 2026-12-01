@@ -1,0 +1,348 @@
+<?php
+
+declare(strict_types=1);
+
+namespace GpsLab\WorkspaceAssistant\Tests\Coder\Ci;
+
+use GpsLab\WorkspaceAssistant\Coder\Ci\CheckClassifier;
+use GpsLab\WorkspaceAssistant\Coder\Ci\CiController;
+use GpsLab\WorkspaceAssistant\Coder\Ci\Config as CiConfig;
+use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
+use GpsLab\WorkspaceAssistant\Coder\PublicationRequest;
+use GpsLab\WorkspaceAssistant\Coder\Store;
+use GpsLab\WorkspaceAssistant\Tests\Coder\Publication\PublicationTestCase;
+use PHPUnit\Framework\Attributes\CoversClass;
+
+#[CoversClass(CiController::class)]
+final class CiControllerTest extends PublicationTestCase
+{
+    private function ci(?CiConfig $config = null): CiController
+    {
+        return new CiController(
+            $this->store, $this->clients, $this->controller(), new CheckClassifier(), $config ?? new CiConfig(),
+            fn (): int => $this->now,
+        );
+    }
+
+    private function publishedJob(): PublicationRequest
+    {
+        $request = $this->job();
+        $this->controller()->publish($request, 'Title', 'Body');
+
+        return $request;
+    }
+
+    private function baseSha(): string
+    {
+        return $this->transport->baseSha;
+    }
+
+    /** @param list<array<string, mixed>> $checkRuns
+     * @param list<array<string, mixed>> $workflowRuns
+     */
+    private function setChecks(string $repository, string $head, array $checkRuns, array $workflowRuns): void
+    {
+        $this->transport->checkRuns[$repository.':'.$head] = $checkRuns;
+        $this->transport->workflowRuns[$repository.':'.$head] = $workflowRuns;
+        foreach ($workflowRuns as $run) {
+            $this->transport->workflowRunById[$repository.'#'.$run['id']] = $run;
+        }
+    }
+
+    /** @return array<string, mixed> */
+    private static function checkRun(int $id, ?string $conclusion, string $status = 'completed', int $suite = 500, string $name = 'ci'): array
+    {
+        return [
+            'id' => $id, 'name' => $name, 'app' => ['slug' => 'github-actions'],
+            'conclusion' => $conclusion, 'status' => $status, 'check_suite' => ['id' => $suite],
+            'completed_at' => '1970-01-01T00:00:00Z',
+        ];
+    }
+
+    /** @return array<string, mixed> */
+    private static function workflowRun(int $id, int $suite, ?string $conclusion = 'success', string $status = 'completed', int $attempt = 1): array
+    {
+        return ['id' => $id, 'name' => 'CI', 'status' => $status, 'conclusion' => $conclusion, 'check_suite_id' => $suite, 'run_attempt' => $attempt];
+    }
+
+    public function testChecksNoneIsNotReady(): void
+    {
+        $request = $this->publishedJob();
+
+        self::assertNull($this->ci()->poll($request));
+        self::assertTrue($this->transport->pullRequests['acme/repo#70']['draft']);
+        self::assertSame([], $this->transport->writes('ready'));
+    }
+
+    public function testPendingCheckIsNotReady(): void
+    {
+        $request = $this->publishedJob();
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, null, 'in_progress')], [self::workflowRun(10, 500, null, 'in_progress')]);
+
+        self::assertNull($this->ci()->poll($request));
+        self::assertTrue($this->transport->pullRequests['acme/repo#70']['draft']);
+    }
+
+    public function testNonEmptyGreenSetRemovesDraftAsCoder(): void
+    {
+        $request = $this->publishedJob();
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'success')], [self::workflowRun(10, 500, 'success')]);
+
+        self::assertNull($this->ci()->poll($request));
+        self::assertFalse($this->transport->pullRequests['acme/repo#70']['draft']);
+        $ready = $this->transport->writes('ready');
+        self::assertCount(1, $ready);
+        self::assertSame('coder', $ready[0]['actor']);
+    }
+
+    public function testNewHeadPreventsReuseOfOldGreenChecks(): void
+    {
+        $request = $this->publishedJob();
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'success')], [self::workflowRun(10, 500, 'success')]);
+        $this->transport->pullRequests['acme/repo#70']['head']['sha'] = str_repeat('b', 40);
+
+        self::assertNull($this->ci()->poll($request));
+        self::assertTrue($this->transport->pullRequests['acme/repo#70']['draft']);
+        self::assertSame([], $this->transport->writes('ready'));
+    }
+
+    public function testReadyRequiresStillGreenOnImmediateReread(): void
+    {
+        $request = $this->publishedJob();
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'success')], [self::workflowRun(10, 500, 'success')]);
+        // First read is green, but the immediate re-read before ready_for_review sees a completed failure.
+        $this->transport->checkRunReads['acme/repo:'.$request->head] = [
+            [self::checkRun(100, 'success')],
+            [self::checkRun(100, 'failure')],
+        ];
+
+        self::assertNull($this->ci()->poll($request));
+        self::assertTrue($this->transport->pullRequests['acme/repo#70']['draft']);
+        self::assertSame([], $this->transport->writes('ready'));
+    }
+
+    public function testRegressionTriggersOneFixRun(): void
+    {
+        $request = $this->publishedJob();
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'failure')], [self::workflowRun(10, 500, 'failure')]);
+
+        self::assertSame(Store::RUNNING, $this->ci()->poll($request));
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::RUNNING, $job['state']);
+        self::assertSame('regression', $job['diagnostics']['ci']['classification'] ?? null);
+        self::assertNull($this->ci()->poll($request));
+    }
+
+    public function testFailedTransitionDoesNotConsumeRegressionEvent(): void
+    {
+        $request = $this->publishedJob();
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'failure')], [self::workflowRun(10, 500, 'failure')]);
+        // A stale controller lease (wrong token) makes transitionWaitingCi match no row.
+        $stale = new PublicationRequest(
+            $request->jobId, $request->runId, $request->branch, $request->worktree, $request->head,
+            $request->sessionId, $request->workerId, 'stale-token', $request->leaseGeneration,
+        );
+
+        self::assertNull($this->ci()->poll($stale));
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($request->jobId)['state'] ?? null);
+        self::assertSame([], $this->store->processedEventKeys($request->jobId));
+
+        // The same head can still start the fix run once the controller lease matches again.
+        self::assertSame(Store::RUNNING, $this->ci()->poll($request));
+        self::assertCount(1, $this->store->processedEventKeys($request->jobId));
+    }
+
+    public function testStaleLeaseOnAwaitingActionKeepsJobWaiting(): void
+    {
+        $request = $this->publishedJob();
+        // Every check is neutral: no rerun can produce a `success`, so the path ends in awaitingAction.
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'neutral')], [self::workflowRun(10, 500, 'neutral')]);
+        // A stale controller lease (wrong token) makes transitionWaitingCi match no row, so the
+        // awaiting_action write must be aborted rather than reported as a success.
+        $stale = new PublicationRequest(
+            $request->jobId, $request->runId, $request->branch, $request->worktree, $request->head,
+            $request->sessionId, $request->workerId, 'stale-token', $request->leaseGeneration,
+        );
+
+        self::assertNull($this->ci()->poll($stale));
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($request->jobId)['state'] ?? null);
+        self::assertArrayNotHasKey('ci', $this->store->job($request->jobId)['diagnostics'] ?? []);
+    }
+
+    public function testAllNeutralChecksAwaitAction(): void
+    {
+        $request = $this->publishedJob();
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'neutral')], [self::workflowRun(10, 500, 'neutral')]);
+
+        self::assertSame(Store::AWAITING_ACTION, $this->ci()->poll($request));
+        self::assertSame('no_success', $this->store->job($request->jobId)['diagnostics']['ci']['classification'] ?? null);
+        self::assertTrue($this->transport->pullRequests['acme/repo#70']['draft']);
+        self::assertSame([], $this->transport->writes('ready'));
+    }
+
+    public function testMatchingBaseFailureAwaitsActionWithoutFixRun(): void
+    {
+        $request = $this->publishedJob();
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'failure')], [self::workflowRun(10, 500, 'failure')]);
+        $this->setChecks('acme/repo', $this->baseSha(), [self::checkRun(200, 'failure', suite: 600)], [self::workflowRun(20, 600, 'failure')]);
+
+        self::assertSame(Store::AWAITING_ACTION, $this->ci()->poll($request));
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state']);
+        self::assertSame('base_failure', $job['diagnostics']['ci']['classification'] ?? null);
+    }
+
+    public function testInfrastructureFailureIssuesBoundedRerun(): void
+    {
+        $request = $this->publishedJob();
+        $this->now = 1000;
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'cancelled')], [self::workflowRun(10, 500, 'cancelled')]);
+
+        self::assertNull($this->ci()->poll($request));
+        self::assertSame([10], $this->transport->reruns);
+        $rerun = $this->transport->writes('rerun_failed_jobs');
+        self::assertCount(1, $rerun);
+        self::assertSame('coder', $rerun[0]['actor']);
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($request->jobId)['state'] ?? null);
+    }
+
+    public function testSuspectedFlakyIssuesBoundedRerun(): void
+    {
+        $request = $this->publishedJob();
+        $this->now = 1000;
+        $failing = self::checkRun(100, 'failure');
+        $green = self::checkRun(101, 'success', suite: 500);
+        $this->setChecks('acme/repo', $request->head, [$failing, $green], [self::workflowRun(10, 500, 'failure')]);
+
+        self::assertNull($this->ci()->poll($request));
+        self::assertSame([10], $this->transport->reruns);
+    }
+
+    public function testUncertainAwaitsAction(): void
+    {
+        $request = $this->publishedJob();
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'action_required')], [self::workflowRun(10, 500, 'action_required')]);
+
+        self::assertSame(Store::AWAITING_ACTION, $this->ci()->poll($request));
+        self::assertSame('uncertain', $this->store->job($request->jobId)['diagnostics']['ci']['classification'] ?? null);
+    }
+
+    public function testForbiddenReadFailsClosedToAwaitingAction(): void
+    {
+        $request = $this->publishedJob();
+        $this->transport->httpErrors['check_runs'] = 403;
+
+        self::assertSame(Store::AWAITING_ACTION, $this->ci()->poll($request));
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame('forbidden', $job['diagnostics']['ci']['classification'] ?? null);
+        $evidence = $job['diagnostics']['ci']['evidence'] ?? [];
+        self::assertSame(403, $evidence['status'] ?? null);
+        self::assertStringContainsString('check_runs', (string) ($evidence['endpoint'] ?? ''));
+        self::assertSame([], $this->transport->writes('ready'));
+        self::assertSame([], $this->transport->writes('rerun_failed_jobs'));
+        self::assertSame([], $this->transport->reruns);
+    }
+
+    public function testStaleLeaseOnForbiddenKeepsJobWaiting(): void
+    {
+        $request = $this->publishedJob();
+        $this->transport->httpErrors['check_runs'] = 403;
+        // A stale controller lease (wrong token) makes transitionWaitingCi match no row, so the
+        // fail-closed forbidden write must be aborted rather than reported as awaiting_action.
+        $stale = new PublicationRequest(
+            $request->jobId, $request->runId, $request->branch, $request->worktree, $request->head,
+            $request->sessionId, $request->workerId, 'stale-token', $request->leaseGeneration,
+        );
+
+        self::assertNull($this->ci()->poll($stale));
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($request->jobId)['state'] ?? null);
+        self::assertArrayNotHasKey('ci', $this->store->job($request->jobId)['diagnostics'] ?? []);
+    }
+
+    public function testForbiddenRerunFailsClosedToAwaitingAction(): void
+    {
+        $request = $this->publishedJob();
+        $this->now = 1000;
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'cancelled')], [self::workflowRun(10, 500, 'cancelled')]);
+        $this->transport->httpErrors['rerun_failed_jobs'] = 403;
+
+        self::assertSame(Store::AWAITING_ACTION, $this->ci()->poll($request));
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame('forbidden', $job['diagnostics']['ci']['classification'] ?? null);
+        $evidence = $job['diagnostics']['ci']['evidence'] ?? [];
+        self::assertSame(403, $evidence['status'] ?? null);
+        self::assertCount(1, $this->transport->writes('rerun_failed_jobs'));
+        self::assertSame([], $this->transport->reruns);
+    }
+
+    public function testRerunCeilingAwaitsAction(): void
+    {
+        $request = $this->publishedJob();
+        $this->now = 1000;
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'cancelled')], [self::workflowRun(10, 500, 'cancelled')]);
+        $config = new CiConfig(infrastructureReruns: 0, totalReruns: 0);
+
+        self::assertSame(Store::AWAITING_ACTION, $this->ci($config)->poll($request));
+        self::assertSame('rerun_ceiling', $this->store->job($request->jobId)['diagnostics']['ci']['classification'] ?? null);
+        self::assertSame([], $this->transport->reruns);
+    }
+
+    public function testPendingWaitCeilingAwaitsAction(): void
+    {
+        $request = $this->publishedJob();
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, null, 'queued')], [self::workflowRun(10, 500, null, 'queued')]);
+        $this->ci()->poll($request);
+        self::assertNull($this->store->job($request->jobId)['diagnostics']['ci']['classification'] ?? null);
+
+        $this->now = 105 + 7200;
+        self::assertSame(Store::AWAITING_ACTION, $this->ci()->poll($request));
+        self::assertSame('pending_timeout', $this->store->job($request->jobId)['diagnostics']['ci']['classification'] ?? null);
+    }
+
+    public function testRerunCrashReconcilesWithoutDuplicatingTheWrite(): void
+    {
+        $request = $this->publishedJob();
+        $this->now = 1000;
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'cancelled')], [self::workflowRun(10, 500, 'cancelled')]);
+        $this->transport->crashAfter = 'rerun_failed_jobs';
+        try {
+            $this->ci()->poll($request);
+            self::fail('The injected rerun crash must surface as an uncertain outcome.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('reconciliation', $e->getMessage());
+        }
+
+        // The rerun actually happened before the crash: the run now has a newer attempt.
+        $this->transport->workflowRunById['acme/repo#10']['run_attempt'] = 2;
+        self::assertNull($this->ci()->poll($request));
+
+        self::assertCount(1, $this->transport->writes('rerun_failed_jobs'));
+    }
+
+    public function testReadyCrashReconcilesViaPublicationPath(): void
+    {
+        $request = $this->publishedJob();
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'success')], [self::workflowRun(10, 500, 'success')]);
+        $this->transport->crashAfter = 'ready';
+        try {
+            $this->ci()->poll($request);
+            self::fail('The injected readiness crash must surface as an uncertain outcome.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('reconciliation', $e->getMessage());
+        }
+
+        self::assertNull($this->ci()->poll($request));
+        self::assertCount(1, $this->transport->writes('ready'));
+        self::assertFalse($this->transport->pullRequests['acme/repo#70']['draft']);
+    }
+
+    public function testCiRerunRoutesOnlyToCoderAndNeverReviewer(): void
+    {
+        self::assertSame($this->clients->coder, $this->clients->forAction(IdentityRouter::CI_RERUN));
+        self::assertSame($this->clients->coder, $this->clients->polling());
+    }
+}

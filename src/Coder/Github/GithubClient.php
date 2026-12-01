@@ -38,6 +38,20 @@ interface GithubClient
 
     public function markReady(string $repository, int $number): void;
 
+    /** @return list<array<string, mixed>> every page of check runs for one head */
+    public function checkRuns(string $repository, string $headSha): array;
+
+    /** @return list<array<string, mixed>> every page of workflow runs for one head */
+    public function workflowRuns(string $repository, string $headSha): array;
+
+    /** @return array<string, mixed> */
+    public function workflowRun(string $repository, int $runId): array;
+
+    /** @return list<string> annotation messages of one check run */
+    public function checkAnnotations(string $repository, int $checkRunId): array;
+
+    public function rerunFailedJobs(string $repository, int $runId): void;
+
     public function addLabel(string $repository, int $issueNumber, string $label): void;
 
     public function removeLabel(string $repository, int $issueNumber, string $label): void;
