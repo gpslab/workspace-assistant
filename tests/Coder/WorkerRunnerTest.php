@@ -117,8 +117,22 @@ final class WorkerRunnerTest extends TestCase
         $this->writeEnv(['CODER_RESOURCE_MIN_FREE_MEMORY_MB' => '99999999']);
         $worker = $this->startWorker();
 
-        usleep(500_000);
+        // Poll the log for the refusal so the assertion only passes once ResourceAdmission actually
+        // ran and refused; a fixed sleep would pass even if the admission preflight were unwired.
+        $this->waitForLog('coder job admission refused');
         $this->assertSame(Store::QUEUED, $this->store->job($id)['state'] ?? null, 'A refused job must stay queued.');
+        $this->assertWorkerExited($worker, 0);
+    }
+
+    public function testPositiveControlJobIsAdmittedWithoutTheMemoryBudget(): void
+    {
+        // With no memory budget the same job is admitted, so the refusal above is caused by the
+        // budget, not by the admission preflight being disconnected or always refusing.
+        $id = $this->enqueue();
+        $this->writeEnv(['CODER_RESOURCE_MIN_FREE_MEMORY_MB' => '0']);
+        $worker = $this->startWorker();
+
+        $this->waitForJobState($id, Store::AWAITING_ACTION);
         $this->assertWorkerExited($worker, 0);
     }
 
@@ -505,6 +519,19 @@ final class WorkerRunnerTest extends TestCase
             usleep(50_000);
         }
         self::assertNotSame([], $this->store->workers(), 'The worker must register its persisted identity.');
+    }
+
+    private function waitForLog(string $needle): void
+    {
+        $deadline = microtime(true) + 15;
+        while (microtime(true) < $deadline) {
+            $log = @file_get_contents($this->logDir.'/worker-err.log');
+            if (is_string($log) && str_contains($log, $needle)) {
+                return;
+            }
+            usleep(50_000);
+        }
+        self::fail('The worker log did not contain '.var_export($needle, true).': '.@file_get_contents($this->logDir.'/worker-err.log'));
     }
 
     private function waitForJobState(int $jobId, string $state): void
