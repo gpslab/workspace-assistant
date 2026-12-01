@@ -101,15 +101,10 @@ final readonly class CiController
     ): ?string {
         $pending = [];
         $failing = [];
-        $succeeded = 0;
         foreach ($headChecks as $check) {
             if ($check->status !== 'completed') {
                 $pending[] = $check;
-            } elseif ($this->classifier->isGreen($check->conclusion)) {
-                if ($check->conclusion !== null && strtolower($check->conclusion) === 'success') {
-                    ++$succeeded;
-                }
-            } else {
+            } elseif (!$this->classifier->isGreen($check->conclusion)) {
                 $failing[] = $check;
             }
         }
@@ -120,7 +115,7 @@ final readonly class CiController
         if ($headChecks === [] || $pending !== []) {
             return $this->waitFor($request, $repository, $head, $base, $headChecks === [] ? [] : $pending);
         }
-        if ($succeeded < 1) {
+        if (!$this->isReady($headChecks)) {
             return null;
         }
 
@@ -176,22 +171,45 @@ final readonly class CiController
         return $this->rerun($request, $repository, $head, $base, $reruns);
     }
 
+    /**
+     * Readiness predicate: a non-empty set of checks that are all completed and green, with at least one `success`.
+     *
+     * @param list<Check> $headChecks
+     */
+    private function isReady(array $headChecks): bool
+    {
+        $succeeded = 0;
+        foreach ($headChecks as $check) {
+            if ($check->status !== 'completed') {
+                return false;
+            }
+            if (!$this->classifier->isGreen($check->conclusion)) {
+                return false;
+            }
+            if ($check->conclusion !== null && strtolower($check->conclusion) === 'success') {
+                ++$succeeded;
+            }
+        }
+
+        return $headChecks !== [] && $succeeded >= 1;
+    }
+
     private function markReadyIfCurrent(PublicationRequest $request, string $repository, string $head): null
     {
         $number = $this->store->job($request->jobId)['pull_request_number'] ?? null;
         if (!is_int($number)) {
             throw new \RuntimeException('A standalone CI job requires a pull request.');
         }
-        // Immediately before the ready publication: re-read the head and the full check list.
+        // Immediately before the ready publication: re-read the head and the full check list and re-apply
+        // the same green-set predicate as evaluate(), so a check that turned red in between (or a new red
+        // check that appeared already completed) aborts the ready write.
         $pr = $this->clients->polling()->pullRequest($repository, $number);
         $current = $pr === null ? null : self::sha($pr['head']['sha'] ?? null);
         if ($current === null || !hash_equals($head, $current)) {
             return null;
         }
-        foreach ($this->checks($repository, $head) as $check) {
-            if ($check->status !== 'completed') {
-                return null;
-            }
+        if (!$this->isReady($this->checks($repository, $head))) {
+            return null;
         }
         $this->publication->markReady($request);
 

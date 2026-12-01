@@ -106,6 +106,21 @@ final class CiControllerTest extends PublicationTestCase
         self::assertSame([], $this->transport->writes('ready'));
     }
 
+    public function testReadyRequiresStillGreenOnImmediateReread(): void
+    {
+        $request = $this->publishedJob();
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'success')], [self::workflowRun(10, 500, 'success')]);
+        // First read is green, but the immediate re-read before ready_for_review sees a completed failure.
+        $this->transport->checkRunReads['acme/repo:'.$request->head] = [
+            [self::checkRun(100, 'success')],
+            [self::checkRun(100, 'failure')],
+        ];
+
+        self::assertNull($this->ci()->poll($request));
+        self::assertTrue($this->transport->pullRequests['acme/repo#70']['draft']);
+        self::assertSame([], $this->transport->writes('ready'));
+    }
+
     public function testRegressionTriggersOneFixRun(): void
     {
         $request = $this->publishedJob();

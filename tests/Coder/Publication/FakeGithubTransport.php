@@ -31,6 +31,8 @@ final class FakeGithubTransport implements GithubTransport
     public string $baseSha = '0000000000000000000000000000000000000000';
     /** @var array<string, list<array<string, mixed>>> repository:head => check runs */
     public array $checkRuns = [];
+    /** @var array<string, list<list<array<string, mixed>>>> repository:head => successive check-run pages consumed on each read */
+    public array $checkRunReads = [];
     /** @var array<string, list<array<string, mixed>>> repository:head => workflow runs */
     public array $workflowRuns = [];
     /** @var array<string, array<string, mixed>> repository#runId => workflow run */
@@ -154,7 +156,15 @@ final class FakeGithubTransport implements GithubTransport
 
                 return $comment;
             case 'check_runs':
-                return $this->checkRuns[$repository.':'.(string) $parameters['head']] ?? [];
+                $key = $repository.':'.(string) $parameters['head'];
+                $queued = $this->checkRunReads[$key] ?? [];
+                if ($queued !== []) {
+                    $page = array_shift($this->checkRunReads[$key]);
+
+                    return $page ?? [];
+                }
+
+                return $this->checkRuns[$key] ?? [];
             case 'workflow_runs':
                 return $this->workflowRuns[$repository.':'.(string) $parameters['head']] ?? [];
             case 'workflow_run':
