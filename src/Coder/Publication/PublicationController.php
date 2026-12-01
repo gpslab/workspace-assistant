@@ -157,7 +157,7 @@ final class PublicationController
     /** Publish one marked, idempotent coder response.
      * @return array<string, mixed>
      */
-    public function respond(PublicationRequest $request, string $message): array
+    public function respond(PublicationRequest $request, string $message, bool $terminalCleanup = false): array
     {
         $issue = $this->issue($request);
         $key = $this->prefix($request).':response:'.hash('sha256', $message);
@@ -175,6 +175,7 @@ final class PublicationController
                 return null;
             },
             fn (): array => $this->github(IdentityRouter::COMMENT)->comment($this->repository($request), $issue, $body),
+            $terminalCleanup,
         );
     }
 

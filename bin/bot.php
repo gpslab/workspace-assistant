@@ -15,7 +15,8 @@ require __DIR__.'/../bootstrap.php';
 $envPath = __DIR__.'/../.env';
 
 try {
-    $config = Config::load($envPath);
+    $env = Env::load($envPath);
+    $config = Config::fromEnv($env);
     date_default_timezone_set($config->timezone);
     foreach ($config->startupWarnings() as $warning) {
         Log::line('warning: '.$warning);
@@ -32,8 +33,16 @@ try {
         new Coder\Store($config->stateDir),
         new GhClient($config->forgeOwners, timeout: $config->coderIntake->requestTimeoutSeconds),
     );
+    $coderController = $config->forge === Config::FORGE_GITHUB
+        ? Coder\ControllerDriver::fromEnv(
+            $env,
+            $config->repoPath,
+            $config->stateDir,
+            Config::resolvePath((string) $env->get('CODER_WORKTREE_DIR', dirname($config->repoPath).'/coder-worktrees'), dirname(__DIR__)),
+        )
+        : null;
 
-    $bot = new Bot($config, $db, $tg, $git, $sessionFiles, $github, $locale, coderIntake: $coderIntake);
+    $bot = new Bot($config, $db, $tg, $git, $sessionFiles, $github, $locale, coderIntake: $coderIntake, coderController: $coderController);
     $bot->run();
 } catch (\Throwable $e) {
     Log::line('fatal error: '.$e->getMessage());
