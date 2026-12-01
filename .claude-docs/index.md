@@ -20,6 +20,7 @@ Which file to read for which task. Start here when unsure.
 | User-facing description, bot commands                                    | [../README.md](../README.md)     |
 | Installation, configuration (`.env` keys), running as a service          | [../INSTALL.md](../INSTALL.md)   |
 | Working out a task: PM runbook, built-in agents, pipeline config, gate   | [../TASKS.md](../TASKS.md)       |
+| How to label issues: type, `module:*` area, aspects                      | [conventions.md#labels](conventions.md#labels) |
 
 ## Code map
 
