@@ -1,0 +1,94 @@
+<?php
+
+declare(strict_types=1);
+
+namespace GpsLab\WorkspaceAssistant\Coder;
+
+use GpsLab\WorkspaceAssistant\Coder\Review\Finding;
+
+/**
+ * Builds the engine prompt of a controller-requested fix run strictly from stored, immutable evidence
+ * ids. The prompt is never assembled from arbitrary comments: a CI fix run reads the persisted CI
+ * classification, and a finding fix run loads only the findings named by their immutable ids.
+ */
+final class FixRunPrompt
+{
+    public const string KIND_CI = 'ci';
+    public const string KIND_FINDING = 'finding';
+
+    /**
+     * @param array<string, mixed> $job
+     * @param array<string, mixed> $diagnostics
+     */
+    public static function build(Store $store, array $job, array $diagnostics): string
+    {
+        $evidence = $job['fix_run_evidence'] ?? [];
+        $kind = $evidence['kind'] ?? null;
+        if ($kind === self::KIND_CI) {
+            return self::ciPrompt($job, $diagnostics);
+        }
+        if ($kind === self::KIND_FINDING) {
+            return self::findingPrompt($store, $job, $evidence);
+        }
+
+        throw new \RuntimeException('A fix run requires stored CI or finding evidence.');
+    }
+
+    /** @param array<string, mixed> $job
+     * @param array<string, mixed> $diagnostics */
+    private static function ciPrompt(array $job, array $diagnostics): string
+    {
+        $ci = $diagnostics['ci'] ?? [];
+        $classification = is_string($ci['classification'] ?? null) ? $ci['classification'] : 'regression';
+        $head = is_string($ci['head'] ?? null) ? $ci['head'] : (string) ($job['fix_run_head'] ?? '');
+        $check = is_array($ci['check'] ?? null) ? $ci['check'] : [];
+        $name = is_string($check['name'] ?? null) && $check['name'] !== '' ? $check['name'] : 'unknown';
+        $conclusion = is_string($check['conclusion'] ?? null) ? $check['conclusion'] : 'failure';
+
+        return 'A CI check on the published pull request failed. Fix the regression and produce a new commit.'
+            ."\n\n"
+            .'Evidence (stored, immutable):'."\n"
+            .'- classification: '.$classification."\n"
+            .'- head: '.$head."\n"
+            .'- check: '.$name.' (conclusion '.$conclusion.')'."\n\n"
+            .'Fix the implementation in this worktree, then invoke the targeted checks until every check passes. '
+            .'Do not run the full final check set yourself; the worker runs it once after this run finishes.';
+    }
+
+    /** @param array<string, mixed> $job
+     * @param array<string, mixed> $evidence */
+    private static function findingPrompt(Store $store, array $job, array $evidence): string
+    {
+        $ids = $evidence['finding_ids'] ?? [];
+        if (!is_array($ids) || $ids === []) {
+            throw new \RuntimeException('A finding fix run needs at least one immutable finding id.');
+        }
+        $findings = $store->findings((int) ($job['id'] ?? 0));
+        $byId = [];
+        foreach ($findings as $finding) {
+            $byId[$finding->id] = $finding;
+        }
+        $lines = ['A code review finding must be fixed. Produce a new commit.', '', 'Findings:'];
+        foreach ($ids as $id) {
+            if (!is_string($id)) {
+                throw new \RuntimeException('A finding fix run evidence id must be a string.');
+            }
+            $finding = $byId[$id] ?? null;
+            if ($finding === null) {
+                throw new \RuntimeException("The finding '{$id}' of a fix run is not recorded for the job.");
+            }
+            $lines[] = self::findingBlock($finding);
+        }
+        $lines[] = 'Fix the implementation in this worktree, then invoke the targeted checks until every check passes. '
+            .'Do not run the full final check set yourself; the worker runs it once after this run finishes.';
+
+        return implode("\n", $lines);
+    }
+
+    private static function findingBlock(Finding $finding): string
+    {
+        $location = $finding->path === null ? '' : ' ('.$finding->path.($finding->line === null ? '' : ':'.$finding->line).')';
+
+        return '- '.$finding->id.$location.' reviewed against '.$finding->commitId.":\n".$finding->body;
+    }
+}

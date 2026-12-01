@@ -70,7 +70,8 @@ final class Worker
 
             return null;
         }
-        $lease = $this->store->assign($this->workerId, $this->config->leaseSeconds, now: ($this->clock)());
+        $lease = $this->store->assignFixRun($this->workerId, $this->config->leaseSeconds, now: ($this->clock)())
+            ?? $this->store->assign($this->workerId, $this->config->leaseSeconds, now: ($this->clock)());
         if ($lease === null) {
             return null;
         }
@@ -136,6 +137,7 @@ final class Worker
     {
         $jobId = $job['id'];
         $diagnostics = $job['diagnostics'];
+        $isFixRun = (bool) ($job['fix_run_requested'] ?? false);
         $path = $this->config->worktreeDir.'/job-'.$jobId;
         $branch = Worktree::branch($jobId);
         $sessionId = self::nullableString($job['session_id']);
@@ -147,6 +149,9 @@ final class Worker
 
         try {
             $this->reconcileProcesses($diagnostics);
+            if ($isFixRun) {
+                $diagnostics = $this->resetForFixRun($job, $diagnostics);
+            }
             $prepared = $this->worktrees->prepare($jobId, self::nullableString($diagnostics['base_head'] ?? null), $tick);
             $path = $prepared['path'];
             $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $tick)['head'];
@@ -353,6 +358,41 @@ final class Worker
             self::nullableString($diagnostics['run_id'] ?? null),
             $diagnostics,
         );
+    }
+
+    /**
+     * Clear the completion markers of the previous run so the fix run really re-runs the engine, the
+     * targeted and full checks, and produces a fresh local commit and publication request. The prompt is
+     * rebuilt from the stored evidence ids, never from the previous run's prompt or an arbitrary comment.
+     *
+     * The reset happens once per request, not on every activation: it records the request's lease
+     * generation (`fix_run_base_generation`) and is skipped when that marker is already present, so a
+     * resumed fix run honours `engine_complete`, `checks` and `local_commit` of its own interrupted
+     * attempt instead of re-running the engine.
+     *
+     * @param array<string, mixed> $job
+     * @param array<string, mixed> $diagnostics
+     *
+     * @return array<string, mixed>
+     */
+    private function resetForFixRun(array $job, array $diagnostics): array
+    {
+        $generation = (int) ($job['fix_run_base_generation'] ?? 0);
+        if (($diagnostics['fix_run_reset'] ?? null) === $generation) {
+            // This request was already reset once: resume its own interrupted attempt as-is.
+            return $diagnostics;
+        }
+        unset(
+            $diagnostics['engine_complete'],
+            $diagnostics['local_commit'],
+            $diagnostics['local_result'],
+            $diagnostics['process_groups'],
+            $diagnostics['checks'],
+        );
+        $diagnostics['prompt'] = FixRunPrompt::build($this->store, $job, $diagnostics);
+        $diagnostics['fix_run_reset'] = $generation;
+
+        return $diagnostics;
     }
 
     /**

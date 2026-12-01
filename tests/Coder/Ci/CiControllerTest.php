@@ -147,6 +147,10 @@ final class CiControllerTest extends PublicationTestCase
         self::assertNotNull($job);
         self::assertSame(Store::RUNNING, $job['state']);
         self::assertSame('regression', $job['diagnostics']['ci']['classification'] ?? null);
+        self::assertTrue($job['fix_run_requested']);
+        self::assertSame($request->head, $job['fix_run_head']);
+        self::assertSame('ci', $job['fix_run_evidence']['kind'] ?? null);
+        self::assertSame(100, $job['fix_run_evidence']['check_id'] ?? null);
         self::assertNull($this->ci()->poll($request));
     }
 
