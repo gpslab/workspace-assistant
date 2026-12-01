@@ -119,6 +119,25 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertStringNotContainsString('SECRET=1', $body, 'The comment must not leak the secret material.');
     }
 
+    public function testDiffGuardTransientFailureIsRetriedNotRefused(): void
+    {
+        $request = $this->job();
+        // Advance the worktree past the recorded head so DiffGuard's head check fails with a plain
+        // RuntimeException (a state race), which must go through the bounded retry, not cancel a valid
+        // job as if it were a deterministic refusal.
+        file_put_contents($request->worktree.'/README.md', "later\n", FILE_APPEND);
+        $this->git($request->worktree, ['add', '-A']);
+        $this->git($request->worktree, ['commit', '-q', '-m', 'Later change']);
+
+        self::assertSame(1, $this->driver()->poll());
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state'], 'A transient diff failure must be retried, not refused.');
+        self::assertSame(1, $job['retry_count'], 'A transient diff failure counts toward the publish retry ceiling.');
+        self::assertSame([], $this->transport->writes(), 'A transient diff failure must reach no GitHub write.');
+    }
+
     public function testTransientFailureIsBoundedByTheRetryCeiling(): void
     {
         $request = $this->job();
