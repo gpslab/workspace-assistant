@@ -74,6 +74,18 @@ final class WorkerGuardTest extends TestCase
         }
     }
 
+    public function testForgeCiContextVariablesAreNotRefused(): void
+    {
+        // GITHUB_EVENT_PATH shares the `_PAT` substring with `_PAT`, GITHUB_REF and GITHUB_SHA are
+        // ordinary GitHub Actions context variables: none of them is a credential and none may be
+        // refused, otherwise the worker cannot start inside a GitHub Actions run.
+        $envFile = $this->writeEnv("REPO_PATH=/repo\n");
+
+        foreach (['GITHUB_EVENT_PATH', 'GITHUB_REF', 'GITHUB_SHA'] as $name) {
+            self::assertNotContains($name, WorkerGuard::offendingKeys($envFile, [$name => '/tmp/event.json']), $name.' must not be refused.');
+        }
+    }
+
     public function testSshAgentSocketInEnvironmentIsRefused(): void
     {
         $envFile = $this->writeEnv("REPO_PATH=/repo\n");

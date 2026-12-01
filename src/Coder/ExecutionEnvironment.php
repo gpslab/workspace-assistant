@@ -55,7 +55,7 @@ final class ExecutionEnvironment
     public static function isForgeCredential(string $name): bool
     {
         return in_array($name, self::FORGE_CREDENTIALS, true)
-            || preg_match('/^(?:GITHUB|GH|GITLAB|GL)_.*(?:TOKEN|PASSWORD|PASSWD|SECRET|CREDENTIAL|_KEY|_PAT)/', $name) === 1
+            || preg_match('/^(?:GITHUB|GH|GITLAB|GL)_.*(?:TOKEN|PASSWORD|PASSWD|SECRET|CREDENTIAL|_KEY$|_PAT$)/', $name) === 1
             || str_starts_with($name, 'GIT_CREDENTIAL_')
             || preg_match('/^GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+)$/', $name) === 1;
     }

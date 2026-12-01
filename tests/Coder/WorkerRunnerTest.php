@@ -42,9 +42,33 @@ final class WorkerRunnerTest extends TestCase
     private Store $store;
     /** @var list<array{process:resource, pid:int}> */
     private array $workers = [];
+    /** @var array<string, string> */
+    private array $originalEnvironment = [];
+    /** @var array<string, mixed> */
+    private array $originalEnviron = [];
+    /** @var array<string, mixed> */
+    private array $originalServer = [];
+
+    /**
+     * Admitted-flow tests must not depend on the host's free RAM/disk, so they pin budgets that
+     * admit on any runner (zero minimums, zero headroom, an effectively unbounded CPU load).
+     *
+     * @var array<string, string>
+     */
+    private const array PERMISSIVE_BUDGET = [
+        'CODER_RESOURCE_MIN_FREE_MEMORY_MB' => '0',
+        'CODER_RESOURCE_MEMORY_HEADROOM_PERCENT' => '0',
+        'CODER_RESOURCE_MAX_CPU_LOAD' => '1000000',
+        'CODER_RESOURCE_MIN_FREE_DISK_MB' => '0',
+        'CODER_RESOURCE_DISK_HEADROOM_PERCENT' => '0',
+        'CODER_RESOURCE_DISK_HIGH_WATERMARK_PERCENT' => '99',
+    ];
 
     protected function setUp(): void
     {
+        $this->originalEnvironment = getenv();
+        $this->originalEnviron = $_ENV;
+        $this->originalServer = $_SERVER;
         $this->root = sys_get_temp_dir().'/coder-worker-cmd-'.uniqid('', true);
         $this->repository = $this->root.'/repository';
         $this->stateDir = $this->root.'/state';
@@ -85,13 +109,35 @@ final class WorkerRunnerTest extends TestCase
             }
         }
         $this->store->disconnect();
+        $this->restoreEnvironment();
         $this->remove($this->root);
+    }
+
+    /**
+     * testAnIterationThrowDoesNotStopTheLoop constructs a Worker in-process, which runs
+     * ExecutionEnvironment::apply() and mutates the process-wide environment (the sanitized git
+     * configuration and $_ENV/$_SERVER). Restore every mutation so no later test in the same PHPUnit
+     * process inherits a leaked GIT_CONFIG_VALUE_0='' that makes git fail.
+     */
+    private function restoreEnvironment(): void
+    {
+        /** @var array<string, string> $current */
+        $current = getenv();
+        foreach (array_diff_key($current, $this->originalEnvironment) as $name => $value) {
+            putenv($name);
+        }
+        foreach ($this->originalEnvironment as $name => $value) {
+            putenv($name.'='.$value);
+        }
+        $_ENV = $this->originalEnviron;
+        $_SERVER = $this->originalServer;
     }
 
     public function testCommandProducesALocalResultAndPassesOnlyTheCredentialFreeEnvFile(): void
     {
         $id = $this->enqueue();
         $log = $this->logDir.'/engine-env.jsonl';
+        $this->writeEnv(self::PERMISSIVE_BUDGET);
         $worker = $this->startWorker(['CODER_TEST_LOG' => $log]);
 
         $this->waitForJobState($id, Store::AWAITING_ACTION);
@@ -129,7 +175,7 @@ final class WorkerRunnerTest extends TestCase
         // With no memory budget the same job is admitted, so the refusal above is caused by the
         // budget, not by the admission preflight being disconnected or always refusing.
         $id = $this->enqueue();
-        $this->writeEnv(['CODER_RESOURCE_MIN_FREE_MEMORY_MB' => '0']);
+        $this->writeEnv(self::PERMISSIVE_BUDGET);
         $worker = $this->startWorker();
 
         $this->waitForJobState($id, Store::AWAITING_ACTION);
@@ -141,6 +187,7 @@ final class WorkerRunnerTest extends TestCase
         $id = $this->scheduleCleanup('failed');
         self::assertDirectoryExists($this->worktreeDir.'/job-'.$id);
 
+        $this->writeEnv(self::PERMISSIVE_BUDGET);
         $worker = $this->startWorker();
         $deadline = microtime(true) + 30;
         while (microtime(true) < $deadline && is_dir($this->worktreeDir.'/job-'.$id)) {
@@ -472,7 +519,10 @@ final class WorkerRunnerTest extends TestCase
         /** @var array<string, string> $environment */
         $environment = getenv();
         foreach (array_keys($environment) as $name) {
-            if ($name === 'GH_TOKEN' || str_ends_with($name, 'GITHUB_TOKEN') || $name === 'SSH_AUTH_SOCK') {
+            // Do not pass any GitHub Actions context or credential variable through to the worker:
+            // CI injects GITHUB_* / GH_* into the runner environment, and the worker's startup guard
+            // must not be tripped (or a real GITHUB_TOKEN leaked) by whatever the host injects.
+            if (str_starts_with($name, 'GITHUB_') || str_starts_with($name, 'GH_') || $name === 'SSH_AUTH_SOCK') {
                 unset($environment[$name]);
             }
         }
