@@ -1137,7 +1137,7 @@ final class WorkerTest extends TestCase
     }
 
     /** @return array{request:PublicationRequest, token:string, workerId:int} */
-    private function controllerOwnedJob(): array
+    private function controllerOwnedJob(string $changePath = 'coder.txt', string $changeContent = "fixture\n"): array
     {
         $workerId = $this->store->registerWorker(now: 100);
         $id = $this->store->enqueue('example/repo', 'coder/owned-'.$workerId, issueNumber: 7, diagnostics: ['prompt' => 'Implement the fixture']);
@@ -1145,8 +1145,9 @@ final class WorkerTest extends TestCase
         self::assertNotNull($lease);
         $branch = 'coder/owned-'.$id;
         $worktree = $this->worktreeDir.'/owned-'.$id;
-        self::assertTrue($this->store->updateContext($id, $workerId, $lease['lease_token'], currentHead: 'head-sha', diagnostics: [
-            'prompt' => 'Implement the fixture', 'base_head' => 'base-sha',
+        $heads = $this->controllerOwnedWorktree($worktree, $branch, $changePath, $changeContent);
+        self::assertTrue($this->store->updateContext($id, $workerId, $lease['lease_token'], currentHead: $heads['head'], sessionId: 'session-1', diagnostics: [
+            'prompt' => 'Implement the fixture', 'base_head' => $heads['base'],
             'local_result' => ['kind' => 'publication_request', 'lease_generation' => $lease['lease_generation']],
         ], now: 101, branch: $branch, worktree: $worktree));
         self::assertTrue($this->store->transition($id, Store::AWAITING_ACTION, $workerId, $lease['lease_token'], 102));
@@ -1154,43 +1155,74 @@ final class WorkerTest extends TestCase
         self::assertNotNull($token);
 
         return [
-            'request' => new PublicationRequest($id, 'run-1', $branch, $worktree, 'head-sha', 'session-1', $workerId, $lease['lease_token'], $lease['lease_generation']),
+            'request' => new PublicationRequest($id, 'run-1', $branch, $worktree, $heads['head'], 'session-1', $workerId, $lease['lease_token'], $lease['lease_generation']),
             'token' => $token,
             'workerId' => $workerId,
         ];
     }
 
+    /** @return array{head:string, base:string} */
+    private function controllerOwnedWorktree(string $worktree, string $branch, string $changePath, string $changeContent): array
+    {
+        mkdir($worktree, 0700, true);
+        $this->git($worktree, ['init', '-q', '-b', 'master']);
+        $this->git($worktree, ['config', 'user.name', self::AUTHOR_NAME]);
+        $this->git($worktree, ['config', 'user.email', self::AUTHOR_EMAIL]);
+        file_put_contents($worktree.'/README.md', "base\n");
+        $this->git($worktree, ['add', '-A']);
+        $this->git($worktree, ['commit', '-q', '-m', 'Base']);
+        $base = $this->git($worktree, ['rev-parse', 'HEAD']);
+        $file = $worktree.'/'.$changePath;
+        if (!is_dir(dirname($file))) {
+            mkdir(dirname($file), 0700, true);
+        }
+        file_put_contents($file, $changeContent);
+        $this->git($worktree, ['add', '-A']);
+        $this->git($worktree, ['commit', '-q', '-m', 'Coder change']);
+        $head = $this->git($worktree, ['rev-parse', 'HEAD']);
+        $this->git($worktree, ['checkout', '-q', '-b', $branch]);
+
+        return ['head' => $head, 'base' => $base];
+    }
+
     private function assertRejectionsAfterExpiry(int $now): void
     {
-        // Cancellation still rejects after expiry.
+        // Cancellation still rejects after expiry, at the lease/cancellation gate itself.
         $cancelled = $this->controllerOwnedJob();
         self::assertTrue($this->store->renewControllerLease($cancelled['request']->jobId, $cancelled['workerId'], $cancelled['token'], 300, $now));
         self::assertTrue($this->store->requestCancellation($cancelled['request']->jobId, $cancelled['workerId'], $cancelled['token'], 'author', $now));
-        $this->assertPublishRejected($cancelled['request'], $now);
+        $this->assertPublishRejected($cancelled['request'], $now, 'lease, cancellation state or expected head is stale');
 
-        // A stale head still rejects after expiry.
+        // A stale head still rejects after expiry, at the lease/head gate itself.
         $stale = $this->controllerOwnedJob();
         self::assertTrue($this->store->renewControllerLease($stale['request']->jobId, $stale['workerId'], $stale['token'], 300, $now));
         $staleRequest = new PublicationRequest(
             $stale['request']->jobId, $stale['request']->runId, $stale['request']->branch, $stale['request']->worktree,
             str_repeat('a', 40), $stale['request']->sessionId, $stale['workerId'], $stale['request']->leaseToken, $stale['request']->leaseGeneration,
         );
-        $this->assertPublishRejected($staleRequest, $now);
+        $this->assertPublishRejected($staleRequest, $now, 'lease, cancellation state or expected head is stale');
 
-        // A failed diff still rejects after expiry.
-        $failed = $this->controllerOwnedJob();
+        // A failed diff still rejects after expiry, at the real DiffGuard gate (not the hex pre-check).
+        $failed = $this->controllerOwnedJob('.github/workflows/ci.yml');
         self::assertTrue($this->store->renewControllerLease($failed['request']->jobId, $failed['workerId'], $failed['token'], 300, $now));
-        $this->assertPublishRejected($failed['request'], $now);
+        $this->assertPublishRejected($failed['request'], $now, 'protected path');
+
+        // The same request, not cancelled/stale/failed, is accepted at the same advanced clock after renewal.
+        $accepted = $this->controllerOwnedJob();
+        self::assertTrue($this->store->renewControllerLease($accepted['request']->jobId, $accepted['workerId'], $accepted['token'], 300, $now));
+        $published = $this->publicationController(static fn (): int => $now)->publish($accepted['request'], 'Title', 'Body');
+        self::assertGreaterThan(0, (int) ($published['pull_request']['number'] ?? 0));
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($accepted['request']->jobId)['state'] ?? null);
     }
 
-    private function assertPublishRejected(PublicationRequest $request, int $now): void
+    private function assertPublishRejected(PublicationRequest $request, int $now, string $expectedMessage): void
     {
         $before = count($this->transport->writes());
         try {
             $this->publicationController(static fn (): int => $now)->publish($request, 'Title', 'Body');
             self::fail('A gated publication must be rejected after worker lease expiry.');
-        } catch (\RuntimeException) {
-            // Expected: the cancellation, stale-head or diff gate still fails closed.
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString($expectedMessage, $e->getMessage());
         }
         self::assertCount($before, $this->transport->writes(), 'No GitHub write may happen before rejection.');
     }
