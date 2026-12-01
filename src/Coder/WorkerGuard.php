@@ -43,11 +43,13 @@ final class WorkerGuard
 
     private static function isForbidden(string $name): bool
     {
-        // Any key ending in GITHUB_TOKEN covers GITHUB_TOKEN and every namespaced form
-        // (CODER_GITHUB_TOKEN, CODER_REVIEWER_GITHUB_TOKEN, ...); GH_TOKEN is a distinct key.
-        return $name === 'GH_TOKEN'
+        // Share the one predicate with ExecutionEnvironment, then add the namespaced forms that
+        // predicate does not already cover: any key ending in GITHUB_TOKEN, _GH_TOKEN or _PAT
+        // (CODER_GITHUB_TOKEN, CODER_GH_TOKEN, REVIEWER_GITHUB_PAT, ...).
+        return ExecutionEnvironment::isForgeCredential($name)
             || str_ends_with($name, 'GITHUB_TOKEN')
-            || $name === 'SSH_AUTH_SOCK';
+            || str_ends_with($name, '_GH_TOKEN')
+            || str_ends_with($name, '_PAT');
     }
 
     /** @return list<string> */

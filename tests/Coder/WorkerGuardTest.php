@@ -56,6 +56,24 @@ final class WorkerGuardTest extends TestCase
         $this->assertRefused($envFile, ['GH_TOKEN' => 'x'], 'GH_TOKEN');
     }
 
+    public function testForgeCredentialKeysSharedWithExecutionEnvironmentAreRefused(): void
+    {
+        $envFile = $this->writeEnv("REPO_PATH=/repo\n");
+
+        foreach (['GITHUB_PAT', 'GH_ENTERPRISE_TOKEN', 'GITLAB_TOKEN', 'GIT_ASKPASS'] as $name) {
+            self::assertContains($name, WorkerGuard::offendingKeys($envFile, [$name => 'x']), $name.' must be refused.');
+        }
+    }
+
+    public function testNamespacedPatAndGhTokenFormsAreRefused(): void
+    {
+        $envFile = $this->writeEnv("REPO_PATH=/repo\n");
+
+        foreach (['CODER_GH_TOKEN', 'REVIEWER_GITHUB_PAT', 'CODER_GITLAB_PAT'] as $name) {
+            self::assertContains($name, WorkerGuard::offendingKeys($envFile, [$name => 'x']), $name.' must be refused.');
+        }
+    }
+
     public function testSshAgentSocketInEnvironmentIsRefused(): void
     {
         $envFile = $this->writeEnv("REPO_PATH=/repo\n");

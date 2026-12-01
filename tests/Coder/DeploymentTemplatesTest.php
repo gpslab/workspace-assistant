@@ -43,6 +43,14 @@ final class DeploymentTemplatesTest extends TestCase
         self::assertStringNotContainsString('M2', $unit);
     }
 
+    public function testCoderUnitRestartsOnFailure(): void
+    {
+        $unit = DeploymentTemplates::coderUnit();
+
+        self::assertStringContainsString('Restart=on-failure', $unit);
+        self::assertStringContainsString('RestartSec=', $unit);
+    }
+
     public function testReviewerEnvironmentCarriesOnlyThePerRunReviewerCredential(): void
     {
         $environment = DeploymentTemplates::reviewerEnvironment();

@@ -7,7 +7,10 @@ namespace GpsLab\WorkspaceAssistant\Tests\Coder;
 use GpsLab\WorkspaceAssistant\Coder\Config;
 use GpsLab\WorkspaceAssistant\Coder\InstanceLock;
 use GpsLab\WorkspaceAssistant\Coder\Process;
+use GpsLab\WorkspaceAssistant\Coder\ResourceAdmission;
+use GpsLab\WorkspaceAssistant\Coder\ResourceBudget;
 use GpsLab\WorkspaceAssistant\Coder\Store;
+use GpsLab\WorkspaceAssistant\Coder\SystemResources;
 use GpsLab\WorkspaceAssistant\Coder\Worker;
 use GpsLab\WorkspaceAssistant\Coder\WorkerGuard;
 use GpsLab\WorkspaceAssistant\Coder\WorkerIdentity;
@@ -240,6 +243,72 @@ final class WorkerRunnerTest extends TestCase
         $second = $this->startWorker();
         self::assertSame(2, $this->waitForExit($second, 10));
         $this->assertWorkerExited($first, 0);
+    }
+
+    public function testAnIterationThrowDoesNotStopTheLoop(): void
+    {
+        $config = new Config(
+            repository: $this->repository,
+            stateDir: $this->stateDir,
+            worktreeDir: $this->worktreeDir,
+            authorName: 'Coder Fixture',
+            authorEmail: 'coder@example.test',
+            claudeBin: $this->claude,
+        );
+        $resources = new class implements SystemResources {
+            public int $admitCalls = 0;
+
+            public function freeMemoryBytes(): int
+            {
+                ++$this->admitCalls;
+                if ($this->admitCalls === 1) {
+                    throw new \RuntimeException('boom');
+                }
+
+                return PHP_INT_MAX;
+            }
+
+            public function totalMemoryBytes(): int
+            {
+                return PHP_INT_MAX;
+            }
+
+            public function loadAverage1(): float
+            {
+                return 0.0;
+            }
+
+            public function freeDiskBytes(string $path): int
+            {
+                return PHP_INT_MAX;
+            }
+
+            public function totalDiskBytes(string $path): int
+            {
+                return PHP_INT_MAX;
+            }
+        };
+        $admission = new ResourceAdmission(
+            $resources,
+            new ResourceBudget(0, 0.0, 100.0, 0, 0.0, 0.5),
+            $config->tmpDir,
+        );
+        // The stop flag is consulted by the loop and by Worker::runNext()'s two pre-execution checks,
+        // so allow exactly two full iterations before signalling a stop.
+        $calls = 0;
+        $runner = new WorkerRunner(
+            $config,
+            $this->store,
+            $admission,
+            stopFlag: static function () use (&$calls): bool {
+                return ++$calls > 6;
+            },
+            sleepSeconds: 0,
+            janitorIntervalSeconds: PHP_INT_MAX,
+        );
+
+        self::assertSame(0, $runner->run(), 'A transient iteration error must not stop the worker.');
+        self::assertSame(2, $resources->admitCalls, 'The loop must retry the iteration that threw.');
     }
 
     private const string FAKE_CLAUDE = <<<'PHP'

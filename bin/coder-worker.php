@@ -45,6 +45,16 @@ if ($envFile === '') {
     exit(2);
 }
 
+// Resolve once, up front: a relative path would otherwise make Config::$envFile (and the
+// secret-guard/pre-push hooks that read WORKSPACE_ASSISTANT_ENV_FILE) and the STATE_DIR/REPO_PATH
+// defaults resolve against the wrong cwd. Fail loudly instead of starting with a missing file.
+$resolved = realpath($envFile);
+if ($resolved === false || !is_file($resolved)) {
+    fwrite(STDERR, "coder env file not found: {$envFile}\n");
+    exit(2);
+}
+$envFile = $resolved;
+
 try {
     // The credential check runs before the Worker is constructed.
     WorkerGuard::assertClean($envFile, getenv());

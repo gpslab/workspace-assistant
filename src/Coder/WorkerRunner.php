@@ -60,7 +60,14 @@ final class WorkerRunner
             $janitor = new CleanupJanitor($this->store, $this->config->repository, $this->config->worktreeDir);
             $lastJanitor = 0.0;
             while (!$stop()) {
-                $worker->runNext();
+                try {
+                    $worker->runNext();
+                } catch (\Throwable $e) {
+                    // A transient failure in one iteration (a locked store, a git failure during
+                    // recovery, a /proc read error in admission) must not end the worker: it is
+                    // logged and the loop retries after the bounded sleep.
+                    Log::line('warning: coder worker iteration failed: '.$e->getMessage());
+                }
                 if (microtime(true) - $lastJanitor >= $this->janitorIntervalSeconds) {
                     $this->janitor($janitor);
                     $lastJanitor = microtime(true);

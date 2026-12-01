@@ -30,6 +30,10 @@ Environment=CODER_RESOURCE_DISK_HIGH_WATERMARK_PERCENT=__CODER_DISK_HIGH_WATERMA
 # GitHub credential; it refuses to start with one in its environment.
 ExecStart=/usr/bin/env php __INSTALL_DIR__/bin/coder-worker.php __CODER_ENV_FILE__
 
+# Bring the worker back after a crash: a single transient error must not stop the coder lane.
+Restart=on-failure
+RestartSec=5s
+
 # Enforceable CPU and memory limits live in a drop-in (see
 # workspace-assistant-coder.service.d/10-resources.conf.dist), not inline.
 
