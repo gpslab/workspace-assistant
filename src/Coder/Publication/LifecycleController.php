@@ -69,8 +69,8 @@ final readonly class LifecycleController
 
     public function cancel(PublicationRequest $request, string $reason = 'author cancellation'): string
     {
-        if (!$this->store->requestCancellation($request->jobId, $request->workerId, $request->leaseToken, $reason, ($this->clock)())) {
-            throw new \RuntimeException('The coder lease expired before author cancellation.');
+        if (!$this->store->requestCancellation($request->jobId, $request->workerId, $this->controllerToken($request), $reason, ($this->clock)())) {
+            throw new \RuntimeException('The controller lease expired before author cancellation.');
         }
 
         return $this->finish($request, Store::CANCELLED, $reason);
@@ -81,11 +81,18 @@ final readonly class LifecycleController
         $this->publication->setLifecycleLabel($request, PublicationController::DO_IT, false, true);
         $this->publication->setLifecycleLabel($request, PublicationController::IN_PROGRESS, false, true);
         $this->publication->deleteBranch($request, true);
-        if (!$this->store->terminate($request->jobId, $request->workerId, $request->leaseToken, $state, $reason, ($this->clock)())) {
-            throw new \RuntimeException('The coder lease was lost before terminal release.');
+        if (!$this->store->terminate($request->jobId, $request->workerId, $this->controllerToken($request), $state, $reason, ($this->clock)())) {
+            throw new \RuntimeException('The controller lease was lost before terminal release.');
         }
         $this->cleanup->schedule($request->jobId, $request->worktree, ($this->clock)());
 
         return $state;
+    }
+
+    /** The controller's own lease token, read directly from storage; the worker never receives it. */
+    private function controllerToken(PublicationRequest $request): string
+    {
+        return $this->store->controllerLease($request->jobId, $request->workerId)['token']
+            ?? throw new \RuntimeException('The coder job is not owned by the controller.');
     }
 }

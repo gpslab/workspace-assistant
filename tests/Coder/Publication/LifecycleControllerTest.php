@@ -89,8 +89,8 @@ final class LifecycleControllerTest extends PublicationTestCase
         }
         $this->now = 500;
         if ($reconciled) {
-            self::assertSame([$request->jobId], $this->store->reconcileExpiredLeases($this->now));
-            self::assertSame(Store::RECONCILING, $this->store->job($request->jobId)['state'] ?? null);
+            self::assertSame([], $this->store->reconcileExpiredLeases($this->now), 'A published job is exempt from worker recovery.');
+            self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($request->jobId)['state'] ?? null);
         }
 
         $lifecycle = $this->lifecycle();

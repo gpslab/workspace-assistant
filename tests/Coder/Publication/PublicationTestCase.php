@@ -94,7 +94,7 @@ abstract class PublicationTestCase extends TestCase
         self::assertNotNull($lease);
         $diagnostics = [
             'prompt' => 'Implement fixture', 'base_head' => $base,
-            'local_result' => ['lease_generation' => $lease['lease_generation']],
+            'local_result' => ['kind' => 'publication_request', 'lease_generation' => $lease['lease_generation']],
             'checks' => ['full' => [['argv' => ['composer', 'test'], 'exit' => 0]]],
         ];
         self::assertTrue($this->store->updateContext(

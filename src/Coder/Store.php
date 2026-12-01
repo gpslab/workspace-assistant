@@ -22,8 +22,10 @@ use GpsLab\WorkspaceAssistant\Coder\Review\Finding;
  *
  * Any non-terminal job can be cancelled. A current lease holder can finish a job as done or failed.
  * Terminal jobs never return to the assignment queue. Expiry only moves a job to reconciling; an
- * explicit requeue() after reconciliation makes it assignable with a new lease generation. Published
- * jobs retain separate durable controller ownership for terminal GitHub reconciliation until requeue.
+ * explicit requeue() after reconciliation makes it assignable with a new lease generation. Recording a
+ * local publication request establishes durable controller ownership — a distinct controller token and
+ * expiry the worker never sees — and controller-owned jobs (awaiting_action holding a publication
+ * request, and waiting_ci_review) are exempt from worker recovery, keeping their token stable.
  */
 final class Store
 {
@@ -206,6 +208,12 @@ final class Store
                 PRIMARY KEY (repository, finding_id, kind, head)
             );
             CREATE INDEX IF NOT EXISTS coder_finding_responses_job ON coder_finding_responses(job_id, finding_id);
+            SQL,
+        9 => <<<'SQL'
+            ALTER TABLE coder_jobs ADD COLUMN controller_lease_expires_at INTEGER;
+            UPDATE coder_jobs
+               SET controller_lease_expires_at = lease_expires_at
+             WHERE controller_lease_token IS NOT NULL AND controller_lease_expires_at IS NULL;
             SQL,
     ];
 
@@ -528,31 +536,49 @@ final class Store
         ]) && $stmt->rowCount() === 1;
     }
 
-    /** A lease-holder state transition. queued and terminal states have their own explicit APIs. */
-    public function transition(int $jobId, string $state, int $workerId, string $leaseToken, ?int $now = null): bool
+    /**
+     * A worker-lease state transition. queued and terminal states have their own explicit APIs.
+     * Entering `awaiting_action` with a recorded local publication request also establishes durable
+     * controller ownership: a fresh controller token and expiry, distinct from the worker lease. The
+     * worker never receives that token.
+     */
+    public function transition(int $jobId, string $state, int $workerId, string $leaseToken, ?int $now = null, int $controllerLeaseSeconds = 300): bool
     {
         if (!array_key_exists($state, self::TRANSITIONS)) {
             throw new \InvalidArgumentException("State '{$state}' is not a lease-holder transition target.");
         }
+        if ($controllerLeaseSeconds < 1) {
+            throw new \InvalidArgumentException('A controller lease must have a positive duration.');
+        }
         $now ??= time();
 
-        return $this->transaction(function (\PDO $pdo) use ($jobId, $state, $workerId, $leaseToken, $now): bool {
+        return $this->transaction(function (\PDO $pdo) use ($jobId, $state, $workerId, $leaseToken, $now, $controllerLeaseSeconds): bool {
             $current = $this->job($jobId);
             if ($current === null || !in_array($state, self::TRANSITIONS[$current['state']] ?? [], true)) {
                 return false;
             }
+            $establish = $state === self::AWAITING_ACTION
+                && ($current['diagnostics']['local_result']['kind'] ?? null) === 'publication_request';
+            $controllerToken = $establish ? bin2hex(random_bytes(16)) : null;
+            $controllerExpires = $establish ? $now + $controllerLeaseSeconds : null;
             $stmt = $pdo->prepare(
                 <<<'SQL'
                 UPDATE coder_jobs
                    SET state = :state, updated_at = :now,
-                       controller_worker_id = CASE WHEN :state = 'waiting_ci_review' THEN worker_id ELSE controller_worker_id END,
-                       controller_lease_token = CASE WHEN :state = 'waiting_ci_review' THEN lease_token ELSE controller_lease_token END
+                       controller_worker_id = CASE WHEN :establish THEN worker_id ELSE controller_worker_id END,
+                       controller_lease_token = CASE WHEN :establish THEN :controller_token ELSE controller_lease_token END,
+                       controller_lease_expires_at = CASE WHEN :establish THEN :controller_expires ELSE controller_lease_expires_at END
                  WHERE id = :job AND worker_id = :worker AND lease_token = :token
                    AND lease_expires_at > :now
                    AND state IN ('starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action')
                 SQL
             );
-            $stmt->execute(['state' => $state, 'now' => $now, 'job' => $jobId, 'worker' => $workerId, 'token' => $leaseToken]);
+            $stmt->execute([
+                'state' => $state, 'now' => $now, 'job' => $jobId, 'worker' => $workerId, 'token' => $leaseToken,
+                'establish' => $establish ? 1 : 0,
+                'controller_token' => $controllerToken,
+                'controller_expires' => $controllerExpires,
+            ]);
 
             return $stmt->rowCount() === 1;
         });
@@ -560,8 +586,8 @@ final class Store
 
     /**
      * Controller-owned transition of a `waiting_ci_review` job to `running` (a coder fix run) or
-     * `awaiting_action`, using the durable controller identity recorded when the job entered
-     * `waiting_ci_review`. It works after worker-lease expiry, unlike the worker-lease transitions.
+     * `awaiting_action`, using the durable controller identity recorded when the job recorded its
+     * local publication request. It works after worker-lease expiry, unlike the worker-lease transitions.
      *
      * @param array<string, mixed> $diagnostics
      */
@@ -594,11 +620,77 @@ final class Store
     }
 
     /**
+     * The controller's own unguessable token and expiry, read directly from storage. The general
+     * `job()`/`jobs()` read model never exposes this token, so the worker cannot see it.
+     *
+     * @return array{worker_id:int, token:string, expires_at:?int}|null
+     */
+    public function controllerLease(int $jobId, int $workerId): ?array
+    {
+        $stmt = $this->connection()->prepare(
+            'SELECT controller_worker_id, controller_lease_token, controller_lease_expires_at
+             FROM coder_jobs WHERE id = :job AND controller_worker_id = :worker'
+        );
+        $stmt->execute(['job' => $jobId, 'worker' => $workerId]);
+        $row = $stmt->fetch();
+        if ($row === false || $row['controller_lease_token'] === null) {
+            return null;
+        }
+
+        return [
+            'worker_id' => (int) $row['controller_worker_id'],
+            'token' => (string) $row['controller_lease_token'],
+            'expires_at' => $row['controller_lease_expires_at'] === null ? null : (int) $row['controller_lease_expires_at'],
+        ];
+    }
+
+    /**
+     * Extend the controller lease, or reclaim an expired one. Only the controller knows the
+     * unguessable token, so worker recovery can never renew or reclaim this lease.
+     */
+    public function renewControllerLease(int $jobId, int $workerId, string $controllerToken, int $leaseSeconds = 300, ?int $now = null): bool
+    {
+        if ($leaseSeconds < 1) {
+            throw new \InvalidArgumentException('A controller lease must have a positive duration.');
+        }
+        $now ??= time();
+        $stmt = $this->connection()->prepare(
+            <<<'SQL'
+            UPDATE coder_jobs
+               SET controller_lease_expires_at = :expires, updated_at = :now
+             WHERE id = :job AND controller_worker_id = :worker AND controller_lease_token = :token
+               AND state IN ('awaiting_action', 'waiting_ci_review')
+            SQL
+        );
+        $stmt->execute(['expires' => $now + $leaseSeconds, 'now' => $now, 'job' => $jobId, 'worker' => $workerId, 'token' => $controllerToken]);
+
+        return $stmt->rowCount() === 1;
+    }
+
+    /** Controller-owned transition of an `awaiting_action` job into `waiting_ci_review` after publication. */
+    public function transitionToWaitingCiReview(int $jobId, int $workerId, string $controllerToken, ?int $now = null): bool
+    {
+        $now ??= time();
+        $stmt = $this->connection()->prepare(
+            <<<'SQL'
+            UPDATE coder_jobs SET state = 'waiting_ci_review', updated_at = :now
+             WHERE id = :job AND state = 'awaiting_action'
+               AND controller_worker_id = :worker AND controller_lease_token = :token
+               AND controller_lease_expires_at > :now AND cancellation_requested = 0
+            SQL
+        );
+        $stmt->execute(['now' => $now, 'job' => $jobId, 'worker' => $workerId, 'token' => $controllerToken]);
+
+        return $stmt->rowCount() === 1;
+    }
+
+    /**
      * Reconcile every expired lease and return already reconciling jobs again until they reach a
      * final state. A worker that could not take the local lock therefore cannot strand a job forever.
      * Jobs stop being executable and workers become free, but expired jobs remain reconciling until
-     * requeue() explicitly authorizes another assignment. Published jobs retain separate controller
-     * ownership so terminal GitHub reconciliation can finish before any requeue.
+     * requeue() explicitly authorizes another assignment. Controller-owned jobs — `waiting_ci_review`,
+     * and `awaiting_action` holding a local publication request — are exempt: their controller token
+     * and expiry are stable and only the controller may release them.
      *
      * @return list<int> job ids requiring reconciliation
      */
@@ -612,7 +704,8 @@ final class Store
                 SELECT id FROM coder_jobs
                  WHERE (state = 'reconciling' AND worker_id IS NULL AND lease_token IS NULL)
                     OR (lease_expires_at IS NOT NULL AND lease_expires_at <= :now
-                        AND state IN ('starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action'))
+                        AND (state IN ('starting', 'running', 'reconciling')
+                             OR (state = 'awaiting_action' AND controller_worker_id IS NULL)))
                  ORDER BY id
                 SQL
             );
@@ -644,7 +737,8 @@ final class Store
         $stmt = $this->connection()->prepare(
             <<<'SQL'
             UPDATE coder_jobs
-               SET state = 'queued', controller_worker_id = NULL, controller_lease_token = NULL, updated_at = :now
+               SET state = 'queued', controller_worker_id = NULL, controller_lease_token = NULL,
+                   controller_lease_expires_at = NULL, updated_at = :now
              WHERE id = :job AND state = 'reconciling' AND worker_id IS NULL AND lease_token IS NULL
                AND cancellation_requested = 0
             SQL
@@ -708,7 +802,7 @@ final class Store
                 UPDATE coder_jobs
                    SET state = 'cancelled', cancellation_requested = 1, cancellation_requested_at = :now,
                        cancelled_at = :now, completed_at = :now, lease_token = NULL,
-                       controller_worker_id = NULL, controller_lease_token = NULL,
+                       controller_worker_id = NULL, controller_lease_token = NULL, controller_lease_expires_at = NULL,
                        leased_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL, updated_at = :now,
                        diagnostics = :diagnostics
                  WHERE id = :job AND state NOT IN ('cancelled', 'failed', 'done')
@@ -901,7 +995,7 @@ final class Store
     }
 
     /**
-     * Read a job only while the exact worker lease, head and publication state are still valid.
+     * Read a job only while the exact controller lease, head and publication state are still valid.
      * Terminal cleanup may observe a cancellation request; ordinary publication may not.
      *
      * @return array<string, mixed>
@@ -909,23 +1003,25 @@ final class Store
     public function assertPublicationLease(
         int $jobId,
         int $workerId,
-        string $leaseToken,
+        string $controllerToken,
         string $expectedHead,
         ?int $now = null,
         bool $terminalCleanup = false,
     ): array {
         $now ??= time();
         $cancellation = $terminalCleanup ? '' : ' AND cancellation_requested = 0';
-        $ownership = $terminalCleanup
-            ? ' AND ((worker_id = :worker AND lease_token = :token AND lease_expires_at > :now)
-                 OR (controller_worker_id = :worker AND controller_lease_token = :token))'
-            : ' AND worker_id = :worker AND lease_token = :token AND lease_expires_at > :now';
+        $expiry = $terminalCleanup ? '' : ' AND controller_lease_expires_at > :now';
         $stmt = $this->connection()->prepare(
             "SELECT * FROM coder_jobs
-             WHERE id = :job AND current_head = :head{$ownership}{$cancellation}
+             WHERE id = :job AND current_head = :head
+               AND controller_worker_id = :worker AND controller_lease_token = :token{$expiry}{$cancellation}
                AND state IN ('starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action')"
         );
-        $stmt->execute(['job' => $jobId, 'worker' => $workerId, 'token' => $leaseToken, 'head' => $expectedHead, 'now' => $now]);
+        $params = ['job' => $jobId, 'worker' => $workerId, 'token' => $controllerToken, 'head' => $expectedHead];
+        if (!$terminalCleanup) {
+            $params['now'] = $now;
+        }
+        $stmt->execute($params);
         $row = $stmt->fetch();
         if ($row === false) {
             throw new \RuntimeException('Coder publication rejected: the lease, cancellation state or expected head is stale.');
@@ -934,10 +1030,10 @@ final class Store
         return self::jobRow($row);
     }
 
-    /** Restore the durable issue-to-PR association without weakening the lease guard. */
-    public function bindPullRequest(int $jobId, int $workerId, string $leaseToken, string $expectedHead, int $pullRequestNumber, ?int $now = null): bool
+    /** Restore the durable issue-to-PR association without weakening the controller-lease guard. */
+    public function bindPullRequest(int $jobId, int $workerId, string $controllerToken, string $expectedHead, int $pullRequestNumber, ?int $now = null): bool
     {
-        $this->assertPublicationLease($jobId, $workerId, $leaseToken, $expectedHead, $now);
+        $this->assertPublicationLease($jobId, $workerId, $controllerToken, $expectedHead, $now);
         if ($pullRequestNumber < 1) {
             throw new \InvalidArgumentException('A pull request number must be positive.');
         }
@@ -946,20 +1042,20 @@ final class Store
             <<<'SQL'
             UPDATE coder_jobs SET pull_request_number = :pr, updated_at = :now
              WHERE id = :job AND (pull_request_number IS NULL OR pull_request_number = :pr)
-               AND worker_id = :worker AND lease_token = :token AND current_head = :head
-               AND lease_expires_at > :now AND cancellation_requested = 0
+               AND controller_worker_id = :worker AND controller_lease_token = :token AND current_head = :head
+               AND controller_lease_expires_at > :now AND cancellation_requested = 0
             SQL
         );
         $stmt->execute([
             'pr' => $pullRequestNumber, 'now' => $now, 'job' => $jobId,
-            'worker' => $workerId, 'token' => $leaseToken, 'head' => $expectedHead,
+            'worker' => $workerId, 'token' => $controllerToken, 'head' => $expectedHead,
         ]);
 
         return $stmt->rowCount() === 1 || ($this->job($jobId)['pull_request_number'] ?? null) === $pullRequestNumber;
     }
 
-    /** Request author cancellation while retaining the lease for gated terminal label cleanup. */
-    public function requestCancellation(int $jobId, int $workerId, string $leaseToken, string $reason, ?int $now = null): bool
+    /** Request author cancellation using the durable controller identity; terminal cleanup is still gated. */
+    public function requestCancellation(int $jobId, int $workerId, string $controllerToken, string $reason, ?int $now = null): bool
     {
         $now ??= time();
         $stmt = $this->connection()->prepare(
@@ -968,25 +1064,24 @@ final class Store
                SET cancellation_requested = 1, cancellation_requested_at = :now, updated_at = :now,
                    diagnostics = json_set(diagnostics, '$.cancellation', json_object('reason', :reason, 'requested_at', :now))
              WHERE id = :job
-               AND ((worker_id = :worker AND lease_token = :token AND lease_expires_at > :now)
-                    OR (controller_worker_id = :worker AND controller_lease_token = :token))
+               AND controller_worker_id = :worker AND controller_lease_token = :token
                AND state IN ('starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action')
             SQL
         );
-        $stmt->execute(['now' => $now, 'reason' => $reason, 'job' => $jobId, 'worker' => $workerId, 'token' => $leaseToken]);
+        $stmt->execute(['now' => $now, 'reason' => $reason, 'job' => $jobId, 'worker' => $workerId, 'token' => $controllerToken]);
 
         return $stmt->rowCount() === 1;
     }
 
     /** Finish terminal handling, close the cursor and release lease and worker capacity atomically. */
-    public function terminate(int $jobId, int $workerId, string $leaseToken, string $state, string $reason, ?int $now = null): bool
+    public function terminate(int $jobId, int $workerId, string $controllerToken, string $state, string $reason, ?int $now = null): bool
     {
         if (!in_array($state, [self::DONE, self::CANCELLED], true)) {
             throw new \InvalidArgumentException('A coder terminal transition must be done or cancelled.');
         }
         $now ??= time();
 
-        return $this->transaction(function (\PDO $pdo) use ($jobId, $workerId, $leaseToken, $state, $reason, $now): bool {
+        return $this->transaction(function (\PDO $pdo) use ($jobId, $workerId, $controllerToken, $state, $reason, $now): bool {
             $job = $this->job($jobId);
             if ($job === null || ($state === self::DONE && $job['cancellation_requested'])) {
                 return false;
@@ -998,19 +1093,18 @@ final class Store
                 UPDATE coder_jobs
                    SET state = :state, diagnostics = :diagnostics, completed_at = :now, updated_at = :now,
                        cursor_closed_at = :now, worker_id = NULL, lease_token = NULL, leased_at = NULL, heartbeat_at = NULL,
-                       controller_worker_id = NULL, controller_lease_token = NULL,
+                       controller_worker_id = NULL, controller_lease_token = NULL, controller_lease_expires_at = NULL,
                        lease_expires_at = NULL, cancelled_at = CASE WHEN :state = 'cancelled' THEN :now ELSE cancelled_at END,
                        cancellation_requested = CASE WHEN :state = 'cancelled' THEN 1 ELSE cancellation_requested END,
                        cancellation_requested_at = CASE WHEN :state = 'cancelled' THEN COALESCE(cancellation_requested_at, :now) ELSE cancellation_requested_at END
                  WHERE id = :job
-                   AND ((worker_id = :worker AND lease_token = :token AND lease_expires_at > :now)
-                        OR (controller_worker_id = :worker AND controller_lease_token = :token))
+                   AND controller_worker_id = :worker AND controller_lease_token = :token
                    AND state IN ('starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action')
                 SQL
             );
             $stmt->execute([
                 'state' => $state, 'diagnostics' => json_encode($diagnostics, JSON_THROW_ON_ERROR), 'now' => $now,
-                'job' => $jobId, 'worker' => $workerId, 'token' => $leaseToken,
+                'job' => $jobId, 'worker' => $workerId, 'token' => $controllerToken,
             ]);
             if ($stmt->rowCount() !== 1) {
                 return false;
@@ -1459,7 +1553,7 @@ final class Store
                 UPDATE coder_jobs
                    SET state = :state, last_error = :error, diagnostics = COALESCE(:diagnostics, diagnostics),
                        completed_at = :now, updated_at = :now, lease_token = NULL,
-                       controller_worker_id = NULL, controller_lease_token = NULL,
+                       controller_worker_id = NULL, controller_lease_token = NULL, controller_lease_expires_at = NULL,
                        leased_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL
                  WHERE id = :job AND worker_id = :worker AND lease_token = :token
                    AND lease_expires_at > :now
@@ -1548,7 +1642,7 @@ final class Store
      */
     private static function jobRow(array $row): array
     {
-        foreach (['id', 'issue_number', 'pull_request_number', 'worker_id', 'controller_worker_id', 'leased_at', 'heartbeat_at', 'lease_expires_at', 'cancellation_requested_at', 'cancelled_at', 'completed_at', 'cursor_closed_at', 'cleanup_scheduled_at', 'cleanup_completed_at'] as $key) {
+        foreach (['id', 'issue_number', 'pull_request_number', 'worker_id', 'controller_worker_id', 'leased_at', 'heartbeat_at', 'lease_expires_at', 'controller_lease_expires_at', 'cancellation_requested_at', 'cancelled_at', 'completed_at', 'cursor_closed_at', 'cleanup_scheduled_at', 'cleanup_completed_at'] as $key) {
             $row[$key] = $row[$key] === null ? null : (int) $row[$key];
         }
         foreach (['lease_generation', 'retry_count', 'dispute_count', 'created_at', 'updated_at'] as $key) {

@@ -114,7 +114,7 @@ final class CleanupJanitorTest extends TestCase
         match ($state) {
             'failed' => $this->store->fail($id, $workerId, $lease['lease_token'], 'boom', [], 101),
             'done' => $this->store->complete($id, $workerId, $lease['lease_token'], null, 101),
-            'cancelled' => $this->store->terminate($id, $workerId, $lease['lease_token'], Store::CANCELLED, 'test', 101),
+            'cancelled' => $this->store->cancel($id, 101),
             default => self::fail('Unknown terminal state '.$state),
         };
         $path = $this->worktreeRoot.'/job-'.$id;

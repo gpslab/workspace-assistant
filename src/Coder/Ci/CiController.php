@@ -326,7 +326,7 @@ final readonly class CiController
             'at' => ($this->clock)(),
         ];
         if (!$this->store->transitionWaitingCi(
-            $request->jobId, Store::AWAITING_ACTION, $request->workerId, $request->leaseToken, $diagnostics, $e->getMessage(), ($this->clock)(),
+            $request->jobId, Store::AWAITING_ACTION, $request->workerId, $this->controllerToken($request), $diagnostics, $e->getMessage(), ($this->clock)(),
         )) {
             return null;
         }
@@ -346,7 +346,7 @@ final readonly class CiController
     ): ?string {
         $diagnostics = $this->ciDiagnostics($request, $head, $base, $classification, $check, $baseCheck, $pending);
         if (!$this->store->transitionWaitingCi(
-            $request->jobId, Store::AWAITING_ACTION, $request->workerId, $request->leaseToken, $diagnostics, 'Coder CI: '.$classification, ($this->clock)(),
+            $request->jobId, Store::AWAITING_ACTION, $request->workerId, $this->controllerToken($request), $diagnostics, 'Coder CI: '.$classification, ($this->clock)(),
         )) {
             return null;
         }
@@ -366,12 +366,19 @@ final readonly class CiController
     ): ?string {
         $diagnostics = $this->ciDiagnostics($request, $head, $base, $classification, $check, $baseCheck);
         if (!$this->store->transitionWaitingCi(
-            $request->jobId, $state, $request->workerId, $request->leaseToken, $diagnostics, $lastError, ($this->clock)(),
+            $request->jobId, $state, $request->workerId, $this->controllerToken($request), $diagnostics, $lastError, ($this->clock)(),
         )) {
             return null;
         }
 
         return $state;
+    }
+
+    /** The controller's own lease token, read directly from storage; the worker never receives it. */
+    private function controllerToken(PublicationRequest $request): string
+    {
+        return $this->store->controllerLease($request->jobId, $request->workerId)['token']
+            ?? throw new \RuntimeException('The coder job is not owned by the controller.');
     }
 
     /** @param list<Check> $pending

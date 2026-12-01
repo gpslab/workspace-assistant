@@ -7,16 +7,26 @@ namespace GpsLab\WorkspaceAssistant\Tests\Coder;
 use GpsLab\WorkspaceAssistant\ClaudeRunner;
 use GpsLab\WorkspaceAssistant\Coder\CheckContract;
 use GpsLab\WorkspaceAssistant\Coder\CheckRunner;
+use GpsLab\WorkspaceAssistant\Coder\Ci\CheckClassifier;
+use GpsLab\WorkspaceAssistant\Coder\Ci\CiController;
+use GpsLab\WorkspaceAssistant\Coder\Ci\Config as CiConfig;
 use GpsLab\WorkspaceAssistant\Coder\Config;
 use GpsLab\WorkspaceAssistant\Coder\ExecutionEnvironment;
+use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
+use GpsLab\WorkspaceAssistant\Coder\Github\NamedGithubClient;
+use GpsLab\WorkspaceAssistant\Coder\Github\StaticCredentialProvider;
 use GpsLab\WorkspaceAssistant\Coder\ImplementationChecks;
 use GpsLab\WorkspaceAssistant\Coder\LocalResult;
 use GpsLab\WorkspaceAssistant\Coder\Process;
 use GpsLab\WorkspaceAssistant\Coder\ProcessSupervisor;
+use GpsLab\WorkspaceAssistant\Coder\Publication\Config as PublicationConfig;
+use GpsLab\WorkspaceAssistant\Coder\Publication\DiffGuard;
+use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 use GpsLab\WorkspaceAssistant\Coder\PublicationRequest;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Coder\Worker;
 use GpsLab\WorkspaceAssistant\Coder\Worktree;
+use GpsLab\WorkspaceAssistant\Tests\Coder\Publication\FakeGithubTransport;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -42,6 +52,8 @@ final class WorkerTest extends TestCase
     private string $logDir;
     private string $baseHead;
     private Store $store;
+    private FakeGithubTransport $transport;
+    private IdentityRouter $clients;
     /** @var array<string, string> */
     private array $originalEnvironment = [];
     /** @var list<int> */
@@ -74,6 +86,14 @@ final class WorkerTest extends TestCase
         $this->git($this->repository, ['commit', '-q', '-m', 'Initial fixture']);
         $this->baseHead = $this->git($this->repository, ['rev-parse', 'HEAD']);
         $this->store = new Store($this->stateDir);
+        $this->transport = new FakeGithubTransport();
+        $this->transport->actors = ['reviewer-token' => 'reviewer', 'coder-token' => 'coder'];
+        $reviewer = new StaticCredentialProvider('reviewer', 'reviewer-token', $this->stateDir.'/reviewer-config');
+        $coder = new StaticCredentialProvider('coder', 'coder-token', $this->stateDir.'/coder-config', ['repo'], true);
+        $this->clients = new IdentityRouter(
+            new NamedGithubClient($this->transport, $reviewer),
+            new NamedGithubClient($this->transport, $coder),
+        );
         /** @var array<string, string> $environment */
         $environment = getenv();
         $this->originalEnvironment = $environment;
@@ -887,6 +907,105 @@ final class WorkerTest extends TestCase
         self::assertSame(realpath($this->worktreeDir).'/job-'.$id, $job['cleanup_path'] ?? null);
     }
 
+    public function testPublishedControllerOwnedJobIsNotRequeuedAfterWorkerLeaseExpiry(): void
+    {
+        $id = $this->enqueueIssue();
+        $result = $this->worker()->runNext();
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $result->status, (string) ($result->details['error'] ?? ''));
+        $workerId = $result->workerId;
+        $request = $result->publicationRequest();
+        self::assertNotNull($request);
+        $controller = $this->store->controllerLease($id, $workerId);
+        self::assertNotNull($controller);
+        self::assertNotSame($result->leaseToken, $controller['token'], 'The worker never receives the controller token.');
+        self::assertArrayNotHasKey('controller_lease_token', $this->store->job($id) ?? []);
+        $this->publicationController()->publish($request, 'Title', 'Body');
+
+        $advanced = time() + 400;
+        $this->worker(clock: static fn (): int => $advanced)->runNext();
+
+        $job = $this->store->job($id);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state'] ?? null, 'A published job must not be requeued.');
+        self::assertSame($workerId, $job['worker_id'] ?? null);
+        self::assertSame($controller['token'], $this->store->controllerLease($id, $workerId)['token'] ?? null, 'The controller token stays stable.');
+        self::assertSame($id, $this->store->worker($workerId)['active_job_id'] ?? null, 'The controller-owned job keeps its worker slot.');
+
+        // After the controller driver renews its lease, CI polling still advances the published PR.
+        self::assertTrue($this->store->renewControllerLease($id, $workerId, $controller['token'], 300, $advanced));
+        $this->setChecks('example/repo', $request->head, [self::checkRun(100, 'success')], [self::workflowRun(10, 500, 'success')]);
+        self::assertNull($this->ciController(static fn (): int => $advanced)->poll($request));
+        self::assertFalse($this->transport->pullRequests['example/repo#70']['draft'] ?? true, 'CI polling must mark the published PR ready.');
+        self::assertCount(1, $this->transport->writes('ready'));
+    }
+
+    public function testAwaitingActionPublicationRequestIsNotRequeuedAfterWorkerLeaseExpiry(): void
+    {
+        $id = $this->enqueueIssue();
+        $result = $this->worker()->runNext();
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $result->status);
+        $workerId = $result->workerId;
+        $request = $result->publicationRequest();
+        self::assertNotNull($request);
+        $controller = $this->store->controllerLease($id, $workerId);
+        self::assertNotNull($controller);
+
+        $advanced = time() + 400;
+        $this->worker(clock: static fn (): int => $advanced)->runNext();
+
+        $job = $this->store->job($id);
+        self::assertSame(Store::AWAITING_ACTION, $job['state'] ?? null, 'A local publication request must not be requeued.');
+        self::assertSame($controller['token'], $this->store->controllerLease($id, $workerId)['token'] ?? null, 'The controller token stays stable.');
+
+        // After the controller driver renews its lease, publish / markReady / respond / label succeed.
+        self::assertTrue($this->store->renewControllerLease($id, $workerId, $controller['token'], 300, $advanced));
+        $publication = $this->publicationController(static fn (): int => $advanced);
+        $published = $publication->publish($request, 'Title', 'Body');
+        $publication->markReady($request);
+        $publication->respond($request, 'A controller response');
+        $publication->setLifecycleLabel($request, PublicationController::DO_IT, true);
+
+        self::assertSame(70, $published['pull_request']['number']);
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($id)['state'] ?? null);
+        self::assertCount(1, $this->transport->writes('push'));
+        self::assertCount(1, $this->transport->writes('ready'));
+        self::assertCount(2, $this->transport->writes('comment'));
+
+        // The strict gates still reject cancellation, a stale head and a failed diff after expiry.
+        $this->assertRejectionsAfterExpiry($advanced);
+    }
+
+    public function testJobWithoutPublicationRequestIsStillReconciledAndRequeuedAfterLeaseExpiry(): void
+    {
+        $id = $this->enqueue();
+        $workerId = $this->store->registerWorker(7, 100);
+        $lease = $this->store->assign($workerId, 1, 100);
+        self::assertNotNull($lease);
+
+        self::assertSame([$id], $this->store->reconcileExpiredLeases(101));
+        self::assertSame(Store::RECONCILING, $this->store->job($id)['state'] ?? null);
+        self::assertTrue($this->store->requeue($id, 102));
+        self::assertSame(Store::QUEUED, $this->store->job($id)['state'] ?? null);
+    }
+
+    public function testAwaitingActionWithoutPublicationRequestIsStillReconciledAndRequeuedAfterLeaseExpiry(): void
+    {
+        $id = $this->enqueue();
+        $workerId = $this->store->registerWorker(7, 100);
+        $lease = $this->store->assign($workerId, 300, 100);
+        self::assertNotNull($lease);
+        // An awaiting_action job that never recorded a publication request has no controller owner.
+        self::assertTrue($this->store->transition($id, Store::AWAITING_ACTION, $workerId, $lease['lease_token'], 102));
+        self::assertNull($this->store->controllerLease($id, $workerId), 'No publication request, so no controller ownership.');
+
+        // The worker lease expired; runNext must reconcile and requeue the stuck awaiting_action job.
+        $result = $this->worker(clock: static fn (): int => time() + 400)->runNext();
+
+        self::assertNotNull($result, 'The stuck awaiting_action job must be recovered and re-run.');
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $result->status);
+    }
+
     private function startWorker(string $mode = 'write'): int
     {
         $pid = pcntl_fork();
@@ -965,12 +1084,156 @@ final class WorkerTest extends TestCase
         return $this->store->enqueue('example/repo', 'fixture', diagnostics: ['prompt' => 'Implement the fixture']);
     }
 
-    private function worker(?Store $store = null, string $mode = 'write', int $leaseSeconds = 300, ?string $worktreeDir = null): Worker
+    private function enqueueIssue(): int
+    {
+        $this->transport->issues['example/repo#7'] = [
+            'number' => 7, 'state' => 'open', 'labels' => [['name' => PublicationController::DO_IT]],
+        ];
+
+        return $this->store->enqueue('example/repo', 'fixture', issueNumber: 7, diagnostics: ['prompt' => 'Implement the fixture']);
+    }
+
+    private function publicationController(?\Closure $clock = null): PublicationController
+    {
+        return new PublicationController(
+            $this->store, $this->clients, new DiffGuard(),
+            new PublicationConfig('master'), $clock ?? time(...),
+        );
+    }
+
+    private function ciController(?\Closure $clock = null): CiController
+    {
+        return new CiController(
+            $this->store, $this->clients, $this->publicationController($clock), new CheckClassifier(), new CiConfig(),
+            $clock ?? time(...),
+        );
+    }
+
+    /** @param list<array<string, mixed>> $checkRuns
+     * @param list<array<string, mixed>> $workflowRuns */
+    private function setChecks(string $repository, string $head, array $checkRuns, array $workflowRuns): void
+    {
+        $this->transport->checkRuns[$repository.':'.$head] = $checkRuns;
+        $this->transport->workflowRuns[$repository.':'.$head] = $workflowRuns;
+        foreach ($workflowRuns as $run) {
+            $this->transport->workflowRunById[$repository.'#'.$run['id']] = $run;
+        }
+    }
+
+    /** @return array<string, mixed> */
+    private static function checkRun(int $id, ?string $conclusion): array
+    {
+        return [
+            'id' => $id, 'name' => 'ci', 'app' => ['slug' => 'github-actions'],
+            'conclusion' => $conclusion, 'status' => 'completed', 'check_suite' => ['id' => 500],
+            'completed_at' => '1970-01-01T00:00:00Z',
+        ];
+    }
+
+    /** @return array<string, mixed> */
+    private static function workflowRun(int $id, int $suite, string $conclusion = 'success'): array
+    {
+        return ['id' => $id, 'name' => 'CI', 'status' => 'completed', 'conclusion' => $conclusion, 'check_suite_id' => $suite, 'run_attempt' => 1];
+    }
+
+    /** @return array{request:PublicationRequest, token:string, workerId:int} */
+    private function controllerOwnedJob(string $changePath = 'coder.txt', string $changeContent = "fixture\n"): array
+    {
+        $workerId = $this->store->registerWorker(now: 100);
+        $id = $this->store->enqueue('example/repo', 'coder/owned-'.$workerId, issueNumber: 7, diagnostics: ['prompt' => 'Implement the fixture']);
+        $lease = $this->store->assign($workerId, 300, 100);
+        self::assertNotNull($lease);
+        $branch = 'coder/owned-'.$id;
+        $worktree = $this->worktreeDir.'/owned-'.$id;
+        $heads = $this->controllerOwnedWorktree($worktree, $branch, $changePath, $changeContent);
+        self::assertTrue($this->store->updateContext($id, $workerId, $lease['lease_token'], currentHead: $heads['head'], sessionId: 'session-1', diagnostics: [
+            'prompt' => 'Implement the fixture', 'base_head' => $heads['base'],
+            'local_result' => ['kind' => 'publication_request', 'lease_generation' => $lease['lease_generation']],
+        ], now: 101, branch: $branch, worktree: $worktree));
+        self::assertTrue($this->store->transition($id, Store::AWAITING_ACTION, $workerId, $lease['lease_token'], 102));
+        $token = $this->store->controllerLease($id, $workerId)['token'] ?? null;
+        self::assertNotNull($token);
+
+        return [
+            'request' => new PublicationRequest($id, 'run-1', $branch, $worktree, $heads['head'], 'session-1', $workerId, $lease['lease_token'], $lease['lease_generation']),
+            'token' => $token,
+            'workerId' => $workerId,
+        ];
+    }
+
+    /** @return array{head:string, base:string} */
+    private function controllerOwnedWorktree(string $worktree, string $branch, string $changePath, string $changeContent): array
+    {
+        mkdir($worktree, 0700, true);
+        $this->git($worktree, ['init', '-q', '-b', 'master']);
+        $this->git($worktree, ['config', 'user.name', self::AUTHOR_NAME]);
+        $this->git($worktree, ['config', 'user.email', self::AUTHOR_EMAIL]);
+        file_put_contents($worktree.'/README.md', "base\n");
+        $this->git($worktree, ['add', '-A']);
+        $this->git($worktree, ['commit', '-q', '-m', 'Base']);
+        $base = $this->git($worktree, ['rev-parse', 'HEAD']);
+        $file = $worktree.'/'.$changePath;
+        if (!is_dir(dirname($file))) {
+            mkdir(dirname($file), 0700, true);
+        }
+        file_put_contents($file, $changeContent);
+        $this->git($worktree, ['add', '-A']);
+        $this->git($worktree, ['commit', '-q', '-m', 'Coder change']);
+        $head = $this->git($worktree, ['rev-parse', 'HEAD']);
+        $this->git($worktree, ['checkout', '-q', '-b', $branch]);
+
+        return ['head' => $head, 'base' => $base];
+    }
+
+    private function assertRejectionsAfterExpiry(int $now): void
+    {
+        // Cancellation still rejects after expiry, at the lease/cancellation gate itself.
+        $cancelled = $this->controllerOwnedJob();
+        self::assertTrue($this->store->renewControllerLease($cancelled['request']->jobId, $cancelled['workerId'], $cancelled['token'], 300, $now));
+        self::assertTrue($this->store->requestCancellation($cancelled['request']->jobId, $cancelled['workerId'], $cancelled['token'], 'author', $now));
+        $this->assertPublishRejected($cancelled['request'], $now, 'lease, cancellation state or expected head is stale');
+
+        // A stale head still rejects after expiry, at the lease/head gate itself.
+        $stale = $this->controllerOwnedJob();
+        self::assertTrue($this->store->renewControllerLease($stale['request']->jobId, $stale['workerId'], $stale['token'], 300, $now));
+        $staleRequest = new PublicationRequest(
+            $stale['request']->jobId, $stale['request']->runId, $stale['request']->branch, $stale['request']->worktree,
+            str_repeat('a', 40), $stale['request']->sessionId, $stale['workerId'], $stale['request']->leaseToken, $stale['request']->leaseGeneration,
+        );
+        $this->assertPublishRejected($staleRequest, $now, 'lease, cancellation state or expected head is stale');
+
+        // A failed diff still rejects after expiry, at the real DiffGuard gate (not the hex pre-check).
+        $failed = $this->controllerOwnedJob('.github/workflows/ci.yml');
+        self::assertTrue($this->store->renewControllerLease($failed['request']->jobId, $failed['workerId'], $failed['token'], 300, $now));
+        $this->assertPublishRejected($failed['request'], $now, 'protected path');
+
+        // The same request, not cancelled/stale/failed, is accepted at the same advanced clock after renewal.
+        $accepted = $this->controllerOwnedJob();
+        self::assertTrue($this->store->renewControllerLease($accepted['request']->jobId, $accepted['workerId'], $accepted['token'], 300, $now));
+        $published = $this->publicationController(static fn (): int => $now)->publish($accepted['request'], 'Title', 'Body');
+        self::assertGreaterThan(0, (int) ($published['pull_request']['number'] ?? 0));
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($accepted['request']->jobId)['state'] ?? null);
+    }
+
+    private function assertPublishRejected(PublicationRequest $request, int $now, string $expectedMessage): void
+    {
+        $before = count($this->transport->writes());
+        try {
+            $this->publicationController(static fn (): int => $now)->publish($request, 'Title', 'Body');
+            self::fail('A gated publication must be rejected after worker lease expiry.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString($expectedMessage, $e->getMessage());
+        }
+        self::assertCount($before, $this->transport->writes(), 'No GitHub write may happen before rejection.');
+    }
+
+    private function worker(?Store $store = null, string $mode = 'write', int $leaseSeconds = 300, ?string $worktreeDir = null, ?\Closure $clock = null): Worker
     {
         return new Worker(
             $this->config($leaseSeconds, $worktreeDir),
             $store ?? $this->store,
             fn (string $worktree): FakeCoderRunner => new FakeCoderRunner($worktree, $this->stateDir, $this->logDir, $mode),
+            clock: $clock,
         );
     }
 

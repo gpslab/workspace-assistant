@@ -79,13 +79,23 @@ The durable states are `queued`, `starting`, `running`, `reconciling`, `waiting_
 
 Heartbeats, context updates, transitions and completion require the matching worker id and lease
 token and reject an expired lease. Expiry is handled by `reconcileExpiredLeases()`, which releases
-worker capacity and leaves the job in `reconciling`. Only explicit `requeue()` permits a new
-assignment; it receives a new token and an incremented lease generation. Entering
-`waiting_ci_review` also records separate durable controller ownership. Terminal label cleanup,
-branch deletion, author cancellation and terminal release accept that exact controller identity after
-worker-lease expiry and expiry reconciliation; `requeue()` clears it before a new assignment.
-Pre-publication cancellation still requires the live worker lease. Terminal states never return to
-assignment.
+worker capacity and leaves the job in `reconciling`; only explicit `requeue()` permits a new
+assignment with a new token and an incremented lease generation. When the worker records a local
+publication request and moves to `awaiting_action`, it also establishes durable controller ownership:
+a fresh controller token and expiry, distinct from the worker lease, that the worker never receives.
+The controller reads its own token through a dedicated storage path; the general `job()`/`jobs()` read
+model never exposes it. Worker recovery never releases or requeues a controller-owned job —
+`waiting_ci_review` and `awaiting_action` holding a local publication request keep their controller
+token and worker slot, so the token does not rotate. The controller can renew its lease, and after
+expiry reclaim it; only the controller can do so, never worker recovery. Renewing the controller
+lease is the responsibility of the controller driver, which calls `Store::renewControllerLease()`
+before a gated write once the lease has expired; the publication controller reads the token but does
+not renew it, so an expired controller lease still fails closed until the driver reclaims it.
+Publication, pull-request
+binding, the final `waiting_ci_review` transition, readiness, response and label operations are
+authorized by the controller lease; terminal label cleanup, branch deletion, author cancellation and
+terminal release accept the same controller identity. A job with neither a publication request nor a
+PR keeps the original crash reconciliation and requeue. Terminal states never return to assignment.
 
 A worker's local commit is not `done`. The worker persists a `PublicationRequest`, moves to
 `awaiting_action` and returns the worker id, lease generation and lease token only in the in-memory
@@ -116,7 +126,7 @@ non-mutating repository probes. These probes establish current read access only;
 to prove every future write permission. Read-only polling explicitly selects the coder client.
 
 Immediately before every push, pull-request operation, readiness change, label operation and coder
-comment, the controller rechecks the exact lease token and worker, cancellation state, stored and
+comment, the controller rechecks the exact controller lease token and worker, cancellation state, stored and
 worktree head SHA and request generation. `DiffGuard` also revalidates a clean worktree and the full
 base-to-head patch, including deleted/renamed paths, workflow files, secret content and every
 `CODER_PROTECTED_PATHS` glob. A failure emits no write. Terminal label removal and branch deletion
