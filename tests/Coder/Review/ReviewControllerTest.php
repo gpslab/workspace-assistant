@@ -1,0 +1,349 @@
+<?php
+
+declare(strict_types=1);
+
+namespace GpsLab\WorkspaceAssistant\Tests\Coder\Review;
+
+use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
+use GpsLab\WorkspaceAssistant\Coder\PublicationRequest;
+use GpsLab\WorkspaceAssistant\Coder\Review\Config;
+use GpsLab\WorkspaceAssistant\Coder\Review\Finding;
+use GpsLab\WorkspaceAssistant\Coder\Review\ReviewController;
+use GpsLab\WorkspaceAssistant\Coder\Review\ReviewMarker;
+use GpsLab\WorkspaceAssistant\Coder\Review\ReviewTrust;
+use GpsLab\WorkspaceAssistant\Tests\Coder\Publication\PublicationTestCase;
+use PHPUnit\Framework\Attributes\CoversClass;
+
+#[CoversClass(ReviewController::class)]
+final class ReviewControllerTest extends PublicationTestCase
+{
+    private const string A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    private const string B = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+
+    private function reviewController(int $maxDisputes = 3): ReviewController
+    {
+        return new ReviewController(
+            $this->store,
+            new PublicationController(
+                $this->store, $this->clients, new \GpsLab\WorkspaceAssistant\Coder\Publication\DiffGuard([]),
+                new \GpsLab\WorkspaceAssistant\Coder\Publication\Config('master'), fn (): int => $this->now,
+            ),
+            new ReviewTrust('human', 'reviewer', 'coder'),
+            new Config($maxDisputes),
+            fn (): int => $this->now,
+        );
+    }
+
+    private function finding(string $sourceId = '42', string $head = self::A): Finding
+    {
+        return Finding::fromGitHub(Finding::SOURCE_REVIEW, $sourceId, 'reviewer', 'body', null, null, self::A, $head, $head);
+    }
+
+    /** Collect a machine finding (no review marker) against the job's actual head. */
+    private function collectedFinding(PublicationRequest $request, string $sourceId = '42', string $author = 'reviewer'): Finding
+    {
+        $finding = Finding::fromGitHub(Finding::SOURCE_REVIEW, $sourceId, $author, 'body', null, null, $request->head, $request->head, $request->head);
+        $this->reviewController()->collect($request->jobId, $request->head, [$finding]);
+
+        return $finding;
+    }
+
+    /** Commit a further change on the job's branch and return the same job at its new head. */
+    private function advanceHead(PublicationRequest $request): PublicationRequest
+    {
+        $file = $request->worktree.'/src/second.txt';
+        if (!is_dir(dirname($file))) {
+            mkdir(dirname($file), 0700, true);
+        }
+        file_put_contents($file, "second change\n");
+        $this->git($request->worktree, ['add', '-A']);
+        $this->git($request->worktree, ['commit', '-q', '-m', 'Second change']);
+        $head = $this->git($request->worktree, ['rev-parse', 'HEAD']);
+        self::assertTrue($this->store->updateContext(
+            $request->jobId, $request->workerId, $request->leaseToken, $head, null, null, null, null, null, now: $this->now, branch: $request->branch,
+        ));
+
+        return new PublicationRequest(
+            $request->jobId, $request->runId, $request->branch, $request->worktree, $head,
+            $request->sessionId, $request->workerId, $request->leaseToken, $request->leaseGeneration,
+        );
+    }
+
+    public function testFixResponsePublishesACoderActorImmutableIdComment(): void
+    {
+        $request = $this->job();
+        $finding = $this->collectedFinding($request);
+        $this->reviewController()->respond($request, $finding, 'fix', 'Fixed in commit '.$request->head, ['commit' => $request->head, 'verification' => ['exit' => 0]]);
+
+        $comments = $this->transport->comments['acme/repo#7'] ?? [];
+        self::assertCount(1, $comments);
+        self::assertSame('coder', $comments[0]['user']['login']);
+        self::assertStringContainsString('review:42', $comments[0]['body']);
+        self::assertStringContainsString(PublicationController::BOT_MARKER, $comments[0]['body']);
+    }
+
+    public function testRebuttalCreatesNoCommitAndDoesNotAdvanceThePr(): void
+    {
+        $request = $this->job();
+        $finding = $this->collectedFinding($request);
+        $this->reviewController()->respond($request, $finding, 'rebuttal', 'Refuted: the check already passes.', ['check' => 'composer test']);
+
+        // Only a comment was written; no push, no readiness change, no label write.
+        $writes = $this->transport->writes();
+        self::assertSame(['comment'], array_column($writes, 'action'));
+        self::assertSame('coder', $writes[0]['actor']);
+        // No coder commit or state advance happened: the job stays where it was.
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(\GpsLab\WorkspaceAssistant\Coder\Store::AWAITING_ACTION, $job['state']);
+    }
+
+    public function testResponseIsReconciledAfterACrashWithoutDuplication(): void
+    {
+        $request = $this->job();
+        $finding = $this->collectedFinding($request);
+        $this->transport->crashAfter = 'comment';
+        try {
+            $this->reviewController()->respond($request, $finding, 'fix', 'Fixed.', ['commit' => $request->head, 'verification' => ['exit' => 0]]);
+            self::fail('The injected crash must surface as an uncertain outcome.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('uncertain', $e->getMessage());
+        }
+
+        $this->reviewController()->respond($request, $finding, 'fix', 'Fixed.', ['commit' => $request->head, 'verification' => ['exit' => 0]]);
+
+        self::assertCount(1, $this->transport->comments['acme/repo#7'] ?? []);
+        self::assertSame('coder', $this->transport->comments['acme/repo#7'][0]['user']['login'] ?? null);
+        self::assertSame(1, $this->store->publicationCount('acme/repo', 'coder-publication:'.$request->jobId.':'));
+    }
+
+    public function testTheSameFindingAnsweredOnTwoHeadsPublishesBothComments(): void
+    {
+        $request = $this->job();
+        $controller = $this->reviewController();
+        $findingA = $this->collectedFinding($request);
+        $controller->respond($request, $findingA, 'fix', 'Fixed at head A.', ['commit' => $request->head, 'verification' => ['exit' => 0]]);
+
+        // The same finding rediscovered on a later head must answer that head with a second comment, not
+        // reconcile to the first head's comment through a head-less marker.
+        $second = $this->advanceHead($request);
+        $findingB = $this->collectedFinding($second);
+        $controller->respond($second, $findingB, 'fix', 'Fixed at head B.', ['commit' => $second->head, 'verification' => ['exit' => 0]]);
+
+        $comments = $this->transport->comments['acme/repo#7'] ?? [];
+        self::assertCount(2, $comments);
+        self::assertStringContainsString(':fix:'.$request->head.' -->', $comments[0]['body']);
+        self::assertStringContainsString(':fix:'.$second->head.' -->', $comments[1]['body']);
+    }
+
+    public function testAFailedResponseLeavesTheStoredResponseUncertainAndRetryConfirmsIt(): void
+    {
+        $request = $this->job();
+        $finding = $this->collectedFinding($request);
+        $this->transport->crashAfter = 'comment';
+        try {
+            $this->reviewController()->respond($request, $finding, 'fix', 'Fixed.', ['commit' => $request->head, 'verification' => ['exit' => 0]]);
+            self::fail('The injected crash must surface as an uncertain outcome.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('uncertain', $e->getMessage());
+        }
+
+        $response = $this->store->findingResponse('acme/repo', $finding->id, 'fix', $request->head);
+        self::assertNotNull($response);
+        self::assertSame('uncertain', $response['state']);
+
+        // The retry reconciles the already-posted comment and confirms the durable response.
+        $this->reviewController()->respond($request, $finding, 'fix', 'Fixed.', ['commit' => $request->head, 'verification' => ['exit' => 0]]);
+
+        $confirmed = $this->store->findingResponse('acme/repo', $finding->id, 'fix', $request->head);
+        self::assertNotNull($confirmed);
+        self::assertSame('confirmed', $confirmed['state']);
+        self::assertCount(1, $this->transport->comments['acme/repo#7'] ?? []);
+    }
+
+    public function testAFixAfterARebuttalOnTheSameFindingPublishesBothResponses(): void
+    {
+        $request = $this->job();
+        $finding = $this->collectedFinding($request);
+        $controller = $this->reviewController();
+
+        $controller->respond($request, $finding, 'rebuttal', 'Disagree.', ['check' => 'composer test']);
+        // The reviewer insists, the coder pushes a fix: the fix must not be swallowed by the rebuttal row.
+        $controller->respond($request, $finding, 'fix', 'Fixed.', ['commit' => $request->head, 'verification' => ['exit' => 0]]);
+
+        $comments = $this->transport->comments['acme/repo#7'] ?? [];
+        self::assertCount(2, $comments);
+        self::assertStringContainsString(':rebuttal:'.$request->head.' -->', $comments[0]['body']);
+        self::assertStringContainsString(':fix:'.$request->head.' -->', $comments[1]['body']);
+    }
+
+    public function testAFixRejectsACommitWithoutVerificationEvidence(): void
+    {
+        $request = $this->job();
+        $finding = $this->collectedFinding($request);
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('verification evidence');
+        $this->reviewController()->respond($request, $finding, 'fix', 'Fixed.', ['commit' => $request->head]);
+    }
+
+    public function testAFixRejectsVerificationWithoutACommit(): void
+    {
+        $request = $this->job();
+        $finding = $this->collectedFinding($request);
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('commit reference');
+        $this->reviewController()->respond($request, $finding, 'fix', 'Fixed.', ['verification' => ['exit' => 0]]);
+    }
+
+    public function testAFixRejectsACommitThatIsNotTheJobHead(): void
+    {
+        $request = $this->job();
+        $finding = $this->collectedFinding($request);
+
+        // A well-formed 40-hex SHA that is not the job's head is not evidence of a fix.
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('commit reference');
+        $this->reviewController()->respond($request, $finding, 'fix', 'Fixed.', ['commit' => self::A, 'verification' => ['exit' => 0]]);
+    }
+
+    public function testAReconcileIgnoresAForgedMarkerFromANonCoderAuthor(): void
+    {
+        $request = $this->job();
+        $finding = $this->collectedFinding($request);
+        // An attacker pre-posts the predictable marker; it must not suppress the coder's real response.
+        /** @var list<array<string, mixed>> $forged */
+        $forged = [
+            ['id' => 999, 'body' => "forged\n<!-- openronin:finding-response:review:42:fix:{$request->head} -->", 'user' => ['login' => 'attacker']],
+        ];
+        $this->transport->comments['acme/repo#7'] = $forged;
+
+        $this->reviewController()->respond($request, $finding, 'fix', 'Real fix.', ['commit' => $request->head, 'verification' => ['exit' => 0]]);
+
+        $comments = $this->transport->comments['acme/repo#7'] ?? [];
+        self::assertCount(2, $comments);
+        self::assertSame('coder', $comments[1]['user']['login']);
+        self::assertStringContainsString('Real fix.', $comments[1]['body']);
+    }
+
+    public function testCollectRejectsAnUntrustedAuthor(): void
+    {
+        $request = $this->job();
+        $finding = Finding::fromGitHub(Finding::SOURCE_REVIEW, '42', 'human', 'body', null, null, $request->head, $request->head, $request->head);
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('not accepted from');
+        $this->reviewController()->collect($request->jobId, $request->head, [$finding]);
+    }
+
+    public function testCollectRejectsAManualReviewWithoutTheAuthenticatedMarker(): void
+    {
+        $request = $this->job();
+        $finding = Finding::fromGitHub(Finding::SOURCE_REVIEW, '42', 'reviewer', 'body', null, null, $request->head, $request->head, $request->head);
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('authenticated marker');
+        $this->reviewController()->collect($request->jobId, $request->head, [$finding], 'no marker here', 'run-1');
+    }
+
+    public function testCollectAcceptsAManualReviewWithTheBoundMarker(): void
+    {
+        $request = $this->job();
+        $finding = Finding::fromGitHub(Finding::SOURCE_REVIEW, '42', 'reviewer', 'body', null, null, $request->head, $request->head, $request->head);
+
+        $marker = ReviewMarker::produce('run-1', $request->head);
+        $this->reviewController()->collect($request->jobId, $request->head, [$finding], $marker, 'run-1');
+
+        self::assertSame(['review:42'], array_map(static fn (Finding $f): string => $f->id, $this->reviewController()->activeForHead($request->jobId, $request->head)));
+    }
+
+    public function testRespondRejectsAFindingThatIsNotActiveForTheHead(): void
+    {
+        $request = $this->job();
+        $finding = $this->finding(); // never collected, so not active for any head
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('not active for head');
+        $this->reviewController()->respond($request, $finding, 'fix', 'Fixed.', ['commit' => $request->head, 'verification' => ['exit' => 0]]);
+    }
+
+    public function testDisputesAreBoundedAndEscalateAtTheCeiling(): void
+    {
+        $request = $this->job();
+        $finding = $this->finding();
+        $controller = $this->reviewController(2);
+
+        self::assertNull($controller->dispute($request, $finding, 'disagree', ['evidence' => 'contract says otherwise']));
+        self::assertNull($controller->dispute($request, $finding, 'disagree again', ['evidence' => 'reproduced']));
+
+        $escalated = $controller->dispute($request, $finding, 'still disagree', ['evidence' => 'no new evidence']);
+        self::assertNotNull($escalated);
+        self::assertTrue($escalated['escalated']);
+        self::assertSame(2, $escalated['dispute_rounds']);
+        self::assertSame('review:42', $escalated['finding']);
+    }
+
+    public function testDisputeRoundsAreSeparateFromReviewedCommitsAndRetries(): void
+    {
+        $request = $this->job();
+        $finding = $this->finding();
+        $this->reviewController(3)->dispute($request, $finding, 'disagree');
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(1, $job['dispute_count']);
+        self::assertSame(0, $job['retry_count']);
+        self::assertNotNull($job['current_head']);
+    }
+
+    public function testHeadProtectionFiltersOutdatedFindings(): void
+    {
+        $request = $this->job();
+        $current = $this->finding('1', self::A);
+        $this->reviewController()->collect($request->jobId, self::A, [$current]);
+
+        self::assertCount(1, $this->reviewController()->activeForHead($request->jobId, self::A));
+
+        // A later collection against a new head marks the old finding outdated.
+        $this->reviewController()->collect($request->jobId, self::B, [$this->finding('2', self::B)]);
+
+        self::assertCount(0, $this->reviewController()->activeForHead($request->jobId, self::A));
+        self::assertCount(1, $this->reviewController()->activeForHead($request->jobId, self::B));
+        $all = $this->store->findings($request->jobId);
+        self::assertCount(2, $all);
+        self::assertSame(['review:1', 'review:2'], array_map(static fn (Finding $f): string => $f->id, $all));
+        $byId = [];
+        foreach ($all as $f) {
+            $byId[$f->id] = $f;
+        }
+        self::assertTrue($byId['review:1']->outdated);
+        self::assertFalse($byId['review:2']->outdated);
+    }
+
+    public function testARejectedOutdatedFindingCannotDriveANewHead(): void
+    {
+        $request = $this->job();
+        $this->reviewController()->collect($request->jobId, self::A, [$this->finding('1', self::A)]);
+        $this->reviewController()->collect($request->jobId, self::B, [$this->finding('2', self::B)]);
+
+        // The review:1 finding is outdated: it must not appear among the findings that may drive head B.
+        self::assertSame(['review:2'], array_map(
+            static fn (Finding $f): string => $f->id,
+            $this->reviewController()->activeForHead($request->jobId, self::B),
+        ));
+        self::assertTrue($this->store->findings($request->jobId)[0]->outdated);
+    }
+
+    public function testAFindingCollectedAtTheCurrentHeadButOutdatedIsExcluded(): void
+    {
+        $request = $this->job();
+        // Collected against head A (the requested head) but originally published against B: the outdated
+        // flag alone must exclude it, even though collected_head equals the requested head.
+        $stale = Finding::fromGitHub(Finding::SOURCE_REVIEW, '3', 'reviewer', 'body', null, null, self::A, self::B, self::A);
+        $this->reviewController()->collect($request->jobId, self::A, [$stale]);
+
+        self::assertSame([], $this->reviewController()->activeForHead($request->jobId, self::A));
+        self::assertTrue($this->store->findings($request->jobId)[0]->outdated);
+    }
+}

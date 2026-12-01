@@ -1,0 +1,3 @@
+Review-status check: the published review does not carry this run's authenticated review marker — {problem}
+- Publish the review again with the body carrying exactly one `<!-- openronin:review run=<run-id> sha=<SHA> -->` marker: the run id and `<SHA>` are the ones this run's prompt listed (`<SHA>` is the same literal 40-hex commit as `commit_id`). Keep the rest of the body (finding verdicts) intact, and publish only as `gh api repos/<owner>/<repo>/pulls/<N>/reviews -f commit_id=<SHA> -f event=… -f body=…` on the same `<SHA>`.
+- Then repeat your full verdict reply as your final message, its first line starting with 🟢 or 🔴 — only the final message reaches the user.

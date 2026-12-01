@@ -125,7 +125,7 @@ final class QueueFlowTest extends TestCase
         return is_file($log) ? count(file($log) ?: []) : 0;
     }
 
-    private function makeBot(?Forge $github = null, string $promptsDir = '', string $localesDir = '', ?string $locale = 'en', string $forge = Config::FORGE_GITHUB, bool $autoCommit = true, string $subreposDir = '', string $engine = Config::DEFAULT_ENGINE_FINGERPRINT, ?string $anthropicBaseUrl = null, ?string $anthropicModel = null, string $opencodeModel = '', string $memory3LayerBin = '', string $kimiModel = '', string $kimiHome = '', ?string $gateHome = null, ?string $gateShim = null): Bot
+    private function makeBot(?Forge $github = null, string $promptsDir = '', string $localesDir = '', ?string $locale = 'en', string $forge = Config::FORGE_GITHUB, bool $autoCommit = true, string $subreposDir = '', string $engine = Config::DEFAULT_ENGINE_FINGERPRINT, ?string $anthropicBaseUrl = null, ?string $anthropicModel = null, string $opencodeModel = '', string $memory3LayerBin = '', string $kimiModel = '', string $kimiHome = '', ?string $gateHome = null, ?string $gateShim = null, ?string $reviewerLogin = null, ?string $reviewerToken = null): Bot
     {
         $config = new Config(...[
             'botToken' => 't',
@@ -157,7 +157,9 @@ final class QueueFlowTest extends TestCase
             'anthropicBaseUrl' => $anthropicBaseUrl,
             'anthropicModel' => $anthropicModel,
             'memory3LayerBin' => $memory3LayerBin,
-        ] + ($locale === null ? [] : ['botLocale' => $locale]));
+        ] + ($locale === null ? [] : ['botLocale' => $locale])
+            + ($reviewerLogin === null ? [] : ['reviewerGithubLogin' => $reviewerLogin])
+            + ($reviewerToken === null ? [] : ['reviewerGithubToken' => $reviewerToken]));
 
         // The gate preconditions of a Kimi instance are read from a home of the test's own (an empty
         // directory by default, so they hold): neither `$HOME/.agents` nor the sessions of the machine
@@ -1195,6 +1197,34 @@ final class QueueFlowTest extends TestCase
         self::assertSame([], glob($this->root.'/state/review-shas/*'), 'the file is removed with the run');
     }
 
+    public function testManualReviewInjectsThePerRunReviewerCredentialAndMarker(): void
+    {
+        require_once __DIR__.'/Epic/OrchestratorTest.php';
+        $gh = new FakeGitHub();
+        $gh->heads['a#1'] = str_repeat('1', 40);
+        $this->bot = $this->makeBot($gh, reviewerLogin: 'ws-reviewer', reviewerToken: 'r-token-1');
+        $this->captureClaude();
+        $this->db->setMode(100, 1, 'review');
+        $this->say(100, 1, 'review a#1', 10);
+
+        $this->call('startQueueHead');
+        $this->finishJob();
+
+        $captured = (string) file_get_contents($this->root.'/captured.txt');
+        // The authenticated marker names the actual run id (the one the Stop hook validates) and the
+        // reviewed SHA, written out literally.
+        self::assertSame(1, preg_match('/'.ReviewStatusHook::MARKER_RUN_ENV.'=(\S+)/', $captured, $runId), 'the marker run id env is set');
+        self::assertStringContainsString('openronin:review run='.$runId[1].' sha='.str_repeat('1', 40), $captured);
+        // The review engine receives the per-run reviewer credential, not the bot's own login. The
+        // positive control: drop the injection and the engine falls back to the bot's own GH_TOKEN, so
+        // this assertion turns red.
+        self::assertStringContainsString('GH_TOKEN=r-token-1', $captured);
+        self::assertStringContainsString('GH_CONFIG_DIR='.$this->root.'/state/github-reviewer', $captured);
+        // The SHA-hook binding stays in place alongside the marker.
+        self::assertStringContainsString(ReviewCommitHook::SHAS_ENV.'=', $captured);
+        self::assertStringContainsString('review-commit-hook.php', $captured);
+    }
+
     public function testEpicReviewRunInstallsCommitHookAndPassesTheColdFindingsHead(): void
     {
         $head = str_repeat('a', 40);
@@ -1374,7 +1404,7 @@ final class QueueFlowTest extends TestCase
     private function captureClaude(): void
     {
         $dir = $this->root;
-        file_put_contents($dir.'/claude', "#!/bin/sh\necho x >> \"{$dir}/calls.log\"\n{ printf '%s\\n' \"\$@\"; env | grep '^WORKSPACE_ASSISTANT_REVIEW_'; cat; } > \"{$dir}/captured.txt\" 2>&1\ncp \"\$WORKSPACE_ASSISTANT_REVIEW_SHAS\" \"{$dir}/shas.json\" 2>/dev/null\ncat \"{$dir}/out.json\"\n");
+        file_put_contents($dir.'/claude', "#!/bin/sh\necho x >> \"{$dir}/calls.log\"\n{ printf '%s\\n' \"\$@\"; env | grep -E '^(WORKSPACE_ASSISTANT_REVIEW_|GH_TOKEN=|GH_CONFIG_DIR=|GIT_TERMINAL_PROMPT=)'; cat; } > \"{$dir}/captured.txt\" 2>&1\ncp \"\$WORKSPACE_ASSISTANT_REVIEW_SHAS\" \"{$dir}/shas.json\" 2>/dev/null\ncat \"{$dir}/out.json\"\n");
     }
 
     /**

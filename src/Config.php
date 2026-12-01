@@ -130,7 +130,32 @@ final class Config
         public readonly int $memory3LayerContextMaxBytes = self::DEFAULT_MEMORY_CONTEXT_MAX_BYTES,
         /** Explicit standalone coder routing and bounded read-only issue intake. */
         public readonly IntakeConfig $coderIntake = new IntakeConfig(),
+        /** Reviewer service-user login (`CODER_REVIEWER_GITHUB_LOGIN`); '' = no standalone reviewer credential. */
+        public readonly string $reviewerGithubLogin = '',
+        /** Reviewer service-user token (`CODER_REVIEWER_GITHUB_TOKEN`); '' = no standalone reviewer credential. */
+        public readonly string $reviewerGithubToken = '',
     ) {
+    }
+
+    /**
+     * The reviewer credential environment of a manual Assistant review run: the reviewer token replaces
+     * the bot's own `GH_TOKEN`, so the review engine publishes under the reviewer service user, in an
+     * isolated config directory. Empty when no reviewer credential is configured (the review engine then
+     * keeps the bot's own identity, as before).
+     *
+     * @return array<string, string>
+     */
+    public function reviewerEngineEnv(): array
+    {
+        if ($this->reviewerGithubToken === '') {
+            return [];
+        }
+
+        return [
+            'GH_TOKEN' => $this->reviewerGithubToken,
+            'GH_CONFIG_DIR' => rtrim($this->stateDir, '/').'/github-reviewer',
+            'GIT_TERMINAL_PROMPT' => '0',
+        ];
     }
 
     public static function load(string $envPath): self
@@ -353,6 +378,8 @@ final class Config
             memory3LayerBin: $memory3LayerBin,
             memory3LayerContextMaxBytes: max(0, (int) $env->get('MEMORY_3LAYER_CONTEXT_MAX_BYTES', (string) self::DEFAULT_MEMORY_CONTEXT_MAX_BYTES)),
             coderIntake: IntakeConfig::fromEnv($env),
+            reviewerGithubLogin: trim((string) $env->get('CODER_REVIEWER_GITHUB_LOGIN', '')),
+            reviewerGithubToken: trim((string) $env->get('CODER_REVIEWER_GITHUB_TOKEN', '')),
         );
     }
 

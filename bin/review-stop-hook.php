@@ -64,15 +64,30 @@ try {
         $ids = is_array($decoded) ? array_values(array_filter($decoded, 'is_string')) : null;
     }
 
+    // Authenticated review marker (manual review): the run id and the reviewed SHAs the marker must be
+    // bound to. Only a manual review carries the marker env; an epic review run keeps its `epic:` marker.
+    $markerRunId = (string) getenv(ReviewStatusHook::MARKER_RUN_ENV);
+    $markerShas = [];
+    if ($markerRunId !== '') {
+        $shasFile = (string) getenv(ReviewCommitHook::SHAS_ENV);
+        if ($shasFile !== '' && is_file($shasFile)) {
+            try {
+                $markerShas = ReviewCommitHook::readShas($shasFile);
+            } catch (\Throwable $e) {
+                $log('marker shas not read: '.$e->getMessage());
+            }
+        }
+    }
+
     // The turn as the check reads it: the Bash calls of the last turn with the outcome of each and the
     // reply. Shared with the Bot's post-run check of an engine without Stop hooks (see JobRunner).
     $turn = ReviewStatusHook::turnRecord($lines, ReviewStatusHook::replyOf($input));
 
-    $decision = ReviewStatusHook::decideTurn($turn, ($input['stop_hook_active'] ?? false) === true, $ids);
+    $decision = ReviewStatusHook::decideTurn($turn, ($input['stop_hook_active'] ?? false) === true, $ids, $markerRunId, $markerShas);
     $log("{$sessionId} {$decision}");
 
     if ($decision === ReviewStatusHook::BLOCK) {
-        echo json_encode(['decision' => 'block', 'reason' => ReviewStatusHook::reasonForTurnOrFallback($turn, $ids, static fn (\Throwable $e) => $log('reason error: '.$e->getMessage()), $forge)], JSON_UNESCAPED_UNICODE);
+        echo json_encode(['decision' => 'block', 'reason' => ReviewStatusHook::reasonForTurnOrFallback($turn, $ids, static fn (\Throwable $e) => $log('reason error: '.$e->getMessage()), $forge, $markerRunId, $markerShas)], JSON_UNESCAPED_UNICODE);
     } elseif ($decision === ReviewStatusHook::MISSING) {
         ReviewStatusHook::markMissing($stateDir, $sessionId, $turn, $ids);
     }

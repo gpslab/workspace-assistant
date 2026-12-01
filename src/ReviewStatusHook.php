@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant;
 
+use GpsLab\WorkspaceAssistant\Coder\Review\ReviewMarker;
 use GpsLab\WorkspaceAssistant\Epic\ColdFindings;
 
 /**
@@ -67,6 +68,13 @@ final class ReviewStatusHook
     public const string REQUEST_CHANGES = 'request_changes';
 
     /**
+     * Environment variable: the review run id of the manual review that emits the authenticated
+     * marker ({@see ReviewMarker}), `null`/unset otherwise (an epic review run keeps its own `epic:`
+     * marker). The Stop hook and the Bot's post-run check read it to validate the marker.
+     */
+    public const string MARKER_RUN_ENV = 'WORKSPACE_ASSISTANT_REVIEW_MARKER_RUN_ID';
+
+    /**
      * Hardcoded reason for a block when the reason texts cannot be loaded: the hook must not
      * fail open on that path.
      */
@@ -97,16 +105,20 @@ final class ReviewStatusHook
     private const string STATUS_API_RE = '/(?:^|[;&|(\n]\s*)gh\s+api\b[^\n]*pulls\/\d+\/reviews\b[^\n]*\bevent=["\']?(?<state>APPROVE|REQUEST_CHANGES)/';
 
     /**
-     * @param array<string, mixed> $input           Stop hook stdin
-     * @param list<string>         $transcriptLines JSONL transcript lines
-     * @param list<string>|null    $ids             finding ids the review body must cover; null/[] — do not check
+     * @param array<string, mixed>  $input           Stop hook stdin
+     * @param list<string>          $transcriptLines JSONL transcript lines
+     * @param list<string>|null     $ids             finding ids the review body must cover; null/[] — do not check
+     * @param string                $markerRunId     the manual review run id the marker must carry; '' — do not check
+     * @param array<string, string> $markerShas      reviewed commit per PR for the marker check
      */
-    public static function decide(array $input, array $transcriptLines, ?array $ids = null): string
+    public static function decide(array $input, array $transcriptLines, ?array $ids = null, string $markerRunId = '', array $markerShas = []): string
     {
         return self::decideTurn(
             self::turnRecord($transcriptLines, self::replyOf($input)),
             ($input['stop_hook_active'] ?? false) === true,
             $ids,
+            $markerRunId,
+            $markerShas,
         );
     }
 
@@ -117,16 +129,21 @@ final class ReviewStatusHook
      * $repeated is what `stop_hook_active` is on Claude Code: this turn already ran once with this very
      * requirement, so a missing status is released (with a marker) instead of blocking it again.
      *
-     * @param list<string>|null $ids finding ids the review body must cover; null/[] — do not check
+     * @param list<string>|null     $ids         finding ids the review body must cover; null/[] — do not check
+     * @param string                $markerRunId the manual review run id the marker must carry; '' — do not check
+     * @param array<string, string> $markerShas  reviewed commit per PR for the marker check
      */
-    public static function decideTurn(TurnRecord $turn, bool $repeated, ?array $ids = null): string
+    public static function decideTurn(TurnRecord $turn, bool $repeated, ?array $ids = null, string $markerRunId = '', array $markerShas = []): string
     {
         if (!self::hasPrActivity($turn)) {
             return self::PASS;
         }
 
         if (self::statusSatisfied($turn)) {
-            return $ids === null || $ids === [] || self::missingIdsIn($turn, $ids) === []
+            $missing = $ids === null || $ids === [] ? [] : self::missingIdsIn($turn, $ids);
+            $marker = self::markerError($turn, $markerRunId, $markerShas);
+
+            return $missing === [] && $marker === null
                 ? self::PASS
                 : self::stopOrRelease($repeated);
         }
@@ -178,29 +195,37 @@ final class ReviewStatusHook
      * The requirement text for the model when the decision is BLOCK: which status is needed and
      * what is wrong with the one that was set.
      *
-     * @param array<string, mixed> $input
-     * @param list<string>         $transcriptLines
-     * @param list<string>|null    $ids
+     * @param array<string, mixed>  $input
+     * @param list<string>          $transcriptLines
+     * @param list<string>|null     $ids
+     * @param array<string, string> $markerShas
      */
-    public static function reason(array $input, array $transcriptLines, ?array $ids = null, string $forge = Config::FORGE_GITHUB): string
+    public static function reason(array $input, array $transcriptLines, ?array $ids = null, string $forge = Config::FORGE_GITHUB, string $markerRunId = '', array $markerShas = []): string
     {
-        return self::reasonForTurn(self::turnRecord($transcriptLines, self::replyOf($input)), $ids, $forge);
+        return self::reasonForTurn(self::turnRecord($transcriptLines, self::replyOf($input)), $ids, $forge, $markerRunId, $markerShas);
     }
 
     /**
      * {@see reason()} on the neutral record of a turn: the text of a block on Claude Code and the text
      * of the repeat on OpenCode (the same requirement, said once more to a session that can act on it).
      *
-     * @param list<string>|null $ids
+     * @param list<string>|null     $ids
+     * @param array<string, string> $markerShas
      */
-    public static function reasonForTurn(TurnRecord $turn, ?array $ids = null, string $forge = Config::FORGE_GITHUB): string
+    public static function reasonForTurn(TurnRecord $turn, ?array $ids = null, string $forge = Config::FORGE_GITHUB, string $markerRunId = '', array $markerShas = []): string
     {
         $gitlab = $forge === Config::FORGE_GITLAB;
         $steps = $gitlab ? 'review_status_reason_steps_gitlab' : 'review_status_reason_steps';
-        if (self::statusSatisfied($turn) && $ids !== null && $ids !== []) {
-            $missing = self::missingIdsIn($turn, $ids);
-            if ($missing !== []) {
-                return PromptFiles::render($gitlab ? 'review_status_reason_ids_gitlab' : 'review_status_reason_ids', ['ids' => implode(', ', $missing)]);
+        if (self::statusSatisfied($turn)) {
+            $marker = self::markerError($turn, $markerRunId, $markerShas);
+            if ($marker !== null) {
+                return PromptFiles::render('review_status_reason_marker', ['problem' => $marker]);
+            }
+            if ($ids !== null && $ids !== []) {
+                $missing = self::missingIdsIn($turn, $ids);
+                if ($missing !== []) {
+                    return PromptFiles::render($gitlab ? 'review_status_reason_ids_gitlab' : 'review_status_reason_ids', ['ids' => implode(', ', $missing)]);
+                }
             }
         }
 
@@ -228,10 +253,11 @@ final class ReviewStatusHook
      * @param list<string>                       $transcriptLines
      * @param list<string>|null                  $ids
      * @param (callable(\Throwable): mixed)|null $onError
+     * @param array<string, string>              $markerShas
      */
-    public static function reasonOrFallback(array $input, array $transcriptLines, ?array $ids = null, ?callable $onError = null, string $forge = Config::FORGE_GITHUB): string
+    public static function reasonOrFallback(array $input, array $transcriptLines, ?array $ids = null, ?callable $onError = null, string $forge = Config::FORGE_GITHUB, string $markerRunId = '', array $markerShas = []): string
     {
-        return self::reasonForTurnOrFallback(self::turnRecord($transcriptLines, self::replyOf($input)), $ids, $onError, $forge);
+        return self::reasonForTurnOrFallback(self::turnRecord($transcriptLines, self::replyOf($input)), $ids, $onError, $forge, $markerRunId, $markerShas);
     }
 
     /**
@@ -240,11 +266,12 @@ final class ReviewStatusHook
      *
      * @param list<string>|null                  $ids
      * @param (callable(\Throwable): mixed)|null $onError
+     * @param array<string, string>              $markerShas
      */
-    public static function reasonForTurnOrFallback(TurnRecord $turn, ?array $ids = null, ?callable $onError = null, string $forge = Config::FORGE_GITHUB): string
+    public static function reasonForTurnOrFallback(TurnRecord $turn, ?array $ids = null, ?callable $onError = null, string $forge = Config::FORGE_GITHUB, string $markerRunId = '', array $markerShas = []): string
     {
         try {
-            return self::reasonForTurn($turn, $ids, $forge);
+            return self::reasonForTurn($turn, $ids, $forge, $markerRunId, $markerShas);
         } catch (\Throwable $e) {
             if ($onError !== null) {
                 $onError($e);
@@ -326,6 +353,88 @@ final class ReviewStatusHook
             '/(?<![A-Za-z0-9_-])'.preg_quote($id, '/').'(?![0-9])/',
             $body,
         ) !== 1));
+    }
+
+    /**
+     * Prompt lines naming the authenticated review marker of a manual review run, one marker per
+     * reviewed PR. Empty when there is no reviewed commit to bind the marker to (a PR the bot did not
+     * recognise keeps the form-only SHA check and no marker). The marker is produced by
+     * {@see ReviewMarker::produce()} with the actual run id and reviewed SHA.
+     *
+     * @param array<string, string> $shas reviewed commit per PR (`owner/repo#N` => SHA)
+     *
+     * @return list<string>
+     */
+    public static function markerPromptLines(string $runId, array $shas): array
+    {
+        $shas = ReviewCommitHook::normalize($shas);
+        if ($shas === []) {
+            return [];
+        }
+        ReviewMarker::assertRunId($runId);
+        $lines = ['This run\'s authenticated review marker binds each review to this run and the reviewed commit. Put the marker for the PR you publish in its review body, exactly as listed (its sha is the same literal 40-hex commit as `commit_id`):'];
+        foreach ($shas as $pr => $sha) {
+            $lines[] = "- {$pr}: ".ReviewMarker::produce($runId, $sha);
+        }
+
+        return $lines;
+    }
+
+    /**
+     * The authenticated-marker error of the review publications in the turn, or null when each published
+     * review body carries exactly one marker bound to the run id and one of the reviewed SHAs. With no
+     * marker run id or no recorded SHA the marker cannot be produced or checked, so it passes (the
+     * commit hook is still the SHA guard).
+     *
+     * @param array<string, string> $shas reviewed commit per PR (`owner/repo#N` => SHA)
+     */
+    public static function markerError(TurnRecord $turn, string $runId, array $shas): ?string
+    {
+        if ($runId === '') {
+            return null;
+        }
+        $shas = ReviewCommitHook::normalize($shas);
+        if ($shas === []) {
+            return null;
+        }
+        foreach (self::publicationBodies($turn) as $body) {
+            $parsed = ReviewMarker::parse($body);
+            if ($parsed === null) {
+                return 'the review body carries no (or not exactly one) authenticated marker; publish the review with '.ReviewMarker::produce($runId, (string) reset($shas));
+            }
+            if (!hash_equals($runId, $parsed['run'])) {
+                return "the review marker run '{$parsed['run']}' is not the expected run id '{$runId}'";
+            }
+            if (!in_array($parsed['sha'], $shas, true)) {
+                return "the review marker sha '{$parsed['sha']}' is not a reviewed SHA of this run";
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The bodies of the successful review publications in the turn: a `gh api …/reviews` POST with an
+     * event, or a `glab mr note` whose `verdict:` marker sets a state. A review comment (`gh pr review
+     * --comment`) sets no state and is not a publication.
+     *
+     * @return list<string>
+     */
+    private static function publicationBodies(TurnRecord $turn): array
+    {
+        $bodies = [];
+        foreach ($turn->successfulCommands() as $command) {
+            foreach (self::gitlabNotes($command) as $note) {
+                if ($note['state'] !== null) {
+                    $bodies[] = $note['body'];
+                }
+            }
+            if (preg_match(self::STATUS_API_RE, $command) === 1) {
+                $bodies[] = self::apiBody($command);
+            }
+        }
+
+        return array_values(array_filter($bodies, static fn (string $b): bool => trim($b) !== ''));
     }
 
     /**

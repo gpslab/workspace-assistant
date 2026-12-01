@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Coder;
 
+use GpsLab\WorkspaceAssistant\Coder\Review\Finding;
+
 /**
  * Durable storage and transactional leasing for standalone coder jobs.
  *
@@ -170,6 +172,40 @@ final class Store
             SQL,
         7 => <<<'SQL'
             ALTER TABLE coder_jobs ADD COLUMN cleanup_completed_at INTEGER;
+            SQL,
+        8 => <<<'SQL'
+            CREATE TABLE IF NOT EXISTS coder_findings (
+                id                 TEXT NOT NULL,
+                job_id             INTEGER NOT NULL REFERENCES coder_jobs(id) ON DELETE CASCADE,
+                source_type        TEXT NOT NULL,
+                source_id          TEXT NOT NULL,
+                author             TEXT NOT NULL,
+                body               TEXT NOT NULL,
+                path               TEXT,
+                line               INTEGER,
+                commit_id          TEXT NOT NULL,
+                original_commit_id TEXT NOT NULL,
+                outdated           INTEGER NOT NULL DEFAULT 0,
+                collected_head     TEXT NOT NULL,
+                created_at         INTEGER NOT NULL,
+                PRIMARY KEY (job_id, id)
+            );
+            CREATE INDEX IF NOT EXISTS coder_findings_job ON coder_findings(job_id, id);
+
+            CREATE TABLE IF NOT EXISTS coder_finding_responses (
+                repository  TEXT NOT NULL,
+                finding_id  TEXT NOT NULL,
+                job_id      INTEGER NOT NULL REFERENCES coder_jobs(id) ON DELETE CASCADE,
+                kind        TEXT NOT NULL CHECK (kind IN ('fix', 'rebuttal')),
+                head        TEXT NOT NULL,
+                evidence    TEXT NOT NULL DEFAULT '{}',
+                state       TEXT NOT NULL CHECK (state IN ('pending', 'uncertain', 'confirmed')),
+                result      TEXT,
+                created_at  INTEGER NOT NULL,
+                updated_at  INTEGER NOT NULL,
+                PRIMARY KEY (repository, finding_id, kind, head)
+            );
+            CREATE INDEX IF NOT EXISTS coder_finding_responses_job ON coder_finding_responses(job_id, finding_id);
             SQL,
     ];
 
@@ -1148,6 +1184,170 @@ final class Store
 
             return $jobId;
         });
+    }
+
+    /**
+     * Persist standalone findings keyed by their immutable id. Re-recording an id replaces the row with
+     * the newer provenance; the id itself is immutable and never renumbered, so deduplication and
+     * responses stay stable. Positional `C1…CN` aliases never reach this table.
+     *
+     * @param list<Finding> $findings
+     */
+    public function recordFindings(int $jobId, array $findings, ?int $now = null): void
+    {
+        $now ??= time();
+        $stmt = $this->connection()->prepare(
+            <<<'SQL'
+            INSERT INTO coder_findings (
+                id, job_id, source_type, source_id, author, body, path, line,
+                commit_id, original_commit_id, outdated, collected_head, created_at
+            ) VALUES (
+                :id, :job, :source_type, :source_id, :author, :body, :path, :line,
+                :commit_id, :original_commit_id, :outdated, :collected_head, :now
+            )
+            ON CONFLICT(job_id, id) DO UPDATE SET
+                source_type = excluded.source_type, source_id = excluded.source_id,
+                author = excluded.author, body = excluded.body, path = excluded.path, line = excluded.line,
+                commit_id = excluded.commit_id, original_commit_id = excluded.original_commit_id,
+                outdated = excluded.outdated, collected_head = excluded.collected_head
+            SQL
+        );
+        foreach ($findings as $finding) {
+            $stmt->execute([
+                'id' => $finding->id,
+                'job' => $jobId,
+                'source_type' => $finding->sourceType,
+                'source_id' => $finding->sourceId,
+                'author' => $finding->author,
+                'body' => $finding->body,
+                'path' => $finding->path,
+                'line' => $finding->line,
+                'commit_id' => $finding->commitId,
+                'original_commit_id' => $finding->originalCommitId,
+                'outdated' => $finding->outdated ? 1 : 0,
+                'collected_head' => $finding->collectedHead,
+                'now' => $now,
+            ]);
+        }
+    }
+
+    /** @return list<Finding> every finding of a job, in immutable-id order */
+    public function findings(int $jobId): array
+    {
+        $stmt = $this->connection()->prepare('SELECT * FROM coder_findings WHERE job_id = :job ORDER BY id');
+        $stmt->execute(['job' => $jobId]);
+        $out = [];
+        foreach ($stmt->fetchAll() as $row) {
+            $out[] = Finding::fromArray($row);
+        }
+
+        return $out;
+    }
+
+    /**
+     * Findings that may drive a change to `$head`: not outdated and collected against exactly that head.
+     * An old or outdated finding is filtered out, so it cannot alter a new head without re-evaluation.
+     *
+     * @return list<Finding>
+     */
+    public function activeFindings(int $jobId, string $head): array
+    {
+        return array_values(array_filter(
+            $this->findings($jobId),
+            static fn (Finding $finding): bool => !$finding->outdated && hash_equals(strtolower($head), $finding->collectedHead),
+        ));
+    }
+
+    /** Mark every finding not collected against `$newHead` as outdated, without changing any id. */
+    public function markFindingsOutdated(int $jobId, string $newHead, ?int $now = null): int
+    {
+        $stmt = $this->connection()->prepare(
+            'UPDATE coder_findings SET outdated = 1 WHERE job_id = :job AND collected_head != :head'
+        );
+        $stmt->execute(['job' => $jobId, 'head' => strtolower($newHead)]);
+
+        return $stmt->rowCount();
+    }
+
+    /**
+     * Durable idempotent boundary of one coder finding response (a fix or a rebuttal), keyed by the
+     * finding, the response kind and the head it answers. A rebuttal and a later fix for the same
+     * finding, or a response after a new head, are distinct responses and never collide.
+     *
+     * @param array<string, mixed> $evidence
+     *
+     * @return array<string, mixed>
+     */
+    public function beginFindingResponse(string $repository, string $findingId, int $jobId, string $kind, string $head, array $evidence, ?int $now = null): array
+    {
+        if (!in_array($kind, ['fix', 'rebuttal'], true)) {
+            throw new \InvalidArgumentException("A finding response kind must be fix or rebuttal, not '{$kind}'.");
+        }
+        if ($findingId === '') {
+            throw new \InvalidArgumentException('A finding response needs an immutable finding id.');
+        }
+        if ($head === '') {
+            throw new \InvalidArgumentException('A finding response needs the head it answers.');
+        }
+        $now ??= time();
+        $stmt = $this->connection()->prepare(
+            "INSERT OR IGNORE INTO coder_finding_responses (repository, finding_id, job_id, kind, head, evidence, state, created_at, updated_at)
+             VALUES (:repository, :finding, :job, :kind, :head, :evidence, 'pending', :now, :now)"
+        );
+        $stmt->execute([
+            'repository' => $repository,
+            'finding' => $findingId,
+            'job' => $jobId,
+            'kind' => $kind,
+            'head' => $head,
+            'evidence' => json_encode($evidence, JSON_THROW_ON_ERROR),
+            'now' => $now,
+        ]);
+
+        return $this->findingResponse($repository, $findingId, $kind, $head) ?? throw new \RuntimeException('The durable finding response disappeared.');
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findingResponse(string $repository, string $findingId, string $kind, string $head): ?array
+    {
+        $stmt = $this->connection()->prepare('SELECT * FROM coder_finding_responses WHERE repository = :repository AND finding_id = :finding AND kind = :kind AND head = :head');
+        $stmt->execute(['repository' => $repository, 'finding' => $findingId, 'kind' => $kind, 'head' => $head]);
+        $row = $stmt->fetch();
+        if ($row === false) {
+            return null;
+        }
+        foreach (['job_id', 'created_at', 'updated_at'] as $field) {
+            $row[$field] = (int) $row[$field];
+        }
+        $evidence = json_decode((string) $row['evidence'], true, 512, JSON_THROW_ON_ERROR);
+        $row['evidence'] = is_array($evidence) ? $evidence : [];
+        $row['result'] = $row['result'] === null ? null : (json_decode((string) $row['result'], true, 512, JSON_THROW_ON_ERROR) ?? null);
+
+        return $row;
+    }
+
+    /** @param array<string, mixed> $result */
+    public function confirmFindingResponse(string $repository, string $findingId, string $kind, string $head, array $result, ?int $now = null): void
+    {
+        $stmt = $this->connection()->prepare(
+            "UPDATE coder_finding_responses SET state = 'confirmed', result = :result, updated_at = :now WHERE repository = :repository AND finding_id = :finding AND kind = :kind AND head = :head"
+        );
+        $stmt->execute([
+            'result' => json_encode($result, JSON_THROW_ON_ERROR),
+            'now' => $now ?? time(),
+            'repository' => $repository,
+            'finding' => $findingId,
+            'kind' => $kind,
+            'head' => $head,
+        ]);
+    }
+
+    public function markFindingResponseUncertain(string $repository, string $findingId, string $kind, string $head, ?int $now = null): void
+    {
+        $stmt = $this->connection()->prepare(
+            "UPDATE coder_finding_responses SET state = 'uncertain', updated_at = :now WHERE repository = :repository AND finding_id = :finding AND kind = :kind AND head = :head AND state != 'confirmed'"
+        );
+        $stmt->execute(['now' => $now ?? time(), 'repository' => $repository, 'finding' => $findingId, 'kind' => $kind, 'head' => $head]);
     }
 
     private function connection(): \PDO

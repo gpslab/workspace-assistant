@@ -34,6 +34,7 @@ final class PromptFilesTest extends TestCase
         'review_status_reason' => true,
         'review_status_reason_no_verdict' => true,
         'review_status_reason_ids' => true,
+        'review_status_reason_marker' => true,
         'review_status_reason_steps' => true,
         'review_status_reason_ids_gitlab' => true,
         'review_status_reason_steps_gitlab' => true,
@@ -202,6 +203,7 @@ final class PromptFilesTest extends TestCase
             'secret_blocked' => ['findings' => '- a:1 (t)'],
             'review_status_reason' => ['verdict' => '🟢', 'state' => 'Approve', 'problem' => 'p'],
             'review_status_reason_ids' => ['ids' => 'C1'],
+            'review_status_reason_marker' => ['problem' => 'p'],
             'review_status_reason_ids_gitlab' => ['ids' => 'C1'],
             'memory_context' => ['memory_context' => '### SESSION.md'],
         ];

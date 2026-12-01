@@ -78,6 +78,7 @@ Which file to read for which task. Start here when unsure.
 | `src/Coder/Worker.php` / `Worktree.php`           | Explicit local-only execution and commits in isolated worktrees; returns a leased publication request and has no forge write path |
 | `src/Coder/Github/*`                             | Named reviewer/coder clients and credential providers, per-child identity environments, action routing and startup actor/read-access validation |
 | `src/Coder/Publication/*`                        | Controller-only coder push/PR/labels/comments, pre-write lease/head/full-diff gates, GitHub reconciliation, terminal release and safe cleanup scheduling |
+| `src/Coder/Review/*`                             | Immutable review findings and provenance, the authenticated review marker, three-actor trust, coder fix/rebuttal responses and bounded disputes |
 | `src/SessionFiles.php`                           | Deletes the session files of the engine (the Claude transcript, the Kimi session directory) on `/new` and `/compact`             |
 | `src/Config.php` / `Env.php`                     | Configuration from `.env`, no vlucas/phpdotenv                                                                                   |
 | `src/Locale.php` / `resources/locales/*.json`    | Text catalog: `en` is the reference and fallback, `{name}` placeholders                                                          |

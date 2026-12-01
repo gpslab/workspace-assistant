@@ -1,0 +1,99 @@
+<?php
+
+declare(strict_types=1);
+
+namespace GpsLab\WorkspaceAssistant\Tests\Coder\Review;
+
+use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
+use GpsLab\WorkspaceAssistant\Coder\Review\ReviewMarker;
+use GpsLab\WorkspaceAssistant\Coder\Review\ReviewTrust;
+use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\TestCase;
+
+#[CoversClass(ReviewTrust::class)]
+final class ReviewTrustTest extends TestCase
+{
+    private const string SHA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+    /** @param list<string> $trustedHumans */
+    private function trust(array $trustedHumans = []): ReviewTrust
+    {
+        return new ReviewTrust('human', 'reviewer', 'coder', $trustedHumans);
+    }
+
+    public function testRequiresThreeDistinctActors(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('three different actors');
+        new ReviewTrust('human', 'coder', 'coder');
+    }
+
+    public function testRejectsReviewerEqualToTheHumanAuthorsPersonalLogin(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('personal login');
+        new ReviewTrust('alice', 'Alice', 'coder');
+    }
+
+    public function testReviewerMarkerIsValidatedAgainstTheReviewerLogin(): void
+    {
+        $trust = $this->trust();
+        $marker = ReviewMarker::produce('run-1', self::SHA);
+
+        self::assertNull($trust->reviewerMarkerError('reviewer', $marker, 'run-1', self::SHA));
+        self::assertStringContainsString('not accepted from', (string) $trust->reviewerMarkerError('human', $marker, 'run-1', self::SHA));
+        self::assertStringContainsString('not accepted from', (string) $trust->reviewerMarkerError('coder', $marker, 'run-1', self::SHA));
+    }
+
+    public function testReviewerMarkerValidationRejectsWrongRunShaAndMarkerOnlyForgeries(): void
+    {
+        $trust = $this->trust();
+
+        self::assertNotNull($trust->reviewerMarkerError('reviewer', ReviewMarker::produce('other', self::SHA), 'run-1', self::SHA));
+        self::assertNotNull($trust->reviewerMarkerError('reviewer', 'no marker', 'run-1', self::SHA));
+    }
+
+    public function testMachineFindingsOnlyFromTheConfiguredColdReviewer(): void
+    {
+        $trust = $this->trust();
+
+        self::assertNull($trust->machineFindingError('reviewer'));
+        self::assertNotNull($trust->machineFindingError('human'));
+        self::assertNotNull($trust->machineFindingError('coder'));
+    }
+
+    public function testCoderCommentsRequireTheCoderLoginAndCompatibilityMarker(): void
+    {
+        $trust = $this->trust();
+
+        self::assertNull($trust->coderCommentError('coder', PublicationController::BOT_MARKER.'\ncomment'));
+        self::assertStringContainsString('coder login', (string) $trust->coderCommentError('reviewer', PublicationController::BOT_MARKER));
+        self::assertStringContainsString('marker', (string) $trust->coderCommentError('coder', 'no marker'));
+    }
+
+    public function testReviewerAndCoderIdentitiesCannotSubstituteForEachOther(): void
+    {
+        $trust = $this->trust();
+        $marker = ReviewMarker::produce('run-1', self::SHA);
+
+        // The coder login cannot publish a review finding, and the reviewer cannot author a coder comment.
+        self::assertNotNull($trust->reviewerMarkerError('coder', $marker, 'run-1', self::SHA));
+        self::assertNotNull($trust->coderCommentError('reviewer', PublicationController::BOT_MARKER));
+    }
+
+    public function testTrustedHumansAreExplicitlyAllowlistedAndArbitraryHumansAreNot(): void
+    {
+        $trust = $this->trust(['alice']);
+
+        self::assertTrue($trust->isTrustedHuman('Alice'));
+        self::assertFalse($trust->isTrustedHuman('bob'));
+        self::assertFalse($trust->isTrustedHuman('reviewer'));
+    }
+
+    public function testTrustedHumanCannotBeAReviewerOrCoderServiceUser(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('service user');
+        new ReviewTrust('human', 'reviewer', 'coder', ['reviewer']);
+    }
+}
