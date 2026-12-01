@@ -102,6 +102,13 @@ final class FindingTest extends TestCase
         Finding::immutableId('label', '42');
     }
 
+    public function testRejectsANonNumericSourceId(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('numeric GitHub id');
+        Finding::immutableId(Finding::SOURCE_REVIEW, '42 -->');
+    }
+
     public function testFromArrayRejectsMissingProvenance(): void
     {
         $this->expectException(\InvalidArgumentException::class);

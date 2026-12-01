@@ -197,12 +197,13 @@ final class Store
                 finding_id  TEXT NOT NULL,
                 job_id      INTEGER NOT NULL REFERENCES coder_jobs(id) ON DELETE CASCADE,
                 kind        TEXT NOT NULL CHECK (kind IN ('fix', 'rebuttal')),
+                head        TEXT NOT NULL,
                 evidence    TEXT NOT NULL DEFAULT '{}',
                 state       TEXT NOT NULL CHECK (state IN ('pending', 'uncertain', 'confirmed')),
                 result      TEXT,
                 created_at  INTEGER NOT NULL,
                 updated_at  INTEGER NOT NULL,
-                PRIMARY KEY (repository, finding_id)
+                PRIMARY KEY (repository, finding_id, kind, head)
             );
             CREATE INDEX IF NOT EXISTS coder_finding_responses_job ON coder_finding_responses(job_id, finding_id);
             SQL,
@@ -1269,14 +1270,15 @@ final class Store
     }
 
     /**
-     * Durable idempotent boundary of one coder finding response (a fix or a rebuttal). Repeated calls
-     * for the same finding return the existing row without creating a second response.
+     * Durable idempotent boundary of one coder finding response (a fix or a rebuttal), keyed by the
+     * finding, the response kind and the head it answers. A rebuttal and a later fix for the same
+     * finding, or a response after a new head, are distinct responses and never collide.
      *
      * @param array<string, mixed> $evidence
      *
      * @return array<string, mixed>
      */
-    public function beginFindingResponse(string $repository, string $findingId, int $jobId, string $kind, array $evidence, ?int $now = null): array
+    public function beginFindingResponse(string $repository, string $findingId, int $jobId, string $kind, string $head, array $evidence, ?int $now = null): array
     {
         if (!in_array($kind, ['fix', 'rebuttal'], true)) {
             throw new \InvalidArgumentException("A finding response kind must be fix or rebuttal, not '{$kind}'.");
@@ -1284,28 +1286,32 @@ final class Store
         if ($findingId === '') {
             throw new \InvalidArgumentException('A finding response needs an immutable finding id.');
         }
+        if ($head === '') {
+            throw new \InvalidArgumentException('A finding response needs the head it answers.');
+        }
         $now ??= time();
         $stmt = $this->connection()->prepare(
-            "INSERT OR IGNORE INTO coder_finding_responses (repository, finding_id, job_id, kind, evidence, state, created_at, updated_at)
-             VALUES (:repository, :finding, :job, :kind, :evidence, 'pending', :now, :now)"
+            "INSERT OR IGNORE INTO coder_finding_responses (repository, finding_id, job_id, kind, head, evidence, state, created_at, updated_at)
+             VALUES (:repository, :finding, :job, :kind, :head, :evidence, 'pending', :now, :now)"
         );
         $stmt->execute([
             'repository' => $repository,
             'finding' => $findingId,
             'job' => $jobId,
             'kind' => $kind,
+            'head' => $head,
             'evidence' => json_encode($evidence, JSON_THROW_ON_ERROR),
             'now' => $now,
         ]);
 
-        return $this->findingResponse($repository, $findingId) ?? throw new \RuntimeException('The durable finding response disappeared.');
+        return $this->findingResponse($repository, $findingId, $kind, $head) ?? throw new \RuntimeException('The durable finding response disappeared.');
     }
 
     /** @return array<string, mixed>|null */
-    public function findingResponse(string $repository, string $findingId): ?array
+    public function findingResponse(string $repository, string $findingId, string $kind, string $head): ?array
     {
-        $stmt = $this->connection()->prepare('SELECT * FROM coder_finding_responses WHERE repository = :repository AND finding_id = :finding');
-        $stmt->execute(['repository' => $repository, 'finding' => $findingId]);
+        $stmt = $this->connection()->prepare('SELECT * FROM coder_finding_responses WHERE repository = :repository AND finding_id = :finding AND kind = :kind AND head = :head');
+        $stmt->execute(['repository' => $repository, 'finding' => $findingId, 'kind' => $kind, 'head' => $head]);
         $row = $stmt->fetch();
         if ($row === false) {
             return null;
@@ -1321,25 +1327,27 @@ final class Store
     }
 
     /** @param array<string, mixed> $result */
-    public function confirmFindingResponse(string $repository, string $findingId, array $result, ?int $now = null): void
+    public function confirmFindingResponse(string $repository, string $findingId, string $kind, string $head, array $result, ?int $now = null): void
     {
         $stmt = $this->connection()->prepare(
-            "UPDATE coder_finding_responses SET state = 'confirmed', result = :result, updated_at = :now WHERE repository = :repository AND finding_id = :finding"
+            "UPDATE coder_finding_responses SET state = 'confirmed', result = :result, updated_at = :now WHERE repository = :repository AND finding_id = :finding AND kind = :kind AND head = :head"
         );
         $stmt->execute([
             'result' => json_encode($result, JSON_THROW_ON_ERROR),
             'now' => $now ?? time(),
             'repository' => $repository,
             'finding' => $findingId,
+            'kind' => $kind,
+            'head' => $head,
         ]);
     }
 
-    public function markFindingResponseUncertain(string $repository, string $findingId, ?int $now = null): void
+    public function markFindingResponseUncertain(string $repository, string $findingId, string $kind, string $head, ?int $now = null): void
     {
         $stmt = $this->connection()->prepare(
-            "UPDATE coder_finding_responses SET state = 'uncertain', updated_at = :now WHERE repository = :repository AND finding_id = :finding AND state != 'confirmed'"
+            "UPDATE coder_finding_responses SET state = 'uncertain', updated_at = :now WHERE repository = :repository AND finding_id = :finding AND kind = :kind AND head = :head AND state != 'confirmed'"
         );
-        $stmt->execute(['now' => $now ?? time(), 'repository' => $repository, 'finding' => $findingId]);
+        $stmt->execute(['now' => $now ?? time(), 'repository' => $repository, 'finding' => $findingId, 'kind' => $kind, 'head' => $head]);
     }
 
     private function connection(): \PDO

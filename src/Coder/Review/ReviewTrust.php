@@ -72,14 +72,7 @@ final readonly class ReviewTrust
      */
     public function coderCommentError(string $author, string $body): ?string
     {
-        if (strcasecmp(trim($author), $this->coderLogin) !== 0) {
-            return "a coder comment is not accepted from '{$author}': the repository executor's coder login is '{$this->coderLogin}'";
-        }
-        if (!str_contains($body, PublicationController::BOT_MARKER)) {
-            return 'a coder comment must carry the compatibility '.PublicationController::BOT_MARKER.' marker';
-        }
-
-        return null;
+        return PublicationController::coderCommentError($this->coderLogin, $author, $body);
     }
 
     /** A trusted human is explicitly allowlisted; every other human is untrusted. */

@@ -37,12 +37,23 @@ final readonly class ReviewController
      * Persist trusted findings for a head and mark findings collected against any other head outdated.
      * The immutable ids are kept, so a later response still references the same finding.
      *
+     * A manual Assistant review additionally proves its authenticated marker: `$reviewBody` carries
+     * `<!-- openronin:review run=… sha=… -->`, validated against `$runId` and the reviewed SHA (the
+     * collected head). Machine findings from the configured cold reviewer carry no marker and pass
+     * `$reviewBody` as null.
+     *
      * @param list<Finding> $findings
      */
-    public function collect(int $jobId, string $collectedHead, array $findings): void
+    public function collect(int $jobId, string $collectedHead, array $findings, ?string $reviewBody = null, ?string $runId = null): void
     {
         foreach ($findings as $finding) {
             $this->assertFindingTrusted($finding);
+        }
+        if ($reviewBody !== null) {
+            $error = $this->trust->reviewerMarkerError($this->trust->reviewerLogin, $reviewBody, $runId ?? '', $collectedHead);
+            if ($error !== null) {
+                throw new \InvalidArgumentException($error);
+            }
         }
         $this->store->markFindingsOutdated($jobId, $collectedHead, ($this->clock)());
         $this->store->recordFindings($jobId, $findings, ($this->clock)());
@@ -57,6 +68,17 @@ final readonly class ReviewController
         if ($error !== null) {
             throw new \InvalidArgumentException($error);
         }
+    }
+
+    /** A response may only answer a trusted finding that is still active for the request head. */
+    private function assertActiveForHead(PublicationRequest $request, Finding $finding): void
+    {
+        foreach ($this->store->activeFindings($request->jobId, $request->head) as $active) {
+            if (hash_equals($active->id, $finding->id)) {
+                return;
+            }
+        }
+        throw new \RuntimeException("The finding '{$finding->id}' is not active for head '{$request->head}'; a stale, outdated or untrusted finding cannot drive a new head.");
     }
 
     /** @return list<Finding> findings that may drive `$head` (current and not outdated) */
@@ -81,7 +103,9 @@ final readonly class ReviewController
         if (!in_array($kind, ['fix', 'rebuttal'], true)) {
             throw new \InvalidArgumentException("A finding response kind must be fix or rebuttal, not '{$kind}'.");
         }
-        if ($kind === 'fix' && !self::hasCommitEvidence($evidence)) {
+        $this->assertFindingTrusted($finding);
+        $this->assertActiveForHead($request, $finding);
+        if ($kind === 'fix' && !self::hasCommitEvidence($request->head, $evidence)) {
             throw new \InvalidArgumentException('A fix response needs a commit reference and verification evidence.');
         }
         if ($kind === 'rebuttal') {
@@ -91,12 +115,17 @@ final readonly class ReviewController
         if ($repository === '') {
             throw new \RuntimeException('The coder finding-response job disappeared.');
         }
-        $record = $this->store->beginFindingResponse($repository, $finding->id, $request->jobId, $kind, $evidence, ($this->clock)());
+        $record = $this->store->beginFindingResponse($repository, $finding->id, $request->jobId, $kind, $request->head, $evidence, ($this->clock)());
         if ($record['state'] === 'confirmed') {
             return $record['result'] ?? [];
         }
-        $result = $this->publication->respondToFinding($request, $finding->id, $kind, $message);
-        $this->store->confirmFindingResponse($repository, $finding->id, ['comment' => $result], ($this->clock)());
+        try {
+            $result = $this->publication->respondToFinding($request, $finding->id, $kind, $message);
+        } catch (\Throwable $e) {
+            $this->store->markFindingResponseUncertain($repository, $finding->id, $kind, $request->head, ($this->clock)());
+            throw $e;
+        }
+        $this->store->confirmFindingResponse($repository, $finding->id, $kind, $request->head, ['comment' => $result], ($this->clock)());
 
         return $result;
     }
@@ -131,13 +160,20 @@ final readonly class ReviewController
     }
 
     /** @param array<string, mixed> $evidence */
-    private static function hasCommitEvidence(array $evidence): bool
+    private static function hasCommitEvidence(string $head, array $evidence): bool
     {
+        $commit = null;
         foreach (['commit', 'commit_sha', 'head'] as $key) {
             $value = $evidence[$key] ?? null;
             if (is_string($value) && preg_match('/^[0-9a-f]{40}$/', strtolower($value)) === 1) {
-                return true;
+                $commit = strtolower($value);
+                break;
             }
+        }
+
+        // The commit must be the job's actual head, not just any well-formed SHA.
+        if ($commit === null || !hash_equals(strtolower($head), $commit)) {
+            return false;
         }
 
         return isset($evidence['verification']) && is_array($evidence['verification']) && $evidence['verification'] !== [];

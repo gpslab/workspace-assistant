@@ -41,8 +41,8 @@ final readonly class Finding
         if (self::immutableId($sourceType, $sourceId) !== $id) {
             throw new \InvalidArgumentException("The finding id '{$id}' is not the immutable id of {$sourceType}:{$sourceId}.");
         }
-        if ($sourceId === '' || trim($author) === '') {
-            throw new \InvalidArgumentException('A finding needs a non-empty source id and author.');
+        if (trim($author) === '') {
+            throw new \InvalidArgumentException('A finding needs a non-empty author.');
         }
         self::sha($commitId, 'commit_id');
         self::sha($originalCommitId, 'original_commit_id');
@@ -55,8 +55,8 @@ final readonly class Finding
         if (!in_array($sourceType, self::SOURCE_TYPES, true)) {
             throw new \InvalidArgumentException("Unknown finding source type '{$sourceType}'.");
         }
-        if ($sourceId === '') {
-            throw new \InvalidArgumentException('A finding source id cannot be empty.');
+        if (preg_match('/^\d+$/', $sourceId) !== 1) {
+            throw new \InvalidArgumentException("A finding source id must be a numeric GitHub id, not '{$sourceId}'.");
         }
 
         return $sourceType.':'.$sourceId;

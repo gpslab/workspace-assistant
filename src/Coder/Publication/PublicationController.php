@@ -190,15 +190,24 @@ final class PublicationController
         if (!in_array($kind, ['fix', 'rebuttal'], true)) {
             throw new \InvalidArgumentException("A finding response kind must be fix or rebuttal, not '{$kind}'.");
         }
+        if (preg_match('/^(review|review_comment|comment):\d+$/', $findingId) !== 1) {
+            throw new \InvalidArgumentException("A finding response id must be an immutable source id, not '{$findingId}'.");
+        }
         $issue = $this->issue($request);
         $key = $this->prefix($request).':finding-response:'.$findingId.':'.$kind;
         $marker = '<!-- openronin:finding-response:'.$findingId.':'.$kind.' -->';
         $body = self::BOT_MARKER."\n".$marker."\n".$message;
+        $coderLogin = $this->clients->coder->selfLogin();
 
         return $this->operation($request, IdentityRouter::COMMENT, $key, ['issue' => $issue, 'finding' => $findingId, 'kind' => $kind, 'marker' => $marker],
-            function () use ($request, $issue, $marker): ?array {
+            function () use ($request, $issue, $marker, $coderLogin): ?array {
                 foreach ($this->github(IdentityRouter::PR_FIND)->comments($this->repository($request), $issue) as $comment) {
-                    if (str_contains((string) ($comment['body'] ?? ''), $marker)) {
+                    if (!str_contains((string) ($comment['body'] ?? ''), $marker)) {
+                        continue;
+                    }
+                    // Reconcile only a comment authored by the coder with the compatibility marker; a
+                    // forged marker from any other author is ignored, never treated as our publication.
+                    if (self::coderCommentError($coderLogin, (string) ($comment['user']['login'] ?? ''), (string) ($comment['body'] ?? '')) === null) {
                         return $comment;
                     }
                 }
@@ -207,6 +216,23 @@ final class PublicationController
             },
             fn (): array => $this->github(IdentityRouter::COMMENT)->comment($this->repository($request), $issue, $body),
         );
+    }
+
+    /**
+     * The single coder-comment trust rule: a coder comment is accepted only from the repository-assigned
+     * coder login and must carry the compatibility marker. A login merely listed in OPENRONIN_LOGINS is
+     * not enough for standalone routing.
+     */
+    public static function coderCommentError(string $coderLogin, string $author, string $body): ?string
+    {
+        if (strcasecmp(trim($author), $coderLogin) !== 0) {
+            return "a coder comment is not accepted from '{$author}': the repository executor's coder login is '{$coderLogin}'";
+        }
+        if (!str_contains($body, self::BOT_MARKER)) {
+            return 'a coder comment must carry the compatibility '.self::BOT_MARKER.' marker';
+        }
+
+        return null;
     }
 
     /** @param array<string, mixed> $payload
