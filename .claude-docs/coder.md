@@ -132,7 +132,8 @@ base-to-head patch, including deleted/renamed paths, workflow files, secret cont
 `CODER_PROTECTED_PATHS` glob. A failure emits no write. Terminal label removal and branch deletion
 recheck only the lease and request identity locally; branch deletion still requires the expected
 remote head. They do not revalidate a worktree or diff that may already have been rejected. The C1b
-non-secret git author configuration stays in `Worktree` and is not duplicated by publication.
+non-secret git author configuration stays in `Worktree` (worktree-scoped via `extensions.worktreeConfig`,
+never the shared `.git/config`) and is not duplicated by publication.
 
 Every action and response has a durable row in `coder_publications`, keyed by repository and an
 idempotency key containing job and head, stable across lease generations. A pending or uncertain operation is
@@ -140,6 +141,66 @@ reconciled with a GitHub read before any retry. Push and deletion reconcile the 
 request creation finds the deterministic branch's existing open PR and restores its local association;
 labels read current labels; comments carry a hidden response key and reconcile every result page. An
 exception after a write marks its outcome uncertain rather than authorizing a blind repeat.
+
+## Controller-side git neutralization
+
+The controller runs `git status`, `diff`, `rev-parse` and `push` in the coder worktree (and remote
+branch deletion in the shared managed checkout), and push carries the coder credential in its
+environment. The coder engine writes into the shared `.git` and the worktree as the worker's OS user,
+so repository configuration there is engine-controlled. `Coder\GitNeutralizer` appends per-invocation
+`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` overrides to the child environment (continuing the indexes the
+credential entries already occupy) that the diff guard, the push head check, push and remote branch
+deletion apply to every such git call; it never changes the shared `ExecutionEnvironment` sanitizer,
+which also feeds the engine environment. Key and value stay separate, so a subsection name containing
+`=` cannot redirect an override to an unrelated key the way `git -c key=value` (which splits at the
+first `=`) would.
+
+Neutralized keys, and why:
+
+- `core.hooksPath` — pointed at a guaranteed-empty directory, disabling repository-local hooks
+  (`pre-push`, `pre-commit`, `post-checkout`, …) for the invocation.
+- `core.fsmonitor` and `core.fsmonitorHookPath` — disabled so `git status`/`diff` cannot run a planted
+  filesystem-monitor command.
+- `filter.<driver>.clean`, `filter.<driver>.smudge`, `filter.<driver>.process` — for every configured
+  driver (driver names are read with `git config --get-regexp`, which executes nothing) the three
+  commands are overridden to empty, so a planted clean filter with a matching `.gitattributes` entry
+  cannot run.
+- `core.pager` — disabled so a pager command cannot run.
+- `core.sshCommand` — disabled so a custom ssh command cannot run (push uses an explicit HTTPS URL).
+- `core.askPass` and `credential.helper` — disabled (command-shaped credential helpers); these are also
+  already set by the environment sanitizer, this is defense in depth.
+- `diff.external` — disabled; external diff/textconv drivers are additionally disabled by the
+  `--no-ext-diff`/`--no-textconv` flags the diff guard and commit already pass.
+- `url.<name>.insteadOf` and `url.<name>.pushInsteadOf` — for every configured subsection, overridden
+  to empty so a planted URL rewrite cannot redirect the credential-bearing push.
+- `http.proxy` and `http.sslVerify` — the generic keys are overridden (proxy disabled, TLS verification
+  forced on) so an operator's global/system proxy or TLS setting cannot weaken the push.
+
+For the network-bearing subcommands (push and remote branch deletion) the neutralizer also fails
+closed when the repository's own configuration holds any `http.*` key. A URL-scoped
+`http.<url>.<key>` wins over the generic `http.proxy`/`http.sslVerify` overrides, and some `http.*`
+keys (the multivalued `http.curloptResolve`) cannot be reliably disabled with a single empty value, so
+the only safe response is to refuse the push. The `--local` and `--worktree` scopes together cover the
+two engine-controlled files (the shared `.git/config` and the linked worktree's `config.worktree`);
+global and system http configuration is the operator's own and is not refused.
+
+Each invocation also passes `safe.directory` for the exact directory the command runs in, because the
+push path ignores the global git configuration (`GIT_CONFIG_GLOBAL=/dev/null`), so a per-user
+`safe.directory` setting would not reach it. Aliases (`alias.*`) do not apply to the built-in
+subcommands used.
+
+The coder git identity is worktree-scoped: `Worktree` sets `extensions.worktreeConfig` once in the
+shared `.git/config` (a persistent change to the managed repository configuration that takes effect
+for the whole repository) and writes `user.name`/`user.email` with `git config --worktree`, which lands
+in the linked worktree's own `config.worktree`, never the shared config. The identity is set before the
+first local commit and commits are never rewritten; the local-commit author check reads `--worktree`
+and the C1b author guarantee for first and resumed local commits is unchanged. To upgrade deployments
+that ran an older version, `prepare()` removes a coder identity left in the shared `.git/config` by
+the pre-`extensions.worktreeConfig` `git config --local` writes, but only when the stored name or email
+exactly matches the coder identity, so an operator's own shared identity is never touched.
+
+These measures reduce but do not replace OS-user separation and file-permission boundaries, which M1
+verifies.
 
 ## Current-head CI readiness and classification
 

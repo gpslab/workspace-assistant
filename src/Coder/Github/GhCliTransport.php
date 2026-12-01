@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace GpsLab\WorkspaceAssistant\Coder\Github;
 
 use GpsLab\WorkspaceAssistant\Coder\ExecutionEnvironment;
+use GpsLab\WorkspaceAssistant\Coder\GitNeutralizer;
 use GpsLab\WorkspaceAssistant\Coder\Process;
 
 /** argv-only gh/git transport. Identity is supplied to each child, never through putenv(). */
@@ -48,12 +49,26 @@ final readonly class GhCliTransport implements GithubTransport
             'push' => ['git', 'push', $url, (string) $parameters['head'].':refs/heads/'.$branch],
             default => throw new \InvalidArgumentException("Unknown GitHub transport action '{$action}'."),
         };
+        /** @var array<string, string> $inherited */
+        $inherited = getenv();
+        $environment = [...ExecutionEnvironment::sanitize($inherited), ...$environment];
+
         if ($action === 'push') {
             $cwd = (string) $parameters['worktree'];
+            // Neutralize engine-controlled repository configuration and refuse the push when the
+            // repository holds its own http.* keys; the head check and push share one environment.
+            $environment = GitNeutralizer::environment($environment, $cwd, true);
             $head = $this->run(['git', 'rev-parse', 'HEAD'], $cwd, $environment, $timeoutSeconds);
             if (trim($head['stdout']) !== (string) $parameters['head']) {
                 throw new \RuntimeException('The worktree head changed before coder push.');
             }
+            $argv = ['git', ...array_slice($argv, 1)];
+        } elseif ($action === 'delete_branch') {
+            // Remote branch deletion runs in the shared managed checkout; neutralize its repository
+            // configuration, refuse repo-local http.* keys and add the exact safe.directory the same
+            // way as push.
+            $environment = GitNeutralizer::environment($environment, $cwd, true);
+            $argv = ['git', ...array_slice($argv, 1)];
         }
         $result = $this->run($argv, $cwd, $environment, $timeoutSeconds);
         if ($result['exit'] !== 0) {
@@ -93,10 +108,7 @@ final readonly class GhCliTransport implements GithubTransport
      */
     private function run(array $argv, string $cwd, array $environment, int $timeoutSeconds): array
     {
-        /** @var array<string, string> $inherited */
-        $inherited = getenv();
-
-        return Process::run($argv, $cwd, $timeoutSeconds, [...ExecutionEnvironment::sanitize($inherited), ...$environment]);
+        return Process::run($argv, $cwd, $timeoutSeconds, $environment);
     }
 
     /** @param array<mixed> $decoded

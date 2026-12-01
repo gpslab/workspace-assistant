@@ -42,6 +42,8 @@ final class Worktree
         if ($root === false || self::inside($root, $repository) || self::inside($repository, $root)) {
             throw new \RuntimeException('Coder worktrees must be outside the managed repository checkout.');
         }
+        $this->enableWorktreeConfig($repository, $onTick);
+        $this->migrateSharedAuthor($repository, $onTick);
 
         $created = !is_dir($path);
         if ($created) {
@@ -118,8 +120,8 @@ final class Worktree
         // This is deliberately repeated on resume and immediately before committing. No amend,
         // rebase, filter-branch or other history rewrite exists in this component.
         $this->configureAuthor($path, $onTick);
-        if ($this->git($path, ['config', '--local', 'user.name'], $onTick) !== $this->authorName
-            || $this->git($path, ['config', '--local', 'user.email'], $onTick) !== $this->authorEmail) {
+        if ($this->git($path, ['config', '--worktree', 'user.name'], $onTick) !== $this->authorName
+            || $this->git($path, ['config', '--worktree', 'user.email'], $onTick) !== $this->authorEmail) {
             throw new \RuntimeException('Coder git author configuration did not stick.');
         }
         $this->git($path, ['add', '-A'], $onTick);
@@ -154,11 +156,49 @@ final class Worktree
         }
     }
 
-    /** @param \Closure():void|null $onTick */
+    /**
+     * Set the coder identity in the worktree-scoped configuration file, never in the shared
+     * `.git/config`. With the one-time `extensions.worktreeConfig` setting enabled, `git config
+     * --worktree` writes to the linked worktree's own `config.worktree`, so ordinary Bot and PM
+     * commits in the main checkout are never authored as the coder.
+     *
+     * @param \Closure():void|null $onTick
+     */
     private function configureAuthor(string $path, ?\Closure $onTick = null): void
     {
-        $this->git($path, ['config', '--local', 'user.name', $this->authorName], $onTick);
-        $this->git($path, ['config', '--local', 'user.email', $this->authorEmail], $onTick);
+        $this->git($path, ['config', '--worktree', 'user.name', $this->authorName], $onTick);
+        $this->git($path, ['config', '--worktree', 'user.email', $this->authorEmail], $onTick);
+    }
+
+    /**
+     * One-time shared setting that lets each linked worktree keep its own identity in
+     * `config.worktree`. It writes no coder name or email to the shared repository configuration.
+     * It is a persistent change to the managed repository's `.git/config` and takes effect for the
+     * whole repository.
+     *
+     * @param \Closure():void|null $onTick
+     */
+    private function enableWorktreeConfig(string $repository, ?\Closure $onTick = null): void
+    {
+        $this->git($repository, ['config', '--local', 'extensions.worktreeConfig', 'true'], $onTick);
+    }
+
+    /**
+     * Remove a coder identity that an older version wrote to the shared `.git/config` via
+     * `git config --local` in a linked worktree, before `extensions.worktreeConfig` was enabled.
+     * Only a value equal to this coder's name or email is removed, so an operator's own shared
+     * identity is never touched.
+     *
+     * @param \Closure():void|null $onTick
+     */
+    private function migrateSharedAuthor(string $repository, ?\Closure $onTick = null): void
+    {
+        foreach (['user.name' => $this->authorName, 'user.email' => $this->authorEmail] as $key => $expected) {
+            $result = Process::run(['git', 'config', '--local', $key], $repository, 30, $this->environment, $onTick);
+            if ($result['exit'] === 0 && trim($result['stdout']) === $expected) {
+                $this->git($repository, ['config', '--local', '--unset', $key], $onTick);
+            }
+        }
     }
 
     /**
