@@ -20,6 +20,10 @@ final class FakeGithubTransport implements GithubTransport
     public array $pullRequests = [];
     /** @var array<string, list<array<string, mixed>>> */
     public array $comments = [];
+    /** @var array<string, list<array<string, mixed>>> repository#pr => reviews */
+    public array $reviews = [];
+    /** @var array<string, list<array<string, mixed>>> repository#pr => review comments */
+    public array $reviewComments = [];
     /** @var list<array{actor:string,action:string,repository:string,parameters:array<string, mixed>,push:bool}> */
     public array $calls = [];
     /** @var array<string, true> */
@@ -104,6 +108,10 @@ final class FakeGithubTransport implements GithubTransport
                 return $this->pullRequests[$issueKey] ?? [];
             case 'comments':
                 return $this->comments[$issueKey] ?? [];
+            case 'reviews':
+                return $this->reviews[$issueKey] ?? [];
+            case 'review_comments':
+                return $this->reviewComments[$issueKey] ?? [];
             case 'push':
                 $this->branches[$repository.':'.$branch] = (string) $parameters['head'];
                 // GitHub syncs a pushed PR-branch head into the pull request automatically; mirror it
@@ -200,7 +208,7 @@ final class FakeGithubTransport implements GithubTransport
     /** @return list<array{actor:string,action:string,repository:string,parameters:array<string, mixed>,push:bool}> */
     public function writes(?string $action = null): array
     {
-        $reads = ['self', 'probe', 'issue', 'branch', 'find_pr', 'pr', 'comments', 'check_runs', 'workflow_runs', 'workflow_run', 'check_annotations'];
+        $reads = ['self', 'probe', 'issue', 'branch', 'find_pr', 'pr', 'comments', 'reviews', 'review_comments', 'check_runs', 'workflow_runs', 'workflow_run', 'check_annotations'];
 
         return array_values(array_filter($this->calls, static fn (array $call): bool => !in_array($call['action'], $reads, true) && ($action === null || $call['action'] === $action)));
     }

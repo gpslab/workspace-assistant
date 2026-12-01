@@ -321,10 +321,27 @@ reviewed SHA. The engine-mediated path also emits the authenticated marker: `Job
 keeps its own identity model and no marker). The coder engine remains credential-free.
 `ControllerFactory` composes the `ReviewController` at startup, so the three-actor validation and the
 `CODER_REVIEW_MAX_DISPUTE_ROUNDS` / `CODER_REVIEW_TRUSTED_HUMANS` settings take effect as soon as the
-controller pass is wired. Driving the review loop itself — reading PR reviews and review comments and
-collecting/responding to trusted findings — is deliberately deferred: the GitHub client has no
-reviews/review-comment read operation, and the controller driver polls only lifecycle and CI for a
-`waiting_ci_review` job. The review loop is tracked as issue #271 (C2h), outside this arc.
+controller pass is wired. `ControllerDriver` polls lifecycle, CI and review for every `waiting_ci_review`
+job, so after CI marks the pull request ready the review loop collects trusted findings and answers
+them.
+
+`ReviewController::poll()` is the trusted review loop. It reads the pull request's head and, once the
+pull request is no longer draft, reads every page of reviews (`repos/{owner}/{repo}/pulls/{n}/reviews`)
+and inline review comments (`repos/{owner}/{repo}/pulls/{n}/comments`) through the coder client. Only
+trusted authors — the configured cold reviewer (machine findings) or an explicitly allowlisted trusted
+human — are mapped into immutable `Finding`s; the human author, the coder and arbitrary humans are
+ignored, never rejected as an error. A top-level review body is a finding only when the review requests
+changes (`state = changes_requested`); an approval or a generic commented review carries no fix demand,
+and its specifics arrive through the inline review comments. The findings are persisted through
+`collect()`, which binds them to the collected head and marks older findings outdated. The active,
+not-yet-processed findings of that head then drive a single bounded coder fix run
+(`Store::requestFixRun()` with `kind = finding` and the finding ids), exactly like the CI regression
+path; a processed-event key per finding (`review:finding:<job>:<head>:<id>`) survives restarts so a
+repeated poll cannot duplicate a fix run. The fix run returns the job to `running`, the worker produces
+the fix commit, and the ordinary publication/CI cycle runs again on the new head. A rebuttal requires
+engine judgement and stays on the engine-mediated path (`respond()` / `dispute()`); the controller never
+autonomously posts a rebuttal verdict, so automatic merge, automatic hot review and controller-mediated
+manual review remain out of scope.
 
 ## Terminal reconciliation and explicit retry
 

@@ -40,6 +40,7 @@ final readonly class ControllerFactory
         $reviewConfig = ReviewConfig::fromEnv($env);
         $review = new ReviewController(
             $store,
+            $clients,
             $publication,
             new ReviewTrust(
                 $env->require('CODER_INTAKE_AUTHOR'),

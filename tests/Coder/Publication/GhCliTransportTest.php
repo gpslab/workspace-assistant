@@ -154,6 +154,48 @@ final class GhCliTransportTest extends TestCase
     }
 
     /** @return iterable<string, array{string, string}> */
+    public static function paginatedListActions(): iterable
+    {
+        yield 'reviews' => ['reviews', 'pulls/7/reviews'];
+        yield 'review_comments' => ['review_comments', 'pulls/7/comments'];
+    }
+
+    #[DataProvider('paginatedListActions')]
+    public function testReviewsFlattenEveryPaginatedPage(string $action, string $endpoint): void
+    {
+        mkdir($this->root.'/bin', 0700, true);
+        $script = <<<'PHP'
+            #!/usr/bin/env php
+            <?php
+            file_put_contents((string) getenv('GH_TEST_ARGUMENTS'), implode("\n", array_slice($argv, 1)));
+            $pages = [
+                [['id' => 1, 'body' => 'First']],
+                [['id' => 2, 'body' => 'Second']],
+            ];
+            $paginated = in_array('--paginate', $argv, true) && in_array('--slurp', $argv, true);
+            echo json_encode($paginated ? $pages : $pages[0], JSON_THROW_ON_ERROR);
+            PHP;
+        file_put_contents($this->root.'/bin/gh', $script);
+        chmod($this->root.'/bin/gh', 0700);
+        $environment = [
+            'PATH' => $this->root.'/bin:'.(string) getenv('PATH'),
+            'GH_TOKEN' => 'coder-token',
+            'GH_CONFIG_DIR' => $this->root.'/gh-config',
+            'GH_TEST_ARGUMENTS' => $this->root.'/gh-arguments',
+        ];
+
+        $result = $this->transport()->call($action, 'acme/right', ['number' => 7], $environment, 30);
+
+        self::assertSame([
+            ['id' => 1, 'body' => 'First'],
+            ['id' => 2, 'body' => 'Second'],
+        ], $result);
+        $arguments = (string) file_get_contents($this->root.'/gh-arguments');
+        self::assertStringContainsString("--paginate\n--slurp\n", $arguments);
+        self::assertStringContainsString($endpoint.'?per_page=100', $arguments);
+    }
+
+    /** @return iterable<string, array{string, string}> */
     public static function paginatedObjectActions(): iterable
     {
         yield 'check_runs' => ['check_runs', 'check_runs'];

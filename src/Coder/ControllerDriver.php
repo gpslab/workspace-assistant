@@ -9,6 +9,7 @@ use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
 use GpsLab\WorkspaceAssistant\Coder\Publication\LifecycleController;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationRefused;
+use GpsLab\WorkspaceAssistant\Coder\Review\ReviewController;
 use GpsLab\WorkspaceAssistant\Env;
 use GpsLab\WorkspaceAssistant\Log;
 
@@ -53,6 +54,7 @@ final class ControllerDriver
         private readonly PublicationController $publication,
         private readonly LifecycleController $lifecycle,
         private readonly CiController $ci,
+        private readonly ReviewController $review,
         ?\Closure $clock = null,
     ) {
         $this->clock = $clock ?? time(...);
@@ -88,6 +90,7 @@ final class ControllerDriver
             $controllers['publication'],
             $controllers['lifecycle'],
             $controllers['ci'],
+            $controllers['review'],
         );
     }
 
@@ -161,7 +164,10 @@ final class ControllerDriver
             if ($this->lifecycle->poll($request) !== null) {
                 return;
             }
-            $this->ci->poll($request);
+            if ($this->ci->poll($request) !== null) {
+                return;
+            }
+            $this->review->poll($request);
 
             return;
         }

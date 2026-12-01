@@ -12,6 +12,9 @@ use GpsLab\WorkspaceAssistant\Coder\ControllerDriver;
 use GpsLab\WorkspaceAssistant\Coder\Publication\CleanupScheduler;
 use GpsLab\WorkspaceAssistant\Coder\Publication\LifecycleController;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationRefused;
+use GpsLab\WorkspaceAssistant\Coder\Review\Config as ReviewConfig;
+use GpsLab\WorkspaceAssistant\Coder\Review\ReviewController;
+use GpsLab\WorkspaceAssistant\Coder\Review\ReviewTrust;
 use GpsLab\WorkspaceAssistant\Coder\Routing;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Env;
@@ -33,6 +36,7 @@ final class ControllerDriverTest extends PublicationTestCase
             $publication,
             new LifecycleController($this->store, $this->clients, $publication, new CleanupScheduler($this->store, $this->root.'/managed', $this->worktreeRoot), fn (): int => $this->now),
             new CiController($this->store, $this->clients, $publication, new CheckClassifier(), new CiConfig(), fn (): int => $this->now),
+            new ReviewController($this->store, $this->clients, $publication, new ReviewTrust('human', 'reviewer', 'coder'), new ReviewConfig(), fn (): int => $this->now),
             fn (): int => $this->now,
         );
     }
@@ -242,6 +246,33 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertNotNull($job);
         $pr = $this->transport->pullRequests['acme/repo#'.$job['pull_request_number']];
         self::assertFalse($pr['draft'], 'The controller pass must poll CI and mark a green current head ready.');
+    }
+
+    public function testPollsReviewForAWaitingCiReviewJob(): void
+    {
+        $request = $this->job();
+        $driver = $this->driver();
+        $driver->poll();
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state']);
+        $number = $job['pull_request_number'];
+        self::assertIsInt($number);
+
+        // The pull request is ready and a trusted finding exists: the combined poll must run the review
+        // loop after lifecycle and CI, and request a fix run.
+        $this->now = 110;
+        $this->transport->pullRequests['acme/repo#'.$number]['draft'] = false;
+        $this->transport->reviews['acme/repo#'.$number] = [[
+            'id' => 42, 'user' => ['login' => 'reviewer'], 'body' => 'Fix this.', 'commit_id' => $request->head, 'state' => 'changes_requested',
+        ]];
+
+        $driver->poll();
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::RUNNING, $job['state'], 'The controller pass must poll review and request a fix run for a trusted finding.');
+        self::assertSame('finding', $job['fix_run_evidence']['kind'] ?? null);
     }
 
     public function testControllerTokenNeverPersistsInDiagnostics(): void

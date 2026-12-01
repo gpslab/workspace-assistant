@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Coder\Review;
 
+use GpsLab\WorkspaceAssistant\Coder\FixRunPrompt;
+use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 use GpsLab\WorkspaceAssistant\Coder\PublicationRequest;
 use GpsLab\WorkspaceAssistant\Coder\Store;
@@ -16,6 +18,11 @@ use GpsLab\WorkspaceAssistant\Coder\Store;
  * crash reconciliation, and bounds dispute rounds separately from reviewed commits. A rebuttal creates
  * no commit and does not advance the pull request automatically; re-review remains a manual author
  * action (reopen / mark ready / invoke the manual Assistant review).
+ *
+ * The polling pass collects trusted findings from a ready pull request and drives a bounded, idempotent
+ * coder fix run for the accepted findings, mirroring the CI pass. A rebuttal requires engine judgement
+ * and stays on the engine-mediated path (`respond()` / `dispute()`), never an autonomous controller
+ * verdict.
  */
 final readonly class ReviewController
 {
@@ -25,6 +32,7 @@ final readonly class ReviewController
     /** @param \Closure():int|null $clock */
     public function __construct(
         private Store $store,
+        private IdentityRouter $clients,
         private PublicationController $publication,
         private ReviewTrust $trust,
         private Config $config,
@@ -68,6 +76,218 @@ final readonly class ReviewController
         if ($error !== null) {
             throw new \InvalidArgumentException($error);
         }
+    }
+
+    /**
+     * Poll the trusted review loop for one `waiting_ci_review` job. A ready (non-draft) pull request is
+     * read for its reviews and inline review comments, trusted authors are mapped into immutable
+     * findings, and the active, not-yet-processed findings drive a single bounded coder fix run exactly
+     * like the CI regression path. Already-processed findings are skipped and the processed-event keys
+     * survive restarts, so a repeated poll cannot duplicate a fix run.
+     */
+    public function poll(PublicationRequest $request): ?string
+    {
+        $job = $this->store->job($request->jobId);
+        if ($job === null) {
+            throw new \RuntimeException('The coder review job disappeared.');
+        }
+        if (in_array($job['state'], [Store::DONE, Store::CANCELLED], true)) {
+            return $job['state'];
+        }
+        if ($job['state'] !== Store::WAITING_CI_REVIEW) {
+            return null;
+        }
+        $repository = (string) $job['repository'];
+        $number = $job['pull_request_number'];
+        if (!is_int($number)) {
+            throw new \RuntimeException('A standalone review job requires a pull request.');
+        }
+        $pr = $this->clients->polling()->pullRequest($repository, $number);
+        if ($pr === null) {
+            throw new \RuntimeException('The coder pull request disappeared before trusted review.');
+        }
+        if (($pr['draft'] ?? true) === true) {
+            return null; // A draft pull request cannot have been reviewed yet.
+        }
+        $head = self::sha($pr['head']['sha'] ?? null);
+        if ($head === null) {
+            throw new \RuntimeException('The coder pull request has no resolvable head SHA.');
+        }
+
+        $findings = $this->collectFindings($repository, $number, $head);
+        if ($findings !== []) {
+            $this->collect($request->jobId, $head, $findings);
+        }
+
+        return $this->requestFixes($request, $repository, $head);
+    }
+
+    /**
+     * @return list<Finding> trusted findings of the ready pull request, in source order
+     */
+    private function collectFindings(string $repository, int $number, string $head): array
+    {
+        $findings = [];
+        foreach ($this->clients->polling()->reviews($repository, $number) as $review) {
+            $finding = $this->findingFromReview($review, $head);
+            if ($finding !== null) {
+                $findings[] = $finding;
+            }
+        }
+        foreach ($this->clients->polling()->reviewComments($repository, $number) as $comment) {
+            $finding = $this->findingFromReviewComment($comment, $head);
+            if ($finding !== null) {
+                $findings[] = $finding;
+            }
+        }
+
+        return $findings;
+    }
+
+    /** @param array<string, mixed> $review */
+    private function findingFromReview(array $review, string $head): ?Finding
+    {
+        // Only a review that requests changes is an actionable finding; an approval or a generic
+        // commented review carries no fix demand (its specifics live in the inline review comments).
+        $state = $review['state'] ?? null;
+        if (!is_string($state) || strtolower($state) !== 'changes_requested') {
+            return null;
+        }
+        $id = self::numericId($review['id'] ?? null);
+        $author = self::login($review['user']['login'] ?? null);
+        $commitId = self::sha($review['commit_id'] ?? null);
+        $body = self::text($review['body'] ?? null);
+        if ($id === null || $author === null || $commitId === null || $body === null || !$this->isTrustedAuthor($author)) {
+            return null;
+        }
+
+        return Finding::fromGitHub(Finding::SOURCE_REVIEW, $id, $author, $body, null, null, $commitId, $commitId, $head);
+    }
+
+    /** @param array<string, mixed> $comment */
+    private function findingFromReviewComment(array $comment, string $head): ?Finding
+    {
+        $id = self::numericId($comment['id'] ?? null);
+        $author = self::login($comment['user']['login'] ?? null);
+        $commitId = self::sha($comment['commit_id'] ?? null);
+        $body = self::text($comment['body'] ?? null);
+        if ($id === null || $author === null || $commitId === null || $body === null || !$this->isTrustedAuthor($author)) {
+            return null;
+        }
+        $originalCommitId = self::sha($comment['original_commit_id'] ?? null) ?? $commitId;
+        $path = self::text($comment['path'] ?? null);
+        $line = self::line($comment);
+
+        return Finding::fromGitHub(Finding::SOURCE_REVIEW_COMMENT, $id, $author, $body, $path, $line, $commitId, $originalCommitId, $head);
+    }
+
+    /** A trusted finding comes from the cold reviewer or an explicitly allowlisted trusted human. */
+    private function isTrustedAuthor(string $author): bool
+    {
+        if ($this->trust->isTrustedHuman($author)) {
+            return true;
+        }
+
+        return $this->trust->machineFindingError($author) === null;
+    }
+
+    /** Request one fix run for the active, not-yet-processed findings, mirroring the CI regression path. */
+    private function requestFixes(PublicationRequest $request, string $repository, string $head): ?string
+    {
+        $processed = array_fill_keys($this->store->processedEventKeys($request->jobId), true);
+        $ids = [];
+        foreach ($this->store->activeFindings($request->jobId, $head) as $finding) {
+            if (!isset($processed[self::eventKey($request, $head, $finding->id)])) {
+                $ids[] = $finding->id;
+            }
+        }
+        if ($ids === []) {
+            return null;
+        }
+        // Request first: when the row does not change (lease mismatch or cancellation) the findings
+        // must not be consumed, so a later poll on this head can still start the fix run.
+        if (!$this->store->requestFixRun(
+            $request->jobId,
+            $request->workerId,
+            $this->controllerToken($request),
+            $head,
+            ['kind' => FixRunPrompt::KIND_FINDING, 'finding_ids' => $ids],
+            $this->reviewDiagnostics($request, $head, $ids),
+            'Coder review: accepted findings',
+            ($this->clock)(),
+        )) {
+            return null;
+        }
+        foreach ($ids as $id) {
+            $this->store->recordProcessedEvent($repository, self::eventKey($request, $head, $id), $request->jobId, ($this->clock)());
+        }
+
+        return Store::RUNNING;
+    }
+
+    /** The controller's own lease token, read directly from storage; the worker never receives it. */
+    private function controllerToken(PublicationRequest $request): string
+    {
+        return $this->store->controllerLease($request->jobId, $request->workerId)['token']
+            ?? throw new \RuntimeException('The coder job is not owned by the controller.');
+    }
+
+    /** @param list<string> $findingIds
+     * @return array<string, mixed>
+     */
+    private function reviewDiagnostics(PublicationRequest $request, string $head, array $findingIds): array
+    {
+        $job = $this->store->job($request->jobId) ?? throw new \RuntimeException('The coder review job disappeared.');
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['review'] = [
+            'classification' => 'accepted_findings',
+            'head' => $head,
+            'finding_ids' => $findingIds,
+            'at' => ($this->clock)(),
+        ];
+
+        return $diagnostics;
+    }
+
+    private static function eventKey(PublicationRequest $request, string $head, string $findingId): string
+    {
+        return 'review:finding:'.$request->jobId.':'.$head.':'.$findingId;
+    }
+
+    private static function numericId(mixed $value): ?string
+    {
+        return (is_int($value) || (is_string($value) && ctype_digit($value))) ? (string) $value : null;
+    }
+
+    private static function login(mixed $value): ?string
+    {
+        return is_string($value) && trim($value) !== '' ? trim($value) : null;
+    }
+
+    private static function text(mixed $value): ?string
+    {
+        return is_string($value) && trim($value) !== '' ? trim($value) : null;
+    }
+
+    private static function sha(mixed $value): ?string
+    {
+        return is_string($value) && preg_match('/^[0-9a-f]{40}$/', strtolower($value)) === 1 ? strtolower($value) : null;
+    }
+
+    /** @param array<string, mixed> $comment */
+    private static function line(array $comment): ?int
+    {
+        foreach (['line', 'original_line', 'position'] as $key) {
+            $value = $comment[$key] ?? null;
+            if (is_int($value) && $value > 0) {
+                return $value;
+            }
+            if (is_string($value) && ctype_digit($value) && (int) $value > 0) {
+                return (int) $value;
+            }
+        }
+
+        return null;
     }
 
     /** A response may only answer a trusted finding that is still active for the request head. */

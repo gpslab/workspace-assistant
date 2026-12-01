@@ -34,6 +34,8 @@ final readonly class GhCliTransport implements GithubTransport
             'find_pr' => ['gh', 'api', "repos/{$repo}/pulls?state=all&head=".rawurlencode(explode('/', $repo)[0].':'.$branch).'&per_page=100'],
             'pr' => ['gh', 'api', "repos/{$repo}/pulls/{$number}"],
             'comments' => ['gh', 'api', '--paginate', '--slurp', "repos/{$repo}/issues/{$number}/comments?per_page=100"],
+            'reviews' => ['gh', 'api', '--paginate', '--slurp', "repos/{$repo}/pulls/{$number}/reviews?per_page=100"],
+            'review_comments' => ['gh', 'api', '--paginate', '--slurp', "repos/{$repo}/pulls/{$number}/comments?per_page=100"],
             'delete_branch' => ['git', 'push', '--force-with-lease=refs/heads/'.$branch.':'.(string) $parameters['head'], '--delete', $url, 'refs/heads/'.$branch],
             'create_pr' => ['gh', 'api', '-X', 'POST', "repos/{$repo}/pulls", '-f', 'title='.(string) $parameters['title'], '-f', 'body='.(string) $parameters['body'], '-f', 'head='.$branch, '-f', 'base='.(string) $parameters['base'], '-F', 'draft=true'],
             'update_pr' => ['gh', 'api', '-X', 'PATCH', "repos/{$repo}/pulls/{$number}", '-f', 'title='.(string) $parameters['title'], '-f', 'body='.(string) $parameters['body']],
@@ -94,7 +96,7 @@ final readonly class GhCliTransport implements GithubTransport
             throw new \RuntimeException('GitHub '.$action.' returned an invalid JSON response.');
         }
 
-        if (in_array($action, ['comments', 'check_runs', 'workflow_runs', 'check_annotations'], true)) {
+        if (in_array($action, ['comments', 'reviews', 'review_comments', 'check_runs', 'workflow_runs', 'check_annotations'], true)) {
             return $this->flattenPages($decoded, $action);
         }
 

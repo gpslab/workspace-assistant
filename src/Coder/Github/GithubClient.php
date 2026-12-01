@@ -26,6 +26,12 @@ interface GithubClient
     /** @return list<array<string, mixed>> */
     public function comments(string $repository, int $issueNumber): array;
 
+    /** @return list<array<string, mixed>> every page of pull request reviews */
+    public function reviews(string $repository, int $pullRequestNumber): array;
+
+    /** @return list<array<string, mixed>> every page of pull request review comments (inline) */
+    public function reviewComments(string $repository, int $pullRequestNumber): array;
+
     public function push(string $repository, string $branch, string $worktree, string $expectedHead): void;
 
     public function deleteBranch(string $repository, string $branch, string $expectedHead): void;
