@@ -1174,6 +1174,62 @@ final class WorkerTest extends TestCase
         self::assertStringContainsString('regression', $resetNew['prompt']);
     }
 
+    public function testResumedFixRunKeepsTheFirstAttemptHeadAndDoesNotReRunTheEngine(): void
+    {
+        // Original run publishes a PR and establishes controller ownership.
+        $worker = $this->worker();
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController()->publish($request, 'Title', 'Body');
+        $this->setChecks('example/repo', $request->head, [self::checkRun(100, 'failure')], [self::workflowRun(10, 500, 'failure')]);
+        self::assertSame(Store::RUNNING, $this->ciController()->poll($request));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertTrue($job['fix_run_requested']);
+        $generation = $job['fix_run_base_generation'];
+
+        // The first fix-run attempt runs the engine, commits its fix, then crashes before publishing. Its
+        // committed head and completion markers are the state a fresh worker must honour on resume.
+        $baseHead = $job['diagnostics']['base_head'];
+        self::assertIsString($baseHead);
+        $worktree = new Worktree($this->repository, $this->worktreeDir, self::AUTHOR_NAME, self::AUTHOR_EMAIL);
+        $prepared = $worktree->prepare($id, $baseHead);
+        file_put_contents($prepared['path'].'/fix.txt', "fix\n");
+        $commit = $worktree->commit($prepared['path'], $id);
+        self::assertTrue($commit['committed']);
+        $fixHead = $commit['head'];
+
+        $lease = $this->store->assignFixRun($first->workerId, 300, time());
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->updateContext(
+            $id,
+            $first->workerId,
+            $lease['lease_token'],
+            currentHead: $fixHead,
+            sessionId: 'coder-session-1',
+            diagnostics: [
+                'prompt' => 'Fix', 'base_head' => $baseHead, 'branch' => Worktree::branch($id),
+                'engine_complete' => true, 'local_commit' => $commit, 'fix_run_reset' => $generation,
+            ],
+            now: time() + 1,
+            branch: Worktree::branch($id),
+        ));
+
+        // A fresh worker resumes after the lease expires: the engine must not re-run, and the head must
+        // stay the one committed by the first attempt.
+        $resumed = $this->worker(clock: static fn (): int => time() + 400)->runNext();
+
+        self::assertNotNull($resumed);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $resumed->status, (string) ($resumed->details['error'] ?? ''));
+        self::assertSame($fixHead, $resumed->head, 'The resume must keep the first attempt head, not re-run the engine.');
+        $sessions = file($this->logDir.'/sessions.log', FILE_IGNORE_NEW_LINES) ?: [];
+        self::assertCount(1, $sessions, 'The engine ran once (the original run); the resumed fix run must not run it again.');
+    }
+
     private function startWorker(string $mode = 'write'): int
     {
         $pid = pcntl_fork();
