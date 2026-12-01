@@ -43,6 +43,7 @@ wires the secret guard and the PM gate — such a change carries `module:engine-
 | `module:config`         | `Config.php`, `Env.php`, `Installer.php`, `InstallerServices.php`, `.env.dist`, `bin/install.php`, `bin/env.sh`, `resources/deploy/*` |
 | `module:database`       | `Database.php`, the `state/` SQLite schema (sessions, queue, key-value state)                            |
 | `module:memory`         | `src/Memory/*`                                                                                          |
+| `module:tooling`        | Dev tooling outside the shipped bot: `composer.json`, `composer.lock`, `phpstan.dist.neon`, `phpunit.xml.dist`, `.php-cs-fixer.dist.php`, coverage scripts |
 
 ### Aspect
 
@@ -59,6 +60,7 @@ These carry a type or an aspect as their area instead of a `module:*`:
 - `docs/`, the root docs (`README.md`, `AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md`, `INSTALL.md`,
   `TASKS.md`, `EPICS.md`, `PROMPTS.md`) and `.claude-docs/*` — the `documentation` type is their area.
 - `src/Locale.php`, `resources/locales/*.json` — the `i18n` aspect is their area (there is no `module:i18n`).
+- `.github/workflows/*` — the `maintainer-only` label is their area (no `module:*`).
 
 ### Machine labels (do not set by hand)
 
