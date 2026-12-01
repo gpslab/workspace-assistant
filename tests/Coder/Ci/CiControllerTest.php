@@ -95,6 +95,19 @@ final class CiControllerTest extends PublicationTestCase
         self::assertSame('coder', $ready[0]['actor']);
     }
 
+    public function testPollMarksReadyWellPastWorkerAndControllerLeaseExpiry(): void
+    {
+        $request = $this->publishedJob();
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'success')], [self::workflowRun(10, 500, 'success')]);
+        // Both the worker lease and the controller lease have long expired; the controller reclaims its
+        // own lease before the readiness gate, so CI polling still advances the pull request.
+        $this->now = 10_000;
+
+        self::assertNull($this->ci()->poll($request));
+        self::assertFalse($this->transport->pullRequests['acme/repo#70']['draft']);
+        self::assertCount(1, $this->transport->writes('ready'));
+    }
+
     public function testNewHeadPreventsReuseOfOldGreenChecks(): void
     {
         $request = $this->publishedJob();

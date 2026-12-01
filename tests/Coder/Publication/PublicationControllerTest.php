@@ -97,25 +97,12 @@ final class PublicationControllerTest extends PublicationTestCase
         self::assertFalse($this->transport->pullRequests['acme/repo#70']['draft']);
     }
 
-    public function testExpiredControllerLeaseRejectsAllWrites(): void
+    public function testPublicationSucceedsWellPastWorkerAndControllerLeaseExpiry(): void
     {
         $request = $this->job();
-        $this->now = 500;
-
-        try {
-            $this->controller()->publish($request, 'Title', 'Body');
-            self::fail('An expired controller lease must fail closed.');
-        } catch (\RuntimeException $e) {
-            self::assertStringContainsString('lease', $e->getMessage());
-        }
-        self::assertSame([], $this->transport->writes());
-    }
-
-    public function testPublicationSucceedsUnderControllerLeaseAfterWorkerLeaseExpiry(): void
-    {
-        $request = $this->job();
-        // The worker lease (assigned at 100 for 300 s) has expired, but the controller lease is valid.
-        $this->now = 401;
+        // Both the worker lease (assigned at 100 for 300 s) and the controller lease (established at 103
+        // for 300 s) have long expired; the controller reclaims its own lease before every gated write.
+        $this->now = 10_000;
         $controller = $this->controller();
 
         $published = $controller->publish($request, 'Title', 'Body');
@@ -132,6 +119,8 @@ final class PublicationControllerTest extends PublicationTestCase
             [PublicationController::IN_PROGRESS, PublicationController::DO_IT],
             array_map(static fn (array $call): string => (string) $call['parameters']['label'], $this->transport->writes('add_label')),
         );
+        // The controller reclaimed and extended its own lease; the unguessable token never rotates.
+        self::assertSame(10_300, $this->store->controllerLease($request->jobId, 1)['expires_at'] ?? null);
     }
 
     public function testCancellationAfterLocalCompletionRejectsAllWrites(): void

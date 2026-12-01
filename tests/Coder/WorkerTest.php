@@ -907,6 +907,15 @@ final class WorkerTest extends TestCase
         self::assertSame($workerId, $job['worker_id'] ?? null);
         self::assertSame($controller['token'], $this->store->controllerLease($id, $workerId)['token'] ?? null, 'The controller token stays stable.');
         self::assertSame($id, $this->store->worker($workerId)['active_job_id'] ?? null, 'The controller-owned job keeps its worker slot.');
+
+        // A gated controller write still passes at the advanced clock once the controller reclaims its lease.
+        self::assertTrue($this->store->renewControllerLease($id, $workerId, $controller['token'], 300, time() + 400));
+        $head = $this->store->job($id)['current_head'] ?? null;
+        self::assertIsString($head);
+        self::assertSame(
+            Store::WAITING_CI_REVIEW,
+            $this->store->assertPublicationLease($id, $workerId, $controller['token'], $head, time() + 400)['state'] ?? null,
+        );
     }
 
     public function testAwaitingActionPublicationRequestIsNotRequeuedAfterWorkerLeaseExpiry(): void
@@ -924,6 +933,15 @@ final class WorkerTest extends TestCase
         $job = $this->store->job($id);
         self::assertSame(Store::AWAITING_ACTION, $job['state'] ?? null, 'A local publication request must not be requeued.');
         self::assertSame($controller['token'], $this->store->controllerLease($id, $workerId)['token'] ?? null, 'The controller token stays stable.');
+
+        // A gated controller write still passes at the advanced clock once the controller reclaims its lease.
+        self::assertTrue($this->store->renewControllerLease($id, $workerId, $controller['token'], 300, time() + 400));
+        $head = $this->store->job($id)['current_head'] ?? null;
+        self::assertIsString($head);
+        self::assertSame(
+            Store::AWAITING_ACTION,
+            $this->store->assertPublicationLease($id, $workerId, $controller['token'], $head, time() + 400)['state'] ?? null,
+        );
     }
 
     public function testJobWithoutPublicationRequestIsStillReconciledAndRequeuedAfterLeaseExpiry(): void
