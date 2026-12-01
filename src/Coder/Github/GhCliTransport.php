@@ -10,6 +10,9 @@ use GpsLab\WorkspaceAssistant\Coder\Process;
 /** argv-only gh/git transport. Identity is supplied to each child, never through putenv(). */
 final readonly class GhCliTransport implements GithubTransport
 {
+    /** The CI actions whose HTTP refusals carry a typed {@see GithubHttpException}. */
+    private const array CI_ACTIONS = ['check_runs', 'workflow_runs', 'workflow_run', 'check_annotations', 'rerun_failed_jobs'];
+
     public function __construct(private string $workingDirectory = '.')
     {
     }
@@ -58,11 +61,15 @@ final readonly class GhCliTransport implements GithubTransport
             if (in_array($action, ['branch', 'pr'], true) && str_contains($combined, 'HTTP 404')) {
                 return [];
             }
-            $status = self::httpStatus($combined);
-            if ($status !== null) {
-                throw new GithubHttpException($status, self::endpoint($action, $repository, $parameters), self::runId($parameters), 'GitHub '.$action.' failed with HTTP '.$status.'.');
+            if (in_array($action, self::CI_ACTIONS, true)) {
+                // Only the CI reads/writes carry a typed HTTP refusal; match the status on stderr
+                // only, so an unrelated stdout token never turns a generic failure into a 403.
+                $status = self::httpStatus($result['stderr']);
+                if ($status !== null) {
+                    throw new GithubHttpException($status, self::endpoint($action, $repository, $parameters), self::runId($parameters), 'GitHub '.$action.' failed with HTTP '.$status.'.');
+                }
             }
-            throw new \RuntimeException('GitHub '.$action.' failed: '.trim($combined));
+            throw new \RuntimeException('GitHub '.$action.' failed: '.trim($result['stderr']."\n".$result['stdout']));
         }
         if (in_array($action, ['push', 'ready', 'delete_branch', 'add_label', 'remove_label', 'rerun_failed_jobs'], true)) {
             return [];

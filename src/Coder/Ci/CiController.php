@@ -116,7 +116,9 @@ final readonly class CiController
             return $this->waitFor($request, $repository, $head, $base, $headChecks === [] ? [] : $pending);
         }
         if (!$this->isReady($headChecks)) {
-            return null;
+            // Every check completed green but none is `success` (all neutral/skipped): no rerun can
+            // change that, so fail closed to a human instead of waiting forever.
+            return $this->awaitingAction($request, $head, $base, 'no_success', null, null);
         }
 
         return $this->markReadyIfCurrent($request, $repository, $head);
@@ -223,11 +225,15 @@ final readonly class CiController
     {
         $check = $regressions[0]['check'];
         $eventKey = self::eventKey($request, $head, self::EVENT_REGRESSION, (string) $check->id);
-        if (!$this->store->recordProcessedEvent($repository, $eventKey, $request->jobId, ($this->clock)())) {
+        // Transition first: when the row does not change (lease mismatch or cancellation) the
+        // regression must not be consumed, so a later poll on this head can still start the fix run.
+        $state = $this->transition($request, Store::RUNNING, $head, $base, 'regression', $check, null, 'Coder CI: regression');
+        if ($state === null) {
             return null;
         }
+        $this->store->recordProcessedEvent($repository, $eventKey, $request->jobId, ($this->clock)());
 
-        return $this->transition($request, Store::RUNNING, $head, $base, 'regression', $check, null, 'Coder CI: regression');
+        return $state;
     }
 
     /**
@@ -284,6 +290,11 @@ final readonly class CiController
             $this->clients->forAction(IdentityRouter::CI_RERUN)->rerunFailedJobs($repository, $runId);
         } catch (\Throwable $e) {
             $this->store->markPublicationUncertain($repository, $key, ($this->clock)());
+            if ($e instanceof GithubHttpException) {
+                // A refused rerun (in particular 403) must reach poll() -> forbidden(), not become a
+                // plain uncertain RuntimeException without the HTTP evidence.
+                throw $e;
+            }
             throw new \RuntimeException('Coder CI rerun outcome is uncertain; GitHub reconciliation is required before retry.', 0, $e);
         }
         $this->store->confirmPublication($repository, $key, ['run_id' => $runId], ($this->clock)());
@@ -314,9 +325,11 @@ final readonly class CiController
             'evidence' => ['status' => $e->status, 'endpoint' => $e->endpoint, 'run_id' => $e->runId],
             'at' => ($this->clock)(),
         ];
-        $this->store->transitionWaitingCi(
+        if (!$this->store->transitionWaitingCi(
             $request->jobId, Store::AWAITING_ACTION, $request->workerId, $request->leaseToken, $diagnostics, $e->getMessage(), ($this->clock)(),
-        );
+        )) {
+            return null;
+        }
 
         return Store::AWAITING_ACTION;
     }
@@ -330,11 +343,13 @@ final readonly class CiController
         ?Check $check,
         ?BaseCheck $baseCheck,
         array $pending = [],
-    ): string {
+    ): ?string {
         $diagnostics = $this->ciDiagnostics($request, $head, $base, $classification, $check, $baseCheck, $pending);
-        $this->store->transitionWaitingCi(
+        if (!$this->store->transitionWaitingCi(
             $request->jobId, Store::AWAITING_ACTION, $request->workerId, $request->leaseToken, $diagnostics, 'Coder CI: '.$classification, ($this->clock)(),
-        );
+        )) {
+            return null;
+        }
 
         return Store::AWAITING_ACTION;
     }
@@ -348,11 +363,13 @@ final readonly class CiController
         ?Check $check,
         ?BaseCheck $baseCheck,
         string $lastError,
-    ): string {
+    ): ?string {
         $diagnostics = $this->ciDiagnostics($request, $head, $base, $classification, $check, $baseCheck);
-        $this->store->transitionWaitingCi(
+        if (!$this->store->transitionWaitingCi(
             $request->jobId, $state, $request->workerId, $request->leaseToken, $diagnostics, $lastError, ($this->clock)(),
-        );
+        )) {
+            return null;
+        }
 
         return $state;
     }
