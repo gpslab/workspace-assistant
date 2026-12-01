@@ -180,8 +180,10 @@ final class PublicationController
 
     /**
      * Publish one coder response to a trusted finding, referencing the immutable finding id. The marker
-     * and idempotency key carry the finding id, not a message hash, so a response is reconciled and
-     * deduplicated by the finding it answers. A rebuttal response advances no state and creates no commit.
+     * and idempotency key carry the finding id and the head, not a message hash, so a response is
+     * reconciled and deduplicated by the finding it answers on the head it answers; the same finding
+     * answered again on a later head is a distinct comment. A rebuttal response advances no state and
+     * creates no commit.
      *
      * @return array<string, mixed>
      */
@@ -195,7 +197,7 @@ final class PublicationController
         }
         $issue = $this->issue($request);
         $key = $this->prefix($request).':finding-response:'.$findingId.':'.$kind;
-        $marker = '<!-- openronin:finding-response:'.$findingId.':'.$kind.' -->';
+        $marker = '<!-- openronin:finding-response:'.$findingId.':'.$kind.':'.$request->head.' -->';
         $body = self::BOT_MARKER."\n".$marker."\n".$message;
         $coderLogin = $this->clients->coder->selfLogin();
 

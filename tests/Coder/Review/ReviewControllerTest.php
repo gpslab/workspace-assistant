@@ -48,6 +48,27 @@ final class ReviewControllerTest extends PublicationTestCase
         return $finding;
     }
 
+    /** Commit a further change on the job's branch and return the same job at its new head. */
+    private function advanceHead(PublicationRequest $request): PublicationRequest
+    {
+        $file = $request->worktree.'/src/second.txt';
+        if (!is_dir(dirname($file))) {
+            mkdir(dirname($file), 0700, true);
+        }
+        file_put_contents($file, "second change\n");
+        $this->git($request->worktree, ['add', '-A']);
+        $this->git($request->worktree, ['commit', '-q', '-m', 'Second change']);
+        $head = $this->git($request->worktree, ['rev-parse', 'HEAD']);
+        self::assertTrue($this->store->updateContext(
+            $request->jobId, $request->workerId, $request->leaseToken, $head, null, null, null, null, null, now: $this->now, branch: $request->branch,
+        ));
+
+        return new PublicationRequest(
+            $request->jobId, $request->runId, $request->branch, $request->worktree, $head,
+            $request->sessionId, $request->workerId, $request->leaseToken, $request->leaseGeneration,
+        );
+    }
+
     public function testFixResponsePublishesACoderActorImmutableIdComment(): void
     {
         $request = $this->job();
@@ -96,6 +117,50 @@ final class ReviewControllerTest extends PublicationTestCase
         self::assertSame(1, $this->store->publicationCount('acme/repo', 'coder-publication:'.$request->jobId.':'));
     }
 
+    public function testTheSameFindingAnsweredOnTwoHeadsPublishesBothComments(): void
+    {
+        $request = $this->job();
+        $controller = $this->reviewController();
+        $findingA = $this->collectedFinding($request);
+        $controller->respond($request, $findingA, 'fix', 'Fixed at head A.', ['commit' => $request->head, 'verification' => ['exit' => 0]]);
+
+        // The same finding rediscovered on a later head must answer that head with a second comment, not
+        // reconcile to the first head's comment through a head-less marker.
+        $second = $this->advanceHead($request);
+        $findingB = $this->collectedFinding($second);
+        $controller->respond($second, $findingB, 'fix', 'Fixed at head B.', ['commit' => $second->head, 'verification' => ['exit' => 0]]);
+
+        $comments = $this->transport->comments['acme/repo#7'] ?? [];
+        self::assertCount(2, $comments);
+        self::assertStringContainsString(':fix:'.$request->head.' -->', $comments[0]['body']);
+        self::assertStringContainsString(':fix:'.$second->head.' -->', $comments[1]['body']);
+    }
+
+    public function testAFailedResponseLeavesTheStoredResponseUncertainAndRetryConfirmsIt(): void
+    {
+        $request = $this->job();
+        $finding = $this->collectedFinding($request);
+        $this->transport->crashAfter = 'comment';
+        try {
+            $this->reviewController()->respond($request, $finding, 'fix', 'Fixed.', ['commit' => $request->head, 'verification' => ['exit' => 0]]);
+            self::fail('The injected crash must surface as an uncertain outcome.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('uncertain', $e->getMessage());
+        }
+
+        $response = $this->store->findingResponse('acme/repo', $finding->id, 'fix', $request->head);
+        self::assertNotNull($response);
+        self::assertSame('uncertain', $response['state']);
+
+        // The retry reconciles the already-posted comment and confirms the durable response.
+        $this->reviewController()->respond($request, $finding, 'fix', 'Fixed.', ['commit' => $request->head, 'verification' => ['exit' => 0]]);
+
+        $confirmed = $this->store->findingResponse('acme/repo', $finding->id, 'fix', $request->head);
+        self::assertNotNull($confirmed);
+        self::assertSame('confirmed', $confirmed['state']);
+        self::assertCount(1, $this->transport->comments['acme/repo#7'] ?? []);
+    }
+
     public function testAFixAfterARebuttalOnTheSameFindingPublishesBothResponses(): void
     {
         $request = $this->job();
@@ -108,8 +173,8 @@ final class ReviewControllerTest extends PublicationTestCase
 
         $comments = $this->transport->comments['acme/repo#7'] ?? [];
         self::assertCount(2, $comments);
-        self::assertStringContainsString(':rebuttal -->', $comments[0]['body']);
-        self::assertStringContainsString(':fix -->', $comments[1]['body']);
+        self::assertStringContainsString(':rebuttal:'.$request->head.' -->', $comments[0]['body']);
+        self::assertStringContainsString(':fix:'.$request->head.' -->', $comments[1]['body']);
     }
 
     public function testAFixRejectsACommitWithoutVerificationEvidence(): void
@@ -150,7 +215,7 @@ final class ReviewControllerTest extends PublicationTestCase
         // An attacker pre-posts the predictable marker; it must not suppress the coder's real response.
         /** @var list<array<string, mixed>> $forged */
         $forged = [
-            ['id' => 999, 'body' => "forged\n<!-- openronin:finding-response:review:42:fix -->", 'user' => ['login' => 'attacker']],
+            ['id' => 999, 'body' => "forged\n<!-- openronin:finding-response:review:42:fix:{$request->head} -->", 'user' => ['login' => 'attacker']],
         ];
         $this->transport->comments['acme/repo#7'] = $forged;
 

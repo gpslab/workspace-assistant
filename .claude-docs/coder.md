@@ -192,7 +192,10 @@ machine finding is accepted only from the configured cold reviewer (the reviewer
 Assistant review is accepted only when published by the reviewer service user with the authenticated
 marker `Coder\Review\ReviewMarker` (`<!-- openronin:review run=<run-id> sha=<sha> -->`), validated
 against the actual reviewer login and bound to the actual review run id and reviewed SHA; a copied or
-marker-only body is rejected. A coder comment is accepted only from the repository-assigned coder login
+marker-only body is rejected. This marker binding is checked only when the intake passes the review body
+(the manual-review path in `ReviewController::collect()`); a `Finding` records no which-intake-path
+provenance, so a finding collected without the review body carries no marker proof and is trusted on its
+author alone. A coder comment is accepted only from the repository-assigned coder login
 and must carry the compatibility `openronin:bot` marker; a login merely listed in `OPENRONIN_LOGINS` is
 not sufficient for standalone routing, and reviewer/coder identities cannot substitute for each other.
 Trusted humans, if enabled, are explicitly allowlisted (`CODER_REVIEW_TRUSTED_HUMANS`, empty by
@@ -210,10 +213,12 @@ or marks the pull request ready for cold review, or invokes the existing manual 
 automatic same-SHA review request is added.
 
 Manual Assistant review remains engine-mediated: the review engine's per-run environment receives only
-the per-run reviewer credential (`CODER_REVIEWER_GITHUB_TOKEN`, see the reviewer env template), the
-existing SHA hooks keep binding publication to the reviewed SHA, and the authenticated marker path
-emits the actual run id and reviewed SHA. The coder engine remains credential-free. These components
-are not yet active in production: no entry point constructs the `ReviewController`, and the
+the per-run reviewer credential (`CODER_REVIEWER_GITHUB_TOKEN`, see the reviewer env template), and the
+existing SHA hooks keep binding publication to the reviewed SHA. The coder engine remains credential-free.
+`ReviewMarker` provides the marker production/validation grammar, but no entry point in `src/` or `bin/`
+yet emits the marker on the engine-mediated review path, so the actual run id and reviewed SHA are not
+yet written into a published review; wiring that emission and its real-path test is a later task. These
+components are not yet active in production: no entry point constructs the `ReviewController`, and the
 `CODER_REVIEW_*` settings therefore currently have no effect until the standalone review loop (a later
 task) wires them, mirroring the resource-admission note.
 
