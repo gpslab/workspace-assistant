@@ -1006,6 +1006,100 @@ final class WorkerTest extends TestCase
         self::assertSame(LocalResult::PUBLICATION_REQUESTED, $result->status);
     }
 
+    public function testControllerRequestedFixRunProducesNewHeadPublicationAndEvidencePromptAfterLeaseExpiry(): void
+    {
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+        $this->setChecks('example/repo', $request->head, [self::checkRun(100, 'failure')], [self::workflowRun(10, 500, 'failure')]);
+        self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
+        self::assertTrue($this->store->job($id)['fix_run_requested'] ?? false);
+
+        // Advance well past the original worker lease: the fix run must still be re-leased and executed.
+        $now += 400;
+        $second = $worker->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
+        self::assertNotSame($first->head, $second->head, 'The fix run must produce a new head.');
+        self::assertNotNull($second->publicationRequest());
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state'], 'The job returns to controller ownership after the fix run.');
+        self::assertFalse($job['fix_run_requested'], 'The fix-run request is consumed by the new publication request.');
+        self::assertNotNull($this->store->controllerLease($id, $second->workerId), 'A fresh controller lease is established.');
+
+        $sessions = file($this->logDir.'/sessions.log', FILE_IGNORE_NEW_LINES) ?: [];
+        self::assertCount(2, $sessions);
+        $fixSession = json_decode($sessions[1], true, 512, JSON_THROW_ON_ERROR);
+        self::assertSame('coder-session-1', $fixSession['session_id'], 'The fix run reuses the same session.');
+        self::assertStringContainsString('regression', $fixSession['prompt'], 'The fix-run prompt is built from the stored CI evidence.');
+        self::assertStringNotContainsString('Implement the fixture', $fixSession['prompt'], 'The fix run must not reuse the original prompt.');
+    }
+
+    public function testFixRunRerunsTargetedAndFullChecksOnTheNewHead(): void
+    {
+        putenv('CODER_TEST_CHECK_LOG='.$this->logDir.'/checks.log');
+        $this->writeComposerScripts(named: true);
+        $this->git($this->repository, ['add', 'composer.json']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Record fixture check order']);
+        $worker = $this->worker();
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController()->publish($request, 'Title', 'Body');
+        $this->setChecks('example/repo', $request->head, [self::checkRun(100, 'failure')], [self::workflowRun(10, 500, 'failure')]);
+        self::assertSame(Store::RUNNING, $this->ciController()->poll($request));
+
+        $second = $worker->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
+        self::assertSame(
+            ['test', 'engine_done', 'cs:check', 'stan', 'test', 'test', 'engine_done', 'cs:check', 'stan', 'test'],
+            file($this->logDir.'/checks.log', FILE_IGNORE_NEW_LINES),
+            'The targeted and full checks must run again on the new head, not be reused from the previous run.',
+        );
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertCount(3, $job['diagnostics']['checks']['full'] ?? [], 'The fix run records a fresh full check report.');
+    }
+
+    public function testFixRunDoesNotResetRetryAndDisputeCounters(): void
+    {
+        $worker = $this->worker();
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status);
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->store->recordRetry($id, 'fixture', now: time());
+        $this->store->recordDispute($id, 'fixture', now: time());
+        $this->publicationController()->publish($request, 'Title', 'Body');
+        $this->setChecks('example/repo', $request->head, [self::checkRun(100, 'failure')], [self::workflowRun(10, 500, 'failure')]);
+        self::assertSame(Store::RUNNING, $this->ciController()->poll($request));
+
+        $second = $worker->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(1, $job['retry_count'], 'A fix run must not reset the retry ceiling counter.');
+        self::assertSame(1, $job['dispute_count'], 'A fix run must not reset the dispute ceiling counter.');
+    }
+
     private function startWorker(string $mode = 'write'): int
     {
         $pid = pcntl_fork();

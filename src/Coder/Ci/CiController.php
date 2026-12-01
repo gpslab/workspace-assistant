@@ -225,15 +225,24 @@ final readonly class CiController
     {
         $check = $regressions[0]['check'];
         $eventKey = self::eventKey($request, $head, self::EVENT_REGRESSION, (string) $check->id);
-        // Transition first: when the row does not change (lease mismatch or cancellation) the
+        $diagnostics = $this->ciDiagnostics($request, $head, $base, 'regression', $check, null);
+        // Request first: when the row does not change (lease mismatch or cancellation) the
         // regression must not be consumed, so a later poll on this head can still start the fix run.
-        $state = $this->transition($request, Store::RUNNING, $head, $base, 'regression', $check, null, 'Coder CI: regression');
-        if ($state === null) {
+        if (!$this->store->requestFixRun(
+            $request->jobId,
+            $request->workerId,
+            $this->controllerToken($request),
+            $head,
+            ['kind' => 'ci', 'event_key' => $eventKey, 'check_id' => $check->id],
+            $diagnostics,
+            'Coder CI: regression',
+            ($this->clock)(),
+        )) {
             return null;
         }
         $this->store->recordProcessedEvent($repository, $eventKey, $request->jobId, ($this->clock)());
 
-        return $state;
+        return Store::RUNNING;
     }
 
     /**
@@ -352,26 +361,6 @@ final readonly class CiController
         }
 
         return Store::AWAITING_ACTION;
-    }
-
-    private function transition(
-        PublicationRequest $request,
-        string $state,
-        ?string $head,
-        ?string $base,
-        string $classification,
-        ?Check $check,
-        ?BaseCheck $baseCheck,
-        string $lastError,
-    ): ?string {
-        $diagnostics = $this->ciDiagnostics($request, $head, $base, $classification, $check, $baseCheck);
-        if (!$this->store->transitionWaitingCi(
-            $request->jobId, $state, $request->workerId, $this->controllerToken($request), $diagnostics, $lastError, ($this->clock)(),
-        )) {
-            return null;
-        }
-
-        return $state;
     }
 
     /** The controller's own lease token, read directly from storage; the worker never receives it. */

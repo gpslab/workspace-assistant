@@ -39,8 +39,8 @@ final class StoreTest extends TestCase
         self::assertFileExists($this->dir.'/state.sqlite');
         self::assertFileExists($this->dir.'/coder.sqlite');
         self::assertSame($this->dir.'/coder.sqlite', $other->path());
-        self::assertSame(9, $other->schemaVersion());
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9], $other->migrationVersions());
+        self::assertSame(10, $other->schemaVersion());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], $other->migrationVersions());
         self::assertSame(
             ['journal_mode' => 'wal', 'busy_timeout' => 4321, 'foreign_keys' => 1],
             $other->connectionSettings()
@@ -56,7 +56,7 @@ final class StoreTest extends TestCase
     {
         $this->store->enqueue('example/repo', 'coder/one');
         $this->store->reconnect();
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9], $this->store->migrationVersions());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], $this->store->migrationVersions());
         self::assertCount(1, $this->store->jobs());
 
         $this->store->disconnect();
@@ -72,11 +72,14 @@ final class StoreTest extends TestCase
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN controller_lease_token');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN controller_lease_expires_at');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN cleanup_completed_at');
+        $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_requested');
+        $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_head');
+        $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_evidence');
         $pdo->exec('DELETE FROM coder_schema_migrations WHERE version >= 2');
         $pdo = null;
 
         $upgraded = new Store($this->dir);
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9], $upgraded->migrationVersions());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], $upgraded->migrationVersions());
         $index = $upgraded->connectionSettings();
         self::assertSame('wal', $index['journal_mode']);
         $pdo = new \PDO('sqlite:'.$this->dir.'/coder.sqlite');
@@ -93,12 +96,15 @@ final class StoreTest extends TestCase
         $pdo = new \PDO('sqlite:'.$this->dir.'/coder.sqlite');
         $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN controller_lease_expires_at');
-        $pdo->exec('DELETE FROM coder_schema_migrations WHERE version = 9');
+        $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_requested');
+        $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_head');
+        $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_evidence');
+        $pdo->exec('DELETE FROM coder_schema_migrations WHERE version >= 9');
         $pdo->exec("INSERT INTO coder_jobs (repository, branch, state, current_head, controller_worker_id, controller_lease_token, lease_expires_at, created_at, updated_at) VALUES ('example/repo', 'coder/owned', 'waiting_ci_review', 'head-sha', 1, 'controller-token', 400, 100, 100)");
         $pdo = null;
 
         $upgraded = new Store($this->dir);
-        self::assertSame(9, $upgraded->schemaVersion());
+        self::assertSame(10, $upgraded->schemaVersion());
         $backfilled = $upgraded->controllerLease(1, 1);
         self::assertNotNull($backfilled, 'Migration 9 must backfill the controller lease for an owned row.');
         self::assertSame(1, $backfilled['worker_id']);
@@ -133,7 +139,7 @@ final class StoreTest extends TestCase
 
         try {
             $results = $this->concurrently([$open, $open]);
-            self::assertSame([9, 9], array_column($results, 'version'));
+            self::assertSame([10, 10], array_column($results, 'version'));
             self::assertSame(['wal', 'wal'], array_column(array_column($results, 'settings'), 'journal_mode'));
             self::assertSame([2345, 2345], array_column(array_column($results, 'settings'), 'busy_timeout'));
 
@@ -295,26 +301,148 @@ final class StoreTest extends TestCase
         self::assertSame(Store::AWAITING_ACTION, $this->job($id)['state']);
     }
 
-    public function testFixRunInRunningStateIsStillRecoveredDespiteControllerOwnership(): void
+    public function testRequestedFixRunIsReleasableByItsOwningWorkerAndNotReconciled(): void
     {
         $this->store->registerWorker(1);
         $id = $this->store->enqueue('example/repo', 'coder/fix-run');
         $lease = $this->store->assign(1, 20, 100);
         self::assertNotNull($lease);
-        self::assertTrue($this->store->updateContext($id, 1, $lease['lease_token'], currentHead: 'head', diagnostics: [
+        self::assertTrue($this->store->updateContext($id, 1, $lease['lease_token'], currentHead: 'head-sha', diagnostics: [
             'prompt' => 'Implement', 'local_result' => ['kind' => 'publication_request'],
         ], now: 101));
         self::assertTrue($this->store->transition($id, Store::AWAITING_ACTION, 1, $lease['lease_token'], 102));
         $controller = $this->store->controllerLease($id, 1);
         self::assertNotNull($controller);
         self::assertTrue($this->store->transitionToWaitingCiReview($id, 1, $controller['token'], 103));
-        // The controller starts a fix run (waiting_ci_review -> running); its worker then dies.
-        self::assertTrue($this->store->transitionWaitingCi($id, Store::RUNNING, 1, $controller['token'], [], null, 104));
+        // The controller requests a fix run (waiting_ci_review -> running) with durable evidence ids.
+        self::assertTrue($this->store->requestFixRun(
+            $id, 1, $controller['token'], 'head-sha',
+            ['kind' => 'ci', 'event_key' => 'ci:regression:1:head-sha:100'],
+            ['ci' => ['classification' => 'regression']], 'Coder CI: regression', 104,
+        ));
+        $job = $this->job($id);
+        self::assertSame(Store::RUNNING, $job['state']);
+        self::assertTrue($job['fix_run_requested']);
+        self::assertSame('head-sha', $job['fix_run_head']);
+        self::assertSame(['kind' => 'ci', 'event_key' => 'ci:regression:1:head-sha:100'], $job['fix_run_evidence']);
 
-        self::assertSame([$id], $this->store->reconcileExpiredLeases(120), 'A fix run in running state must still be recovered.');
-        self::assertSame(Store::RECONCILING, $this->job($id)['state']);
-        self::assertTrue($this->store->requeue($id, 121));
-        self::assertSame(Store::QUEUED, $this->job($id)['state']);
+        // Worker recovery must not reconcile a requested fix run: the owning worker re-leases it.
+        self::assertSame([], $this->store->reconcileExpiredLeases(120));
+        self::assertSame(Store::RUNNING, $this->job($id)['state']);
+
+        $released = $this->store->assignFixRun(1, 20, 121);
+        self::assertNotNull($released);
+        self::assertSame($id, $released['job_id']);
+        self::assertSame(1, $released['worker_id']);
+        self::assertSame(2, $released['lease_generation']);
+        self::assertSame(Store::STARTING, $this->job($id)['state']);
+        $worker = $this->store->worker(1);
+        self::assertNotNull($worker);
+        self::assertSame($id, $worker['active_job_id']);
+
+        // A crash between the lease and the running transition leaves the fix run in starting; it is re-leasable.
+        $again = $this->store->assignFixRun(1, 20, 122);
+        self::assertNotNull($again);
+        self::assertSame(3, $again['lease_generation']);
+        self::assertSame(Store::STARTING, $this->job($id)['state']);
+    }
+
+    public function testFixRunLeaseRequiresTheLeasableFlagAndTheOwningWorker(): void
+    {
+        $this->store->registerWorker(1);
+        $this->store->registerWorker(2);
+        $id = $this->store->enqueue('example/repo', 'coder/fix-run');
+        $lease = $this->store->assign(1, 20, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->updateContext($id, 1, $lease['lease_token'], currentHead: 'head-sha', diagnostics: [
+            'prompt' => 'Implement', 'local_result' => ['kind' => 'publication_request'],
+        ], now: 101));
+        self::assertTrue($this->store->transition($id, Store::AWAITING_ACTION, 1, $lease['lease_token'], 102));
+        $controller = $this->store->controllerLease($id, 1);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->transitionToWaitingCiReview($id, 1, $controller['token'], 103));
+
+        // A fix run requested for worker 1 cannot be leased by a different worker.
+        self::assertTrue($this->store->requestFixRun(
+            $id, 1, $controller['token'], 'head-sha', ['kind' => 'ci', 'event_key' => 'ci:regression:1:head-sha:100'],
+            ['ci' => ['classification' => 'regression']], null, 104,
+        ));
+        self::assertTrue($this->job($id)['fix_run_requested']);
+        self::assertNull($this->store->assignFixRun(2, 20, 105), 'Only the owning worker leases the fix run.');
+        self::assertSame(Store::RUNNING, $this->job($id)['state']);
+
+        // A running job without the leasable flag is not leased, and is reconciled normally.
+        $other = $this->store->enqueue('example/repo', 'coder/plain');
+        $otherLease = $this->store->assign(2, 20, 100);
+        self::assertNotNull($otherLease);
+        self::assertTrue($this->store->updateContext($other, 2, $otherLease['lease_token'], currentHead: 'head-sha', diagnostics: [
+            'prompt' => 'Implement', 'local_result' => ['kind' => 'publication_request'],
+        ], now: 101));
+        self::assertTrue($this->store->transition($other, Store::AWAITING_ACTION, 2, $otherLease['lease_token'], 102));
+        $otherController = $this->store->controllerLease($other, 2);
+        self::assertNotNull($otherController);
+        self::assertTrue($this->store->transitionToWaitingCiReview($other, 2, $otherController['token'], 103));
+        self::assertTrue($this->store->transitionWaitingCi($other, Store::RUNNING, 2, $otherController['token'], [], null, 104));
+        self::assertFalse($this->job($other)['fix_run_requested']);
+        self::assertNull($this->store->assignFixRun(2, 20, 105), 'A running job without the leasable flag is not leased.');
+        self::assertSame([$other], $this->store->reconcileExpiredLeases(120), 'A non-fix-run running job is still reconciled.');
+    }
+
+    public function testStaleHeadFixRunIsConsumedWithoutALease(): void
+    {
+        $this->store->registerWorker(1);
+        $id = $this->store->enqueue('example/repo', 'coder/fix-run');
+        $lease = $this->store->assign(1, 20, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->updateContext($id, 1, $lease['lease_token'], currentHead: 'new-head', diagnostics: [
+            'prompt' => 'Implement', 'local_result' => ['kind' => 'publication_request'],
+        ], now: 101));
+        self::assertTrue($this->store->transition($id, Store::AWAITING_ACTION, 1, $lease['lease_token'], 102));
+        $controller = $this->store->controllerLease($id, 1);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->transitionToWaitingCiReview($id, 1, $controller['token'], 103));
+        // Requested against an older head; the job has since moved on.
+        self::assertTrue($this->store->requestFixRun(
+            $id, 1, $controller['token'], 'old-head', ['kind' => 'ci', 'event_key' => 'ci:regression:1:old-head:100'],
+            ['ci' => ['classification' => 'regression']], null, 104,
+        ));
+
+        self::assertNull($this->store->assignFixRun(1, 20, 105), 'A stale-head fix run must not start.');
+        $job = $this->job($id);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state']);
+        self::assertFalse($job['fix_run_requested']);
+        self::assertSame('regression', $job['diagnostics']['ci']['classification'] ?? null, 'The recorded evidence stays.');
+    }
+
+    public function testRecordingANewPublicationRequestClearsTheFixRunRequest(): void
+    {
+        $this->store->registerWorker(1);
+        $id = $this->store->enqueue('example/repo', 'coder/fix-run');
+        $lease = $this->store->assign(1, 20, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->updateContext($id, 1, $lease['lease_token'], currentHead: 'head-sha', diagnostics: [
+            'prompt' => 'Implement', 'local_result' => ['kind' => 'publication_request'],
+        ], now: 101));
+        self::assertTrue($this->store->transition($id, Store::AWAITING_ACTION, 1, $lease['lease_token'], 102));
+        $controller = $this->store->controllerLease($id, 1);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->transitionToWaitingCiReview($id, 1, $controller['token'], 103));
+        self::assertTrue($this->store->requestFixRun(
+            $id, 1, $controller['token'], 'head-sha', ['kind' => 'ci', 'event_key' => 'ci:regression:1:head-sha:100'],
+            ['ci' => ['classification' => 'regression']], null, 104,
+        ));
+        $fixRunLease = $this->store->assignFixRun(1, 20, 105);
+        self::assertNotNull($fixRunLease);
+        // The fix run finishes with a new local publication request.
+        self::assertTrue($this->store->updateContext($id, 1, $fixRunLease['lease_token'], currentHead: 'new-head-sha', diagnostics: [
+            'prompt' => 'Fix', 'local_result' => ['kind' => 'publication_request'],
+        ], now: 106));
+        self::assertTrue($this->store->transition($id, Store::AWAITING_ACTION, 1, $fixRunLease['lease_token'], 107));
+        $job = $this->job($id);
+        self::assertSame(Store::AWAITING_ACTION, $job['state']);
+        self::assertFalse($job['fix_run_requested']);
+        self::assertNull($job['fix_run_head']);
+        self::assertSame([], $job['fix_run_evidence']);
     }
 
     public function testExpiredLeaseRejectsCompletionFailureAndTransitionBeforeReconciliation(): void

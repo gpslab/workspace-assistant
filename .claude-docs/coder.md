@@ -183,6 +183,24 @@ selected for a CI operation and no global `GH_TOKEN`/`GH_CONFIG_DIR` is switched
 are initial, unmeasured defaults configured through `CODER_CI_*` and clamped in `Coder\Ci\Config`.
 Red default-branch CI remains outside the standalone worker.
 
+## Follow-up fix runs
+
+A controller-requested fix run (a red CI classification from `CiController`, or an accepted finding)
+is executable by the worker. `Store::requestFixRun()` records the request in one transaction: the
+durable `fix_run_requested` flag (no new job state), the target head and the immutable evidence ids
+(the CI event key or the finding ids), and moves the job to `running`. The worker whose slot the job
+already holds re-leases it through `Store::assignFixRun()`, which issues a fresh lease generation and
+moves it to `starting`; worker recovery never reconciles a `fix_run_requested` job, so a crash resumes
+the fix run rather than the original prompt or the old commit. On activation the worker clears the
+completed-engine, local-commit, local-result, process-group and check-report markers and rebuilds the
+engine prompt from the stored evidence ids (`Coder\FixRunPrompt`) — never from an arbitrary comment —
+so the engine and the targeted and full checks really run on the new head. The same worktree and
+session are reused, and the run ends with a new local commit and a new publication request for the new
+head, after which the job returns to controller ownership and the fix-run request is cleared. A fix
+run recorded against an older head than the current head is consumed without a lease: its evidence
+stays recorded, but no run starts. Existing rerun and dispute ceilings still bound repeated fix runs,
+and the one-worker, one-active-PR, one-engine-run limits are unchanged.
+
 ## Trusted review findings, fixes and bounded rebuttals
 
 `Coder\Review\Finding` is the immutable standalone finding. Its identity is the immutable id
