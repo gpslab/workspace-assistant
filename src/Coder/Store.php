@@ -218,6 +218,7 @@ final class Store
         10 => <<<'SQL'
             ALTER TABLE coder_jobs ADD COLUMN fix_run_requested INTEGER NOT NULL DEFAULT 0;
             ALTER TABLE coder_jobs ADD COLUMN fix_run_head TEXT;
+            ALTER TABLE coder_jobs ADD COLUMN fix_run_base_head TEXT;
             ALTER TABLE coder_jobs ADD COLUMN fix_run_evidence TEXT NOT NULL DEFAULT '{}';
             SQL,
     ];
@@ -445,14 +446,18 @@ final class Store
     }
 
     /**
-     * Re-lease a controller-requested fix run to the worker whose slot the job already holds. A fix
-     * run has no new job state: it is the durable `fix_run_requested` flag that makes a `running` job
-     * leasable. The worktree and session are reused, so the worker slot (`coder_workers.active_job_id`)
-     * is already held by this worker and is left untouched.
+     * Lease a controller-requested fix run to a free worker. A fix run has no new job state: it is the
+     * durable `fix_run_requested` flag that makes a `running` job leasable. The worktree and session are
+     * reused, so the worker whose slot the job already holds re-leases it without an expiry gate. After
+     * a worker crash, the lease expires and any free worker takes the run over: the job's `worker_id`
+     * and the `coder_workers.active_job_id` slot move to the new worker.
      *
-     * A fix run whose stored head no longer matches the current head is stale: the request is consumed
-     * without a lease (the recorded evidence remains), and the job returns to `waiting_ci_review` so the
-     * controller can reclassify the newer head.
+     * A fix run whose stored target head (`fix_run_head`) no longer matches the head the job had when
+     * the run was requested (`fix_run_base_head`, captured by `requestFixRun()`) is stale: the request
+     * is consumed without a lease (the recorded evidence remains), and the job returns to
+     * `waiting_ci_review` so the controller can reclassify the newer head. The fix run's own commit
+     * advances `current_head` but never `fix_run_base_head`, so a crash after the fix commit resumes the
+     * run instead of discarding its own progress as stale.
      *
      * @return array{job_id:int, worker_id:int, lease_token:string, lease_generation:int, lease_expires_at:int}|null
      */
@@ -467,32 +472,41 @@ final class Store
         $now ??= time();
 
         return $this->transaction(function (\PDO $pdo) use ($workerId, $leaseSeconds, $now): ?array {
+            // Prefer this worker's own slot, then any expired fix-run lease left behind by a crashed
+            // worker. Lease expiry is the fence that makes a take-over safe.
             $stmt = $pdo->prepare(
                 <<<'SQL'
-                SELECT id, current_head, fix_run_head FROM coder_jobs
-                 WHERE fix_run_requested = 1 AND worker_id = :worker AND state IN ('running', 'starting')
+                SELECT id, fix_run_head, fix_run_base_head, worker_id FROM coder_jobs
+                 WHERE fix_run_requested = 1 AND state IN ('running', 'starting')
                    AND cancellation_requested = 0
-                 ORDER BY id LIMIT 1
+                   AND (worker_id = :worker OR (lease_expires_at IS NOT NULL AND lease_expires_at <= :now))
+                 ORDER BY (worker_id = :worker) DESC, id LIMIT 1
                 SQL
             );
-            $stmt->execute(['worker' => $workerId]);
+            $stmt->execute(['worker' => $workerId, 'now' => $now]);
             $row = $stmt->fetch();
             if ($row === false) {
                 return null;
             }
             $jobId = (int) $row['id'];
+            $previousWorker = $row['worker_id'] === null ? null : (int) $row['worker_id'];
             $fixHead = $row['fix_run_head'] === null ? null : strtolower((string) $row['fix_run_head']);
-            $currentHead = $row['current_head'] === null ? null : strtolower((string) $row['current_head']);
-            if ($fixHead !== null && $currentHead !== null && !hash_equals($fixHead, $currentHead)) {
+            $baseHead = $row['fix_run_base_head'] === null ? null : strtolower((string) $row['fix_run_base_head']);
+            if ($fixHead !== null && $baseHead !== null && !hash_equals($fixHead, $baseHead)) {
                 // Stale-head guard: the evidence stays recorded, but no run starts for an older head.
                 $pdo->prepare(
                     <<<'SQL'
                     UPDATE coder_jobs
-                       SET state = 'waiting_ci_review', fix_run_requested = 0, fix_run_head = NULL, updated_at = :now
+                       SET state = 'waiting_ci_review', fix_run_requested = 0, fix_run_head = NULL,
+                           fix_run_base_head = NULL, updated_at = :now
                      WHERE id = :job AND state IN ('running', 'starting') AND fix_run_requested = 1
                     SQL
                 )->execute(['now' => $now, 'job' => $jobId]);
 
+                return null;
+            }
+            // A take-over from a crashed worker needs a free slot on this worker.
+            if ($previousWorker !== null && $previousWorker !== $workerId && $this->freeWorker($pdo, $workerId) === null) {
                 return null;
             }
             $token = bin2hex(random_bytes(16));
@@ -500,17 +514,23 @@ final class Store
             $update = $pdo->prepare(
                 <<<'SQL'
                 UPDATE coder_jobs
-                   SET state = 'starting', lease_token = :token,
+                   SET state = 'starting', worker_id = :worker, lease_token = :token,
                        lease_generation = lease_generation + 1, leased_at = :now,
                        heartbeat_at = :now, lease_expires_at = :expires, updated_at = :now,
                        completed_at = NULL
-                 WHERE id = :job AND worker_id = :worker AND state IN ('running', 'starting')
+                 WHERE id = :job AND state IN ('running', 'starting')
                    AND fix_run_requested = 1 AND cancellation_requested = 0
                 SQL
             );
-            $update->execute(['token' => $token, 'now' => $now, 'expires' => $expiresAt, 'job' => $jobId, 'worker' => $workerId]);
+            $update->execute(['worker' => $workerId, 'token' => $token, 'now' => $now, 'expires' => $expiresAt, 'job' => $jobId]);
             if ($update->rowCount() !== 1) {
                 return null;
+            }
+            if ($previousWorker !== null && $previousWorker !== $workerId) {
+                $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE id = :worker AND active_job_id = :job')
+                    ->execute(['now' => $now, 'worker' => $previousWorker, 'job' => $jobId]);
+                $pdo->prepare('UPDATE coder_workers SET active_job_id = :job, updated_at = :now WHERE id = :worker AND active_job_id IS NULL')
+                    ->execute(['now' => $now, 'job' => $jobId, 'worker' => $workerId]);
             }
             $generation = $pdo->prepare('SELECT lease_generation FROM coder_jobs WHERE id = :job');
             $generation->execute(['job' => $jobId]);
@@ -656,6 +676,7 @@ final class Store
                        controller_lease_expires_at = CASE WHEN :establish THEN :controller_expires ELSE controller_lease_expires_at END,
                        fix_run_requested = CASE WHEN :establish THEN 0 ELSE fix_run_requested END,
                        fix_run_head = CASE WHEN :establish THEN NULL ELSE fix_run_head END,
+                       fix_run_base_head = CASE WHEN :establish THEN NULL ELSE fix_run_base_head END,
                        fix_run_evidence = CASE WHEN :establish THEN '{}' ELSE fix_run_evidence END
                  WHERE id = :job AND worker_id = :worker AND lease_token = :token
                    AND lease_expires_at > :now
@@ -735,6 +756,7 @@ final class Store
             <<<'SQL'
             UPDATE coder_jobs
                SET state = 'running', fix_run_requested = 1, fix_run_head = :head,
+                   fix_run_base_head = current_head,
                    fix_run_evidence = :evidence, diagnostics = :diagnostics, last_error = :error, updated_at = :now
              WHERE id = :job AND state = 'waiting_ci_review'
                AND controller_worker_id = :worker AND controller_lease_token = :token
@@ -827,8 +849,8 @@ final class Store
      * requeue() explicitly authorizes another assignment. Controller-owned jobs — `waiting_ci_review`,
      * and `awaiting_action` holding a local publication request — are exempt: their controller token
      * and expiry are stable and only the controller may release them. A requested fix run
-     * (`fix_run_requested = 1`) is also exempt: it is re-leased by the worker whose slot it already
-     * holds, never reconciled back to the original prompt.
+     * (`fix_run_requested = 1`) is also exempt: it is re-leased by a free worker (its own slot, or a
+     * take-over once its lease expires), never reconciled back to the original prompt.
      *
      * @return list<int> job ids requiring reconciliation
      */
@@ -1789,6 +1811,7 @@ final class Store
         $row['cancellation_requested'] = (int) $row['cancellation_requested'] === 1;
         $row['fix_run_requested'] = (int) ($row['fix_run_requested'] ?? 0) === 1;
         $row['fix_run_head'] = $row['fix_run_head'] === null ? null : (string) $row['fix_run_head'];
+        $row['fix_run_base_head'] = $row['fix_run_base_head'] === null ? null : (string) $row['fix_run_base_head'];
         $diagnostics = json_decode((string) $row['diagnostics'], true, 512, JSON_THROW_ON_ERROR);
         $row['diagnostics'] = is_array($diagnostics) ? $diagnostics : [];
         $evidence = json_decode((string) ($row['fix_run_evidence'] ?? '{}'), true, 512, JSON_THROW_ON_ERROR);

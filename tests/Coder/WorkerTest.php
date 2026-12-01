@@ -1044,6 +1044,38 @@ final class WorkerTest extends TestCase
         self::assertStringNotContainsString('Implement the fixture', $fixSession['prompt'], 'The fix run must not reuse the original prompt.');
     }
 
+    public function testNewWorkerTakesOverFixRunAfterTheOwningWorkerLeaseExpires(): void
+    {
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $firstWorker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $firstWorker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+        $this->setChecks('example/repo', $request->head, [self::checkRun(100, 'failure')], [self::workflowRun(10, 500, 'failure')]);
+        self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
+        self::assertTrue($this->store->job($id)['fix_run_requested'] ?? false);
+
+        // The owning worker crashes; a fresh process registers a new worker id and takes the expired
+        // fix-run lease over instead of stranding the job.
+        $now += 400;
+        $second = $this->worker(clock: $clock)->runNext();
+
+        self::assertNotNull($second, 'A fresh worker must take over the expired fix-run lease.');
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
+        self::assertNotSame($first->workerId, $second->workerId, 'The new worker registers a fresh identity.');
+        self::assertNotSame($first->head, $second->head, 'The fix run must produce a new head.');
+        self::assertNotNull($second->publicationRequest());
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state'], 'The job returns to controller ownership after the fix run.');
+        self::assertFalse($job['fix_run_requested'], 'The fix-run request is consumed by the new publication request.');
+    }
+
     public function testFixRunRerunsTargetedAndFullChecksOnTheNewHead(): void
     {
         putenv('CODER_TEST_CHECK_LOG='.$this->logDir.'/checks.log');
