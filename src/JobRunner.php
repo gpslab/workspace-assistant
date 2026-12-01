@@ -240,6 +240,12 @@ final class JobRunner implements JobLauncher, RunControl
             }
         }
 
+        // Manual review: the review engine publishes under the reviewer service user, not the bot's own
+        // login. The per-run reviewer credential replaces the bot's GH_TOKEN in the engine's environment.
+        if ($kind === RunKind::KIND_CHAT && $mode === SystemPrompt::MODE_REVIEW) {
+            $env = array_merge($env, $this->config->reviewerEngineEnv());
+        }
+
         // AUTO_COMMIT=0: the state of the tree before the process can touch it.
         $this->runState->runTreeSnapshot = null;
         $this->runState->runTreeSnapshotError = null;

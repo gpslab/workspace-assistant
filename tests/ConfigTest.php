@@ -398,6 +398,24 @@ final class ConfigTest extends TestCase
         self::assertSame($this->repoDir.'/state/inbox', $config->inboxDir);
     }
 
+    public function testReviewerEngineEnvIsEmptyWithoutCredential(): void
+    {
+        $this->writeEnv();
+
+        self::assertSame([], Config::load($this->envFile)->reviewerEngineEnv());
+    }
+
+    public function testReviewerEngineEnvCarriesThePerRunReviewerCredential(): void
+    {
+        $this->writeEnv("CODER_REVIEWER_GITHUB_LOGIN=ws-reviewer\nCODER_REVIEWER_GITHUB_TOKEN=r-token-1");
+
+        self::assertSame([
+            'GH_TOKEN' => 'r-token-1',
+            'GH_CONFIG_DIR' => $this->repoDir.'/state/github-reviewer',
+            'GIT_TERMINAL_PROMPT' => '0',
+        ], Config::load($this->envFile)->reviewerEngineEnv());
+    }
+
     public function testRejectsPlaceholderToken(): void
     {
         file_put_contents(

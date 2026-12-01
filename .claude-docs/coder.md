@@ -213,14 +213,16 @@ or marks the pull request ready for cold review, or invokes the existing manual 
 automatic same-SHA review request is added.
 
 Manual Assistant review remains engine-mediated: the review engine's per-run environment receives only
-the per-run reviewer credential (`CODER_REVIEWER_GITHUB_TOKEN`, see the reviewer env template), and the
-existing SHA hooks keep binding publication to the reviewed SHA. The engine-mediated path also emits the
-authenticated marker now: `JobRunner` injects `ReviewMarker::produce()` — the actual run id and reviewed
-SHA — into the review prompt, and `ReviewStatusHook` requires the published review body to carry that
-exact marker (an epic review run keeps its own `epic:` marker). The coder engine remains credential-free.
-These components are not yet active in production: no entry point constructs the `ReviewController`, and
-the `CODER_REVIEW_*` settings therefore currently have no effect until the standalone review loop (a
-later task) wires them, mirroring the resource-admission note.
+the per-run reviewer credential. `JobRunner` injects `Config::reviewerEngineEnv()` — the reviewer
+`GH_TOKEN` in an isolated `GH_CONFIG_DIR`, replacing the bot's own login — when
+`CODER_REVIEWER_GITHUB_TOKEN` is configured, and the existing SHA hooks keep binding publication to the
+reviewed SHA. The engine-mediated path also emits the authenticated marker: `JobRunner` injects
+`ReviewMarker::produce()` — the actual run id and reviewed SHA — into the review prompt, and
+`ReviewStatusHook` requires the published review body to carry that exact marker (an epic review run
+keeps its own identity model and no marker). The coder engine remains credential-free. The
+`ReviewController` itself is still not constructed by any entry point, so the
+`CODER_REVIEW_MAX_DISPUTE_ROUNDS` and `CODER_REVIEW_TRUSTED_HUMANS` settings have no effect until the
+standalone review loop (a later task) wires them, mirroring the resource-admission note.
 
 ## Terminal reconciliation and explicit retry
 
