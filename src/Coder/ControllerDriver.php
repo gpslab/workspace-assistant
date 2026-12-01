@@ -203,9 +203,21 @@ final class ControllerDriver
     /** @param array<string, mixed> $job */
     private function isPublishCandidate(array $job): bool
     {
-        return $job['state'] === Store::AWAITING_ACTION
-            && $job['pull_request_number'] === null
-            && ($job['diagnostics']['local_result']['kind'] ?? null) === 'publication_request';
+        if ($job['state'] !== Store::AWAITING_ACTION
+            || ($job['diagnostics']['local_result']['kind'] ?? null) !== 'publication_request') {
+            return false;
+        }
+        // First publication has no associated pull request yet.
+        if ($job['pull_request_number'] === null) {
+            return true;
+        }
+        // A follow-up fix run records a fresh publication request for a new head that has not been
+        // published yet and must be pushed to the existing PR. An escalated `awaiting_action` keeps its
+        // already-published head, so no publication row exists for the new head only after a fix run.
+        $head = $job['current_head'];
+
+        return is_string($head) && $head !== ''
+            && $this->store->publicationCount((string) $job['repository'], "coder-publication:{$job['id']}:{$head}:") === 0;
     }
 
     /** A terminal refusal ends the job with a fixed, safe comment, cancellation and cleanup. */

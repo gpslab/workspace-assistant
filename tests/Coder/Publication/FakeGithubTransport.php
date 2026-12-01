@@ -106,6 +106,13 @@ final class FakeGithubTransport implements GithubTransport
                 return $this->comments[$issueKey] ?? [];
             case 'push':
                 $this->branches[$repository.':'.$branch] = (string) $parameters['head'];
+                // GitHub syncs a pushed PR-branch head into the pull request automatically; mirror it
+                // so a follow-up fix-run push is visible to the CI readiness read.
+                foreach ($this->pullRequests as $key => $pr) {
+                    if (($pr['_repository'] ?? null) === $repository && ($pr['head']['ref'] ?? null) === $branch) {
+                        $this->pullRequests[$key]['head']['sha'] = (string) $parameters['head'];
+                    }
+                }
 
                 return [];
             case 'delete_branch':
