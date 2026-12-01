@@ -121,6 +121,43 @@ final class GhCliTransportTest extends TestCase
         self::assertStringContainsString('comments?per_page=100', $arguments);
     }
 
+    /** @return iterable<string, array{string, string}> */
+    public static function paginatedObjectActions(): iterable
+    {
+        yield 'check_runs' => ['check_runs', 'check_runs'];
+        yield 'workflow_runs' => ['workflow_runs', 'workflow_runs'];
+    }
+
+    #[DataProvider('paginatedObjectActions')]
+    public function testPaginatedObjectPagesAreUnwrapped(string $action, string $recordsKey): void
+    {
+        mkdir($this->root.'/bin', 0700, true);
+        $script = sprintf(<<<'PHP'
+            #!/usr/bin/env php
+            <?php
+            $pages = [
+                ['total_count' => 2, '%s' => [['id' => 1, 'name' => 'first'], ['id' => 2, 'name' => 'second']]],
+                ['total_count' => 1, '%s' => [['id' => 3, 'name' => 'third']]],
+            ];
+            echo json_encode($pages, JSON_THROW_ON_ERROR);
+            PHP, $recordsKey, $recordsKey);
+        file_put_contents($this->root.'/bin/gh', $script);
+        chmod($this->root.'/bin/gh', 0700);
+        $environment = [
+            'PATH' => $this->root.'/bin:'.(string) getenv('PATH'),
+            'GH_TOKEN' => 'coder-token',
+            'GH_CONFIG_DIR' => $this->root.'/gh-config',
+        ];
+
+        $result = $this->transport()->call($action, 'acme/right', ['head' => str_repeat('a', 40)], $environment, 30);
+
+        self::assertSame([
+            ['id' => 1, 'name' => 'first'],
+            ['id' => 2, 'name' => 'second'],
+            ['id' => 3, 'name' => 'third'],
+        ], $result);
+    }
+
     private function transport(): GhCliTransport
     {
         return new GhCliTransport($this->worktree);

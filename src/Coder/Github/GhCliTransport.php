@@ -97,12 +97,26 @@ final readonly class GhCliTransport implements GithubTransport
      */
     private function flattenPages(array $decoded, string $action): array
     {
+        // `check_runs` and `workflow_runs` return one object per page (`{"total_count":N,"check_runs":[...]}` /
+        // `{"total_count":N,"workflow_runs":[...]}`); `comments` and `check_annotations` return a plain list.
+        $recordsKey = match ($action) {
+            'check_runs' => 'check_runs',
+            'workflow_runs' => 'workflow_runs',
+            default => null,
+        };
         $items = [];
         foreach ($decoded as $page) {
             if (!is_array($page)) {
                 throw new \RuntimeException('GitHub '.$action.' returned an invalid page.');
             }
-            foreach ($page as $item) {
+            $records = $recordsKey === null ? $page : ($page[$recordsKey] ?? null);
+            if ($records === null) {
+                continue;
+            }
+            if (!is_array($records)) {
+                throw new \RuntimeException('GitHub '.$action.' returned an invalid page.');
+            }
+            foreach ($records as $item) {
                 if (!is_array($item)) {
                     throw new \RuntimeException('GitHub '.$action.' returned an invalid record.');
                 }
