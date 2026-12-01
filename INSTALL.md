@@ -308,6 +308,10 @@ Claude; nothing filters the injected memory. The same holds for a Kimi run and t
 | `CODER_INTAKE_TICK_BUDGET` | `10` | Time budget of one intake pass, seconds |
 | `CODER_INTAKE_WORK_BUDGET` | `4` | Maximum repository scans and issue records examined per intake pass (maximum `100`) |
 | `CODER_INTAKE_REQUEST_TIMEOUT` | `5` | Timeout of one read-only GitHub request, seconds; cannot exceed the tick budget |
+| `CODER_CONTROLLER_POLL_SECONDS` | `30` | Seconds between bounded controller passes (minimum `5`) |
+| `CODER_CONTROLLER_TICK_BUDGET` | `10` | Time budget of one controller pass, seconds |
+| `CODER_CONTROLLER_MAX_JOBS` | `2` | Maximum controller-owned jobs processed per pass (maximum `100`) |
+| `CODER_CONTROLLER_MAX_ATTEMPTS` | `3` | Publication attempts before a transient failure becomes terminal |
 | `ENGINE` | `claude` | Agent engine that runs the jobs: `claude`, `opencode` or `kimi`; anything else is a startup error. See [OpenCode](#opencode) and [Kimi](#kimi) |
 | `CLAUDE_BIN` | `claude` | Path or name of the `claude` binary (`ENGINE=claude`) |
 | `OPENCODE_BIN` | `opencode` | Path or name of the `opencode` binary (`ENGINE=opencode`) |
@@ -376,6 +380,25 @@ at startup while an epic containing it is `running`; pause or complete that epic
 epic does not prevent startup, but resuming it with coder-routed tasks is refused. New epic plans for
 a coder-routed repository are rejected, and an existing epic stops loudly rather than applying
 `openronin:do-it` there. The map does not disable or drain an external Openronin service.
+
+### Standalone coder controller pass
+
+When a repository is mapped to `coder`, the Bot additionally composes the publication, lifecycle,
+CI and trusted-review controllers once at startup and drives every controller-owned job with a
+bounded pass next to intake. A job that recorded a local publication request is published as a draft
+pull request whose title is the current issue title and whose body closes the issue; the job then
+moves to `waiting_ci_review`, where the pass polls lifecycle and current-head CI readiness. An
+escalated job keeps its pull request and is polled so a merged or closed pull request still reaches
+its terminal state and releases the worker slot. Each pass is capped by
+`CODER_CONTROLLER_MAX_JOBS` and `CODER_CONTROLLER_TICK_BUDGET` because the Bot loop is
+single-threaded and GitHub calls block it; leftover work resumes on the next pass through the
+existing idempotency keys. One job's failure is isolated and logged, a deterministic publication
+refusal (protected path, secret, failed diff validation) ends the job immediately with a recorded
+reason, a safe comment and scheduled cleanup, and a transient failure is retried only up to
+`CODER_CONTROLLER_MAX_ATTEMPTS`. Before every gated write the pass reclaims or extends the
+controller lease, so a controller-owned job cannot hold the single worker slot past
+`CODER_LEASE_SECONDS`. A configuration or startup-validation failure disables only this pass with a
+warning and leaves the rest of the Bot running.
 
 ### Standalone coder worker
 

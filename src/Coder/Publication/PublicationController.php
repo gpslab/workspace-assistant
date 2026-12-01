@@ -4,8 +4,11 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Coder\Publication;
 
+use GpsLab\WorkspaceAssistant\Coder\ExecutionEnvironment;
 use GpsLab\WorkspaceAssistant\Coder\Github\GithubClient;
 use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
+use GpsLab\WorkspaceAssistant\Coder\GitNeutralizer;
+use GpsLab\WorkspaceAssistant\Coder\Process;
 use GpsLab\WorkspaceAssistant\Coder\PublicationRequest;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 
@@ -37,11 +40,20 @@ final class PublicationController
         $this->operation($request, IdentityRouter::PUSH, $prefix.':push', ['head' => $request->head],
             function () use ($request): ?array {
                 $remote = $this->github(IdentityRouter::PR_FIND)->branchHead($this->repository($request), $request->branch);
-                if ($remote !== null && !hash_equals(strtolower($request->head), $remote)) {
+                if ($remote === null) {
+                    return null;
+                }
+                if (hash_equals(strtolower($request->head), strtolower($remote))) {
+                    return ['head' => $remote];
+                }
+                // A follow-up fix run advances the same deterministic branch: allow the push when the
+                // remote head is an ancestor of the new head in the reused worktree. Any other remote
+                // head is an unexpected overwrite and is rejected before the push.
+                if (!$this->isAncestor($request->worktree, $remote, $request->head)) {
                     throw new \RuntimeException('Coder push rejected: the remote deterministic branch has an unexpected head.');
                 }
 
-                return $remote === null ? null : ['head' => $remote];
+                return null;
             },
             function () use ($request): array {
                 $this->github(IdentityRouter::PUSH)->push($this->repository($request), $request->branch, $request->worktree, $request->head);
@@ -157,7 +169,7 @@ final class PublicationController
     /** Publish one marked, idempotent coder response.
      * @return array<string, mixed>
      */
-    public function respond(PublicationRequest $request, string $message): array
+    public function respond(PublicationRequest $request, string $message, bool $terminalCleanup = false): array
     {
         $issue = $this->issue($request);
         $key = $this->prefix($request).':response:'.hash('sha256', $message);
@@ -175,6 +187,7 @@ final class PublicationController
                 return null;
             },
             fn (): array => $this->github(IdentityRouter::COMMENT)->comment($this->repository($request), $issue, $body),
+            $terminalCleanup,
         );
     }
 
@@ -346,6 +359,15 @@ final class PublicationController
     private function github(string $action): GithubClient
     {
         return $this->clients->forAction($action);
+    }
+
+    /** Whether `$ancestor` is an ancestor of `$descendant` in the reused worktree (fast-forward push). */
+    private function isAncestor(string $worktree, string $ancestor, string $descendant): bool
+    {
+        $environment = GitNeutralizer::environment(ExecutionEnvironment::sanitize(), $worktree);
+        $result = Process::run(['git', 'merge-base', '--is-ancestor', $ancestor, $descendant], $worktree, 30, $environment);
+
+        return $result['exit'] === 0;
     }
 
     private function prefix(PublicationRequest $request): string

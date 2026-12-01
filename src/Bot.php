@@ -10,6 +10,7 @@ use GpsLab\WorkspaceAssistant\Callback\Handler;
 use GpsLab\WorkspaceAssistant\Callback\LangHandler;
 use GpsLab\WorkspaceAssistant\Callback\ModeHandler;
 use GpsLab\WorkspaceAssistant\Callback\ModelHandler;
+use GpsLab\WorkspaceAssistant\Coder\ControllerDriver;
 use GpsLab\WorkspaceAssistant\Coder\IntakeApi;
 use GpsLab\WorkspaceAssistant\Coder\IntakeController;
 use GpsLab\WorkspaceAssistant\Coder\RoutingGuard;
@@ -97,6 +98,7 @@ final class Bot implements LoopControl
     private readonly RunLifecycle $runLifecycle;
     private readonly CompactFlow $compactFlow;
     private readonly ?IntakeController $coderIntake;
+    private readonly ?ControllerDriver $coderController;
 
     /**
      * Callback handlers in the order they are tried: the stateless `mode:`, `model:`, `lang:`, `epic:` first,
@@ -118,6 +120,7 @@ final class Bot implements LoopControl
         ?RunnerFactory $runnerFactory = null,
         ?KimiGateGuard $kimiGate = null,
         ?IntakeController $coderIntake = null,
+        ?ControllerDriver $coderController = null,
     ) {
         $routingGuard = new RoutingGuard($config->coderIntake->routing, $db, $config->forgeOwners);
         $routingGuard->assertRoutingAllowed();
@@ -183,6 +186,9 @@ final class Bot implements LoopControl
         $this->coderIntake = $coderIntake ?? ($github instanceof IntakeApi && $config->coderIntake->routing->coderRepositories() !== []
             ? new IntakeController($config->coderIntake, new CoderStore($config->stateDir), $github)
             : null);
+        // The controller pass is composed by the entry point (bin/bot.php), where the Env with the
+        // coder/reviewer credentials is available, and injected here; the Bot loop only drives it.
+        $this->coderController = $coderController;
     }
 
     /** Menu order = registration order. */
@@ -311,6 +317,7 @@ final class Bot implements LoopControl
         $this->flushReadyAlbums();
         $this->pollEpics();
         $this->pollCoderIntake();
+        $this->pollCoderController();
         // The memory sync of the instance runs outside the job: its client is reaped (and killed at its
         // timeout) here, whatever the state of the job and the queue.
         $this->memorySync->poll();
@@ -366,6 +373,19 @@ final class Bot implements LoopControl
         }
     }
 
+    /** The controller pass drives publication, lifecycle and CI for controller-owned jobs. */
+    private function pollCoderController(): void
+    {
+        if ($this->coderController === null || !$this->running) {
+            return;
+        }
+        try {
+            $this->coderController->poll();
+        } catch (\Throwable $e) {
+            Log::line('coder controller poll failed: '.$e->getMessage());
+        }
+    }
+
     /**
      * getUpdates timeout: 0 if there is something to do without waiting (active job,
      * immature album, queue head not on pause); otherwise a long-poll,
@@ -379,11 +399,8 @@ final class Bot implements LoopControl
             ? $this->epicPollDueAt()
             : null;
         $coderDue = !$busy && $this->running ? $this->coderIntake?->pollDueAt() : null;
-        $forgeDue = match (true) {
-            $epicDue === null => $coderDue,
-            $coderDue === null => $epicDue,
-            default => min($epicDue, $coderDue),
-        };
+        $controllerDue = !$busy && $this->running ? $this->coderController?->pollDueAt() : null;
+        $forgeDue = min(array_values(array_filter([$epicDue, $coderDue, $controllerDue], static fn (?int $due): bool => $due !== null)) ?: [null]);
 
         return PollSchedule::longPollTimeout(
             $busy,

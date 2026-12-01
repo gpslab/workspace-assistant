@@ -12,6 +12,9 @@ use GpsLab\WorkspaceAssistant\Coder\Github\GhCliTransport;
 use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
 use GpsLab\WorkspaceAssistant\Coder\Github\NamedGithubClient;
 use GpsLab\WorkspaceAssistant\Coder\Github\StartupValidation;
+use GpsLab\WorkspaceAssistant\Coder\Review\Config as ReviewConfig;
+use GpsLab\WorkspaceAssistant\Coder\Review\ReviewController;
+use GpsLab\WorkspaceAssistant\Coder\Review\ReviewTrust;
 use GpsLab\WorkspaceAssistant\Coder\Routing;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Env;
@@ -19,7 +22,7 @@ use GpsLab\WorkspaceAssistant\Env;
 /** Explicit controller composition. It starts no worker and configures no production OS user. */
 final readonly class ControllerFactory
 {
-    /** @return array{publication:PublicationController, lifecycle:LifecycleController, ci:CiController} */
+    /** @return array{publication:PublicationController, lifecycle:LifecycleController, ci:CiController, review:ReviewController, clients:IdentityRouter} */
     public static function fromEnv(Env $env, Store $store, string $repository, string $stateDirectory, string $worktreeDirectory): array
     {
         $config = Config::fromEnv($env);
@@ -34,6 +37,18 @@ final readonly class ControllerFactory
             $env->require('CODER_INTAKE_AUTHOR'), Routing::fromEnv($env)->coderRepositories(),
         );
         $publication = new PublicationController($store, $clients, new DiffGuard($config->protectedPaths), $config);
+        $reviewConfig = ReviewConfig::fromEnv($env);
+        $review = new ReviewController(
+            $store,
+            $publication,
+            new ReviewTrust(
+                $env->require('CODER_INTAKE_AUTHOR'),
+                $clients->reviewer->selfLogin(),
+                $clients->coder->selfLogin(),
+                $reviewConfig->trustedHumans,
+            ),
+            $reviewConfig,
+        );
 
         return [
             'publication' => $publication,
@@ -43,6 +58,8 @@ final readonly class ControllerFactory
             'ci' => new CiController(
                 $store, $clients, $publication, new CheckClassifier(), CiConfig::fromEnv($env),
             ),
+            'review' => $review,
+            'clients' => $clients,
         ];
     }
 }

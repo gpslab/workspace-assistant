@@ -318,10 +318,13 @@ the per-run reviewer credential. `JobRunner` injects `Config::reviewerEngineEnv(
 reviewed SHA. The engine-mediated path also emits the authenticated marker: `JobRunner` injects
 `ReviewMarker::produce()` — the actual run id and reviewed SHA — into the review prompt, and
 `ReviewStatusHook` requires the published review body to carry that exact marker (an epic review run
-keeps its own identity model and no marker). The coder engine remains credential-free. The
-`ReviewController` itself is still not constructed by any entry point, so the
-`CODER_REVIEW_MAX_DISPUTE_ROUNDS` and `CODER_REVIEW_TRUSTED_HUMANS` settings have no effect until the
-standalone review loop (a later task) wires them, mirroring the resource-admission note.
+keeps its own identity model and no marker). The coder engine remains credential-free.
+`ControllerFactory` composes the `ReviewController` at startup, so the three-actor validation and the
+`CODER_REVIEW_MAX_DISPUTE_ROUNDS` / `CODER_REVIEW_TRUSTED_HUMANS` settings take effect as soon as the
+controller pass is wired. Driving the review loop itself — reading PR reviews and review comments and
+collecting/responding to trusted findings — is deliberately deferred: the GitHub client has no
+reviews/review-comment read operation, and the controller driver polls only lifecycle and CI for a
+`waiting_ci_review` job. The review loop is tracked as issue #271 (C2h), outside this arc.
 
 ## Terminal reconciliation and explicit retry
 
