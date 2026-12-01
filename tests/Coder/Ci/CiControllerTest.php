@@ -153,6 +153,23 @@ final class CiControllerTest extends PublicationTestCase
         self::assertCount(1, $this->store->processedEventKeys($request->jobId));
     }
 
+    public function testStaleLeaseOnAwaitingActionKeepsJobWaiting(): void
+    {
+        $request = $this->publishedJob();
+        // Every check is neutral: no rerun can produce a `success`, so the path ends in awaitingAction.
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'neutral')], [self::workflowRun(10, 500, 'neutral')]);
+        // A stale controller lease (wrong token) makes transitionWaitingCi match no row, so the
+        // awaiting_action write must be aborted rather than reported as a success.
+        $stale = new PublicationRequest(
+            $request->jobId, $request->runId, $request->branch, $request->worktree, $request->head,
+            $request->sessionId, $request->workerId, 'stale-token', $request->leaseGeneration,
+        );
+
+        self::assertNull($this->ci()->poll($stale));
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($request->jobId)['state'] ?? null);
+        self::assertArrayNotHasKey('ci', $this->store->job($request->jobId)['diagnostics'] ?? []);
+    }
+
     public function testAllNeutralChecksAwaitAction(): void
     {
         $request = $this->publishedJob();
@@ -227,6 +244,22 @@ final class CiControllerTest extends PublicationTestCase
         self::assertSame([], $this->transport->writes('ready'));
         self::assertSame([], $this->transport->writes('rerun_failed_jobs'));
         self::assertSame([], $this->transport->reruns);
+    }
+
+    public function testStaleLeaseOnForbiddenKeepsJobWaiting(): void
+    {
+        $request = $this->publishedJob();
+        $this->transport->httpErrors['check_runs'] = 403;
+        // A stale controller lease (wrong token) makes transitionWaitingCi match no row, so the
+        // fail-closed forbidden write must be aborted rather than reported as awaiting_action.
+        $stale = new PublicationRequest(
+            $request->jobId, $request->runId, $request->branch, $request->worktree, $request->head,
+            $request->sessionId, $request->workerId, 'stale-token', $request->leaseGeneration,
+        );
+
+        self::assertNull($this->ci()->poll($stale));
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($request->jobId)['state'] ?? null);
+        self::assertArrayNotHasKey('ci', $this->store->job($request->jobId)['diagnostics'] ?? []);
     }
 
     public function testForbiddenRerunFailsClosedToAwaitingAction(): void
