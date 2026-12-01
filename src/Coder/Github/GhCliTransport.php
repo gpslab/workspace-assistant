@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace GpsLab\WorkspaceAssistant\Coder\Github;
 
 use GpsLab\WorkspaceAssistant\Coder\ExecutionEnvironment;
+use GpsLab\WorkspaceAssistant\Coder\GitNeutralizer;
 use GpsLab\WorkspaceAssistant\Coder\Process;
 
 /** argv-only gh/git transport. Identity is supplied to each child, never through putenv(). */
@@ -50,10 +51,16 @@ final readonly class GhCliTransport implements GithubTransport
         };
         if ($action === 'push') {
             $cwd = (string) $parameters['worktree'];
-            $head = $this->run(['git', 'rev-parse', 'HEAD'], $cwd, $environment, $timeoutSeconds);
+            $neutralize = GitNeutralizer::arguments($cwd);
+            $head = $this->run(['git', ...$neutralize, 'rev-parse', 'HEAD'], $cwd, $environment, $timeoutSeconds);
             if (trim($head['stdout']) !== (string) $parameters['head']) {
                 throw new \RuntimeException('The worktree head changed before coder push.');
             }
+            $argv = ['git', ...$neutralize, ...array_slice($argv, 1)];
+        } elseif ($action === 'delete_branch') {
+            // Remote branch deletion runs in the shared managed checkout; neutralize its repository
+            // configuration and add the exact safe.directory the same way as push.
+            $argv = ['git', ...GitNeutralizer::arguments($cwd), ...array_slice($argv, 1)];
         }
         $result = $this->run($argv, $cwd, $environment, $timeoutSeconds);
         if ($result['exit'] !== 0) {

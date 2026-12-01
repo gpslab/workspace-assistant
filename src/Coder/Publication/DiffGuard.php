@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace GpsLab\WorkspaceAssistant\Coder\Publication;
 
 use GpsLab\WorkspaceAssistant\Coder\ExecutionEnvironment;
+use GpsLab\WorkspaceAssistant\Coder\GitNeutralizer;
 use GpsLab\WorkspaceAssistant\Coder\Process;
 use GpsLab\WorkspaceAssistant\PatchSecrets;
 
@@ -26,14 +27,17 @@ final readonly class DiffGuard
         if (preg_match('/^[0-9a-f]{40}$/i', $baseHead) !== 1 || preg_match('/^[0-9a-f]{40}$/i', $expectedHead) !== 1) {
             throw new \RuntimeException('Coder publication requires complete base and expected head SHAs.');
         }
-        $head = $this->git($worktree, ['rev-parse', 'HEAD']);
+        // Neutralize engine-controlled repository configuration (hooks, fsmonitor, filters, network
+        // redirects) and add the exact safe.directory once, for every git call in this validation.
+        $neutralize = GitNeutralizer::arguments($worktree);
+        $head = $this->git($worktree, $neutralize, ['rev-parse', 'HEAD']);
         if (!hash_equals(strtolower($expectedHead), strtolower($head))) {
             throw new \RuntimeException('Coder publication rejected: the worktree head is stale.');
         }
-        if ($this->git($worktree, ['status', '--porcelain']) !== '') {
+        if ($this->git($worktree, $neutralize, ['status', '--porcelain']) !== '') {
             throw new \RuntimeException('Coder publication rejected: the worktree has an unvalidated working-tree diff.');
         }
-        $raw = $this->git($worktree, ['diff', '--name-only', '--no-renames', '-z', $baseHead, $expectedHead], false);
+        $raw = $this->git($worktree, $neutralize, ['diff', '--name-only', '--no-renames', '-z', $baseHead, $expectedHead], false);
         $paths = array_values(array_filter(explode("\0", $raw), static fn (string $path): bool => $path !== ''));
         foreach ($paths as $path) {
             foreach ([...self::ALWAYS_PROTECTED, ...$this->protectedPaths] as $pattern) {
@@ -42,7 +46,7 @@ final readonly class DiffGuard
                 }
             }
         }
-        $patch = $this->git($worktree, ['diff', '-p', '-U0', '--no-color', '--no-ext-diff', '--no-textconv', $baseHead, $expectedHead], false);
+        $patch = $this->git($worktree, $neutralize, ['diff', '-p', '-U0', '--no-color', '--no-ext-diff', '--no-textconv', $baseHead, $expectedHead], false);
         if ((new PatchSecrets())->scan($patch, false) !== []) {
             throw new \RuntimeException('Coder publication rejected: the complete diff contains a secret.');
         }
@@ -50,10 +54,11 @@ final readonly class DiffGuard
         return $paths;
     }
 
-    /** @param non-empty-list<string> $args */
-    private function git(string $worktree, array $args, bool $trim = true): string
+    /** @param list<string> $neutralize
+     * @param non-empty-list<string> $args */
+    private function git(string $worktree, array $neutralize, array $args, bool $trim = true): string
     {
-        $result = Process::run(['git', ...$args], $worktree, 30, ExecutionEnvironment::sanitize());
+        $result = Process::run(['git', ...$neutralize, ...$args], $worktree, 30, ExecutionEnvironment::sanitize());
         if ($result['exit'] !== 0) {
             throw new \RuntimeException('Coder full-diff validation failed: '.trim($result['stderr']));
         }

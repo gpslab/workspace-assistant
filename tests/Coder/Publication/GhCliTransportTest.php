@@ -89,6 +89,37 @@ final class GhCliTransportTest extends TestCase
         self::assertSame('', $this->remoteHead($right));
     }
 
+    public function testPushNeutralizesRepositoryLocalHooks(): void
+    {
+        $right = $this->bareRepository('right');
+        $marker = $this->root.'/pre-push-marker';
+        file_put_contents($this->worktree.'/.git/hooks/pre-push', "#!/bin/sh\necho x >> {$marker}\nexit 0\n");
+        chmod($this->worktree.'/.git/hooks/pre-push', 0755);
+
+        $this->transport()->call('push', 'acme/right', [
+            'branch' => self::BRANCH, 'worktree' => $this->worktree, 'head' => $this->head,
+        ], $this->pushEnvironment($right), 30);
+
+        self::assertSame($this->head, $this->remoteHead($right));
+        self::assertFileDoesNotExist($marker);
+    }
+
+    public function testDeleteBranchNeutralizesRepositoryLocalHooks(): void
+    {
+        $right = $this->bareRepository('right');
+        $this->git($this->worktree, ['push', '-q', $right, $this->head.':refs/heads/'.self::BRANCH]);
+        $marker = $this->root.'/pre-push-marker';
+        file_put_contents($this->worktree.'/.git/hooks/pre-push', "#!/bin/sh\necho x >> {$marker}\nexit 0\n");
+        chmod($this->worktree.'/.git/hooks/pre-push', 0755);
+
+        $this->transport()->call('delete_branch', 'acme/right', [
+            'branch' => self::BRANCH, 'head' => $this->head,
+        ], $this->pushEnvironment($right), 30);
+
+        self::assertSame('', $this->remoteHead($right));
+        self::assertFileDoesNotExist($marker);
+    }
+
     public function testCommentsFlattenEveryPaginatedPage(): void
     {
         mkdir($this->root.'/bin', 0700, true);
