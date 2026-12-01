@@ -14,10 +14,14 @@ namespace GpsLab\WorkspaceAssistant\Coder;
  * in that context, and `url.*.insteadOf` / proxy / TLS keys would redirect the credential-bearing
  * network operation.
  *
- * This helper builds the `-c key=value` arguments that disable every such key for one invocation. It
- * is applied only to controller-side git calls (the diff guard, the push head check, push and remote
- * branch deletion); it never mutates the shared {@see ExecutionEnvironment} sanitizer, which also
- * feeds the engine environment. Each neutralized key is documented in `.claude-docs/coder.md`.
+ * This helper appends the `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` overrides that disable every such
+ * key for one invocation. Key and value stay in separate environment variables, so a subsection name
+ * containing `=` cannot redirect an override to an unrelated key (the way `git -c key=value` would,
+ * which splits at the first `=`). The indexes continue those the caller already set (the credential
+ * entries from {@see ExecutionEnvironment} or the push credential provider). It is applied only to
+ * controller-side git calls (the diff guard, the push head check, push and remote branch deletion);
+ * it never mutates the shared {@see ExecutionEnvironment} sanitizer, which also feeds the engine
+ * environment. Each neutralized key is documented in `.claude-docs/coder.md`.
  *
  * `filter.<driver>.*` drivers and `url.<name>.insteadOf` rewrites are configured by subsection name,
  * so they cannot be enumerated ahead of time; the configured names are read with a pure
@@ -45,7 +49,9 @@ final class GitNeutralizer
         // An external diff command would run for diff (diff drivers are additionally disabled by the
         // existing --no-ext-diff / --no-textconv flags).
         'diff.external' => '',
-        // A proxy or a disabled TLS check would redirect or weaken the credential-bearing push.
+        // A proxy or a disabled TLS check would redirect or weaken the credential-bearing push. The
+        // generic keys are overridden here; URL-scoped `http.<url>.<key>` keys, which override the
+        // generic keys, are refused instead (see rejectRepoScopedHttp).
         'http.proxy' => '',
         'http.sslVerify' => 'true',
     ];
@@ -53,25 +59,51 @@ final class GitNeutralizer
     private static ?string $emptyHooks = null;
 
     /**
-     * @return list<string> the complete per-invocation argument list for a git call run in $directory
+     * Append every per-invocation override to $environment as GIT_CONFIG_KEY_n/GIT_CONFIG_VALUE_n,
+     * continuing the indexes the caller already set. Key and value are separate, so no `=` splitting
+     * happens and a subsection name containing `=` cannot bypass the override.
+     *
+     * When $forNetwork is true the network-bearing subcommands (push, remote branch deletion) also
+     * fail closed if the repository's own configuration holds any `http.*` key: a URL-scoped
+     * `http.<url>.<key>` wins over the generic `http.proxy`/`http.sslVerify` overrides, and some
+     * `http.*` keys (the multivalued `http.curloptResolve`) cannot be reliably disabled with a single
+     * empty value, so the only safe response is to refuse the network operation.
+     *
+     * @param array<string, string> $environment
+     *
+     * @return array<string, string>
      */
-    public static function arguments(string $directory): array
+    public static function environment(array $environment, string $directory, bool $forNetwork = false): array
     {
-        $args = self::fixedArguments($directory);
+        if ($forNetwork) {
+            self::rejectRepoScopedHttp($directory);
+        }
+        $index = (int) ($environment['GIT_CONFIG_COUNT'] ?? 0);
+        foreach (self::pairs($directory) as [$key, $value]) {
+            $environment['GIT_CONFIG_KEY_'.$index] = $key;
+            $environment['GIT_CONFIG_VALUE_'.$index] = $value;
+            ++$index;
+        }
+        $environment['GIT_CONFIG_COUNT'] = (string) $index;
+
+        return $environment;
+    }
+
+    /** @return list<array{string, string}> the fixed keys, safe.directory and every enumerated override */
+    private static function pairs(string $directory): array
+    {
+        $pairs = self::fixedPairs($directory);
         foreach (self::driverNames($directory) as $driver) {
             foreach (['clean', 'smudge', 'process'] as $operation) {
-                $args[] = '-c';
-                $args[] = "filter.{$driver}.{$operation}=";
+                $pairs[] = ["filter.{$driver}.{$operation}", ''];
             }
         }
         foreach (self::rewriteNames($directory) as $name) {
-            $args[] = '-c';
-            $args[] = "url.{$name}.insteadOf=";
-            $args[] = '-c';
-            $args[] = "url.{$name}.pushInsteadOf=";
+            $pairs[] = ["url.{$name}.insteadOf", ''];
+            $pairs[] = ["url.{$name}.pushInsteadOf", ''];
         }
 
-        return $args;
+        return $pairs;
     }
 
     /**
@@ -79,19 +111,63 @@ final class GitNeutralizer
      * path ignores the global git configuration (`GIT_CONFIG_GLOBAL=/dev/null`), so a per-user
      * `safe.directory` setting would not reach it; it must be passed per invocation.
      *
-     * @return list<string>
+     * @return list<array{string, string}>
      */
-    private static function fixedArguments(string $directory): array
+    private static function fixedPairs(string $directory): array
     {
-        $args = [];
+        $pairs = [];
         foreach (self::NEUTRALIZED as $key => $value) {
-            $args[] = '-c';
-            $args[] = $key.'='.($value ?? self::emptyHooksDirectory());
+            $pairs[] = [$key, $value ?? self::emptyHooksDirectory()];
         }
-        $args[] = '-c';
-        $args[] = 'safe.directory='.self::canonical($directory);
+        $pairs[] = ['safe.directory', self::canonical($directory)];
 
-        return $args;
+        return $pairs;
+    }
+
+    /**
+     * The sanitized environment plus the fixed neutralization. Used for the configuration reads this
+     * class performs (git config performs no hooks, filters, fsmonitor or pager, so the fixed keys —
+     * including `safe.directory` — are enough for them).
+     *
+     * @return array<string, string>
+     */
+    private static function fixedEnvironment(string $directory): array
+    {
+        $environment = ExecutionEnvironment::sanitize();
+        $index = (int) ($environment['GIT_CONFIG_COUNT'] ?? 0);
+        foreach (self::fixedPairs($directory) as [$key, $value]) {
+            $environment['GIT_CONFIG_KEY_'.$index] = $key;
+            $environment['GIT_CONFIG_VALUE_'.$index] = $value;
+            ++$index;
+        }
+        $environment['GIT_CONFIG_COUNT'] = (string) $index;
+
+        return $environment;
+    }
+
+    /**
+     * Refuse the network operation when the repository's own configuration holds any `http.*` key.
+     * The `--local` and `--worktree` scopes together cover both the shared `.git/config` and the
+     * linked worktree's `config.worktree`, the two engine-controlled files; global and system http
+     * configuration is the operator's own and is not refused here (its generic proxy/TLS keys are
+     * still overridden by the fixed neutralization).
+     */
+    private static function rejectRepoScopedHttp(string $directory): void
+    {
+        foreach (['--local', '--worktree'] as $scope) {
+            $result = Process::run(
+                ['git', 'config', $scope, '--get-regexp', '^http[.]'],
+                $directory,
+                30,
+                self::fixedEnvironment($directory),
+            );
+            if ($result['exit'] === 0) {
+                throw new \RuntimeException('Coder push refused: the managed repository configuration contains http.* settings.');
+            }
+            if ($result['exit'] !== 1) {
+                throw new \RuntimeException('Coder push refused: unable to inspect the managed repository http configuration.');
+            }
+        }
     }
 
     /** @return list<string> every configured clean/smudge/process filter driver name */
@@ -118,10 +194,10 @@ final class GitNeutralizer
     private static function configSubsectionNames(string $directory, string $gitPattern, string $phpPattern): array
     {
         $result = Process::run(
-            ['git', ...self::fixedArguments($directory), 'config', '--get-regexp', '--name-only', $gitPattern],
+            ['git', 'config', '--get-regexp', '--name-only', $gitPattern],
             $directory,
             30,
-            ExecutionEnvironment::sanitize(),
+            self::fixedEnvironment($directory),
         );
         if ($result['exit'] !== 0) {
             return [];

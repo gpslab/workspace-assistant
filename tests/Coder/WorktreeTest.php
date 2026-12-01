@@ -116,6 +116,21 @@ final class WorktreeTest extends TestCase
         self::assertSame('owner@example.test', $this->git($this->repository, ['log', '-1', '--format=%ae']));
     }
 
+    public function testPrepareMigratesLegacySharedCoderIdentity(): void
+    {
+        // Simulate the pre-worktreeConfig behavior: the coder identity was written to the shared
+        // .git/config via `git config --local` in a linked worktree.
+        $this->git($this->repository, ['config', '--local', 'user.name', 'Coder Author']);
+        $this->git($this->repository, ['config', '--local', 'user.email', 'coder@example.test']);
+
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $worktrees->prepare(10);
+
+        // The migration must have removed the coder identity from the shared config.
+        self::assertSame('', $this->gitConfigOrEmpty($this->repository, ['config', '--local', 'user.name']));
+        self::assertSame('', $this->gitConfigOrEmpty($this->repository, ['config', '--local', 'user.email']));
+    }
+
     public function testUnexpectedExistingAuthorFailsCrashReconciliation(): void
     {
         $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
@@ -139,5 +154,15 @@ final class WorktreeTest extends TestCase
         self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
 
         return trim($result['stdout']);
+    }
+
+    /** @param list<string> $arguments */
+    private function gitConfigOrEmpty(string $cwd, array $arguments): string
+    {
+        /** @var array<string, string> $environment */
+        $environment = getenv();
+        $result = Process::run(['git', ...$arguments], $cwd, 30, $environment);
+
+        return $result['exit'] === 0 ? trim($result['stdout']) : '';
     }
 }

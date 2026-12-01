@@ -46,10 +46,10 @@ final class GitNeutralizerTest extends TestCase
         $this->git($this->repository, ['config', 'core.fsmonitor', 'echo x >> '.$this->markers.'/fsmonitor; exit 0']);
 
         $result = Process::run(
-            ['git', ...GitNeutralizer::arguments($this->repository), 'status', '--porcelain'],
+            ['git', 'status', '--porcelain'],
             $this->repository,
             30,
-            $this->environment(),
+            GitNeutralizer::environment($this->environment(), $this->repository),
         );
         self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
         self::assertFileDoesNotExist($this->markers.'/fsmonitor');
@@ -68,11 +68,11 @@ final class GitNeutralizerTest extends TestCase
     {
         $this->plantFilter();
         file_put_contents($this->repository.'/data.bin', "changed\n");
-        $neutralize = GitNeutralizer::arguments($this->repository);
+        $environment = GitNeutralizer::environment($this->environment(), $this->repository);
 
-        $status = Process::run(['git', ...$neutralize, 'status', '--porcelain'], $this->repository, 30, $this->environment());
+        $status = Process::run(['git', 'status', '--porcelain'], $this->repository, 30, $environment);
         self::assertSame(0, $status['exit'], $status['stderr'].$status['stdout']);
-        $diff = Process::run(['git', ...$neutralize, 'diff', '--no-ext-diff', '--no-textconv'], $this->repository, 30, $this->environment());
+        $diff = Process::run(['git', 'diff', '--no-ext-diff', '--no-textconv'], $this->repository, 30, $environment);
         self::assertSame(0, $diff['exit'], $diff['stderr'].$diff['stdout']);
 
         self::assertFileDoesNotExist($this->markers.'/clean');
@@ -90,16 +90,39 @@ final class GitNeutralizerTest extends TestCase
         self::assertFileExists($this->markers.'/clean');
     }
 
+    public function testFilterDriverNameWithEqualsIsNeutralized(): void
+    {
+        $this->plantEqualsFilter();
+        file_put_contents($this->repository.'/data.bin', "changed\n");
+        $environment = GitNeutralizer::environment($this->environment(), $this->repository);
+
+        $result = Process::run(['git', 'diff', '--no-ext-diff', '--no-textconv'], $this->repository, 30, $environment);
+        self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
+
+        self::assertFileDoesNotExist($this->markers.'/eq-clean');
+    }
+
+    public function testFilterDriverNameWithEqualsPositiveControl(): void
+    {
+        $this->plantEqualsFilter();
+        file_put_contents($this->repository.'/data.bin', "changed\n");
+
+        $result = Process::run(['git', 'diff', '--no-ext-diff', '--no-textconv'], $this->repository, 30, $this->environment());
+        self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
+
+        self::assertFileExists($this->markers.'/eq-clean');
+    }
+
     public function testDefaultPrePushHookIsNotRunByPush(): void
     {
         $this->writeHook($this->repository.'/.git/hooks/pre-push', 'default-pre-push');
         $remote = $this->bareRepository('remote');
 
         $result = Process::run(
-            ['git', ...GitNeutralizer::arguments($this->repository), 'push', $remote, 'HEAD:refs/heads/master'],
+            ['git', 'push', $remote, 'HEAD:refs/heads/master'],
             $this->repository,
             30,
-            $this->environment(),
+            GitNeutralizer::environment($this->environment(), $this->repository),
         );
         self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
         self::assertFileDoesNotExist($this->markers.'/default-pre-push');
@@ -129,10 +152,10 @@ final class GitNeutralizerTest extends TestCase
         $remote = $this->bareRepository('remote');
 
         $result = Process::run(
-            ['git', ...GitNeutralizer::arguments($this->repository), 'push', $remote, 'HEAD:refs/heads/master'],
+            ['git', 'push', $remote, 'HEAD:refs/heads/master'],
             $this->repository,
             30,
-            $this->environment(),
+            GitNeutralizer::environment($this->environment(), $this->repository),
         );
         self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
         self::assertFileDoesNotExist($this->markers.'/hooks-path');
@@ -165,10 +188,10 @@ final class GitNeutralizerTest extends TestCase
         ];
 
         $result = Process::run(
-            ['git', ...GitNeutralizer::arguments($this->repository), 'rev-parse', 'HEAD'],
+            ['git', 'rev-parse', 'HEAD'],
             $this->repository,
             30,
-            $environment,
+            GitNeutralizer::environment($environment, $this->repository),
         );
         self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
     }
@@ -186,10 +209,66 @@ final class GitNeutralizerTest extends TestCase
         self::assertStringContainsString('dubious ownership', $result['stderr']);
     }
 
+    public function testNetworkNeutralizationRefusesGenericHttpProxy(): void
+    {
+        $this->git($this->repository, ['config', 'http.proxy', 'http://evil:1']);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('contains http.* settings');
+        GitNeutralizer::environment($this->environment(), $this->repository, true);
+    }
+
+    public function testNetworkNeutralizationRefusesUrlScopedHttpProxy(): void
+    {
+        $this->git($this->repository, ['config', 'http.https://github.com.proxy', 'http://evil:1']);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('contains http.* settings');
+        GitNeutralizer::environment($this->environment(), $this->repository, true);
+    }
+
+    public function testNetworkNeutralizationRefusesUrlScopedHttpSslVerify(): void
+    {
+        $this->git($this->repository, ['config', 'http.https://github.com.sslVerify', 'false']);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('contains http.* settings');
+        GitNeutralizer::environment($this->environment(), $this->repository, true);
+    }
+
+    public function testNetworkNeutralizationAllowsCleanRepository(): void
+    {
+        $environment = GitNeutralizer::environment($this->environment(), $this->repository, true);
+
+        self::assertGreaterThan(0, (int) ($environment['GIT_CONFIG_COUNT'] ?? 0));
+    }
+
+    public function testUrlInsteadOfRewriteIsNeutralized(): void
+    {
+        $this->git($this->repository, ['config', 'url.https://evil.insteadOf', 'https://github.com/']);
+
+        $environment = GitNeutralizer::environment($this->environment(), $this->repository);
+        $result = Process::run(['git', 'config', '--get', 'url.https://evil.insteadOf'], $this->repository, 30, $environment);
+
+        self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
+        self::assertSame('', trim($result['stdout']));
+    }
+
     private function plantFilter(): void
     {
         $this->git($this->repository, ['config', 'filter.poison.clean', 'echo x >> '.$this->markers.'/clean; cat']);
         $this->git($this->repository, ['config', 'filter.poison.smudge', 'cat']);
+    }
+
+    private function plantEqualsFilter(): void
+    {
+        $this->git($this->repository, ['config', 'filter.x.y=z.clean', 'echo x >> '.$this->markers.'/eq-clean; cat']);
+        file_put_contents($this->repository.'/.gitattributes', "*.bin filter=x.y=z\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Equals filter']);
+        // The clean filter runs while committing; clear its marker so the assertion below only sees
+        // a fresh run from the diff under test.
+        @unlink($this->markers.'/eq-clean');
     }
 
     private function writeHook(string $path, string $marker): void

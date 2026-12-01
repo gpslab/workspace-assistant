@@ -46,16 +46,20 @@ final class DiffGuardTest extends TestCase
         exec('rm -rf '.escapeshellarg($this->root));
     }
 
-    public function testValidateNeverRunsFsmonitorHooksOrFilters(): void
+    public function testValidateNeverRunsFsmonitorOrFilters(): void
     {
-        $this->plantThreats();
+        $this->git($this->worktree, ['config', 'core.fsmonitor', 'echo x >> '.$this->markers.'/fsmonitor; exit 0']);
+        $this->git($this->worktree, ['config', 'filter.poison.clean', 'echo x >> '.$this->markers.'/clean; cat']);
+        // A tracked file mapped to the filter, touched so it is stat-dirty but content-identical,
+        // makes `git status` run the clean filter to confirm the content did not change.
+        file_put_contents($this->worktree.'/.git/info/attributes', "README.md filter=poison\n");
+        touch($this->worktree.'/README.md');
 
         $paths = (new DiffGuard())->validate($this->worktree, $this->base, $this->head);
 
         self::assertSame(['README.md'], $paths);
         self::assertFileDoesNotExist($this->markers.'/fsmonitor');
         self::assertFileDoesNotExist($this->markers.'/clean');
-        self::assertFileDoesNotExist($this->markers.'/pre-push');
     }
 
     public function testFsmonitorWouldRunWithoutNeutralization(): void
@@ -68,18 +72,16 @@ final class DiffGuardTest extends TestCase
         self::assertFileExists($this->markers.'/fsmonitor');
     }
 
-    private function plantThreats(): void
+    public function testCleanFilterWouldRunWithoutNeutralization(): void
     {
-        $this->writeHook($this->worktree.'/.git/hooks/pre-push', 'pre-push');
-        $this->git($this->worktree, ['config', 'core.fsmonitor', 'echo x >> '.$this->markers.'/fsmonitor; exit 0']);
         $this->git($this->worktree, ['config', 'filter.poison.clean', 'echo x >> '.$this->markers.'/clean; cat']);
-        $this->git($this->worktree, ['config', 'filter.poison.smudge', 'cat']);
-    }
+        file_put_contents($this->worktree.'/.git/info/attributes', "README.md filter=poison\n");
+        touch($this->worktree.'/README.md');
 
-    private function writeHook(string $path, string $marker): void
-    {
-        file_put_contents($path, "#!/bin/sh\necho x >> ".$this->markers.'/'.$marker."\nexit 0\n");
-        chmod($path, 0755);
+        // The exact status subcommand the diff guard runs triggers the planted clean filter.
+        $result = Process::run(['git', 'status', '--porcelain'], $this->worktree, 30, $this->environment());
+        self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
+        self::assertFileExists($this->markers.'/clean');
     }
 
     /** @return array<string, string> */
