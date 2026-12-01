@@ -21,7 +21,7 @@ final class ReviewControllerTest extends PublicationTestCase
     private const string A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
     private const string B = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
-    private function reviewController(int $maxDisputes = 3): ReviewController
+    private function reviewController(int $maxDisputes = 3, ?ReviewTrust $trust = null): ReviewController
     {
         return new ReviewController(
             $this->store,
@@ -30,7 +30,7 @@ final class ReviewControllerTest extends PublicationTestCase
                 $this->store, $this->clients, new \GpsLab\WorkspaceAssistant\Coder\Publication\DiffGuard([]),
                 new \GpsLab\WorkspaceAssistant\Coder\Publication\Config('master'), fn (): int => $this->now,
             ),
-            new ReviewTrust('human', 'reviewer', 'coder'),
+            $trust ?? new ReviewTrust('human', 'reviewer', 'coder'),
             new Config($maxDisputes),
             fn (): int => $this->now,
         );
@@ -414,6 +414,73 @@ final class ReviewControllerTest extends PublicationTestCase
         $job = $this->store->job($request->jobId);
         self::assertNotNull($job);
         self::assertSame(['review:42'], $job['fix_run_evidence']['finding_ids'] ?? null);
+    }
+
+    public function testPollIgnoresTrustedFindingsPublishedAgainstAnOlderHead(): void
+    {
+        $request = $this->publishedReadyJob();
+        $old = self::B; // an older SHA than the current head
+        $this->transport->reviews['acme/repo#70'] = [self::review(42, 'reviewer', $old, 'Fix this review.')];
+        $this->transport->reviewComments['acme/repo#70'] = [self::reviewComment(43, 'reviewer', $old, 'Fix this comment.')];
+
+        // Both findings are trusted but bind to an older SHA, so neither may drive a fix run of the
+        // current head; the poll must collect them as outdated and request nothing.
+        self::assertNull($this->reviewController()->poll($request));
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state']);
+        self::assertFalse($job['fix_run_requested']);
+        self::assertSame(['review:42', 'review_comment:43'], array_map(
+            static fn (Finding $finding): string => $finding->id,
+            $this->store->findings($request->jobId),
+        ));
+        self::assertSame([], $this->reviewController()->activeForHead($request->jobId, $request->head));
+        foreach ($this->store->findings($request->jobId) as $finding) {
+            self::assertTrue($finding->outdated, 'A finding on an older SHA must be marked outdated.');
+        }
+    }
+
+    public function testPollSkipsUntrustedInlineComments(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviews['acme/repo#70'] = [self::review(42, 'reviewer', $request->head, 'Trusted review.')];
+        $this->transport->reviewComments['acme/repo#70'] = [
+            self::reviewComment(51, 'attacker', $request->head, 'Arbitrary comment.'),
+            self::reviewComment(52, 'human', $request->head, 'Author comment.'),
+            self::reviewComment(53, 'coder', $request->head, 'Coder comment.'),
+        ];
+
+        self::assertSame(Store::RUNNING, $this->reviewController()->poll($request));
+
+        self::assertSame(['review:42'], array_map(
+            static fn (Finding $finding): string => $finding->id,
+            $this->store->findings($request->jobId),
+        ));
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(['review:42'], $job['fix_run_evidence']['finding_ids'] ?? null);
+    }
+
+    public function testPollAcceptsAnAllowlistedHumanButSkipsAnUnlistedHuman(): void
+    {
+        $request = $this->publishedReadyJob();
+        $controller = $this->reviewController(3, new ReviewTrust('human', 'reviewer', 'coder', ['trusted-human']));
+        $this->transport->reviews['acme/repo#70'] = [
+            self::review(40, 'human', $request->head, 'Author review.'),
+            self::review(41, 'trusted-human', $request->head, 'Allowlisted human review.'),
+            self::review(42, 'stranger', $request->head, 'Unlisted human review.'),
+        ];
+
+        self::assertSame(Store::RUNNING, $controller->poll($request));
+
+        self::assertSame(['review:41'], array_map(
+            static fn (Finding $finding): string => $finding->id,
+            $this->store->findings($request->jobId),
+        ));
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(['review:41'], $job['fix_run_evidence']['finding_ids'] ?? null);
     }
 
     public function testPollIgnoresAnApprovedReviewBody(): void
