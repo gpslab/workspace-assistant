@@ -25,6 +25,9 @@ final readonly class CiController
     private const string RERUN_PREFIX = 'ci-rerun';
     private const string EVENT_REGRESSION = 'regression';
 
+    /** Explicit outcome of a poll that confirmed current-head CI readiness (the review loop may run). */
+    public const string READY = 'ci_ready';
+
     /** @var \Closure():int */
     private \Closure $clock;
 
@@ -196,7 +199,7 @@ final readonly class CiController
         return $headChecks !== [] && $succeeded >= 1;
     }
 
-    private function markReadyIfCurrent(PublicationRequest $request, string $repository, string $head): null
+    private function markReadyIfCurrent(PublicationRequest $request, string $repository, string $head): ?string
     {
         $number = $this->store->job($request->jobId)['pull_request_number'] ?? null;
         if (!is_int($number)) {
@@ -215,7 +218,7 @@ final readonly class CiController
         }
         $this->publication->markReady($request);
 
-        return null;
+        return self::READY;
     }
 
     /**

@@ -164,10 +164,13 @@ final class ControllerDriver
             if ($this->lifecycle->poll($request) !== null) {
                 return;
             }
-            if ($this->ci->poll($request) !== null) {
-                return;
+            // The trusted review loop runs only once the current head's CI is actually ready, not
+            // merely because the pull request is non-draft. A pending check, an in-flight rerun, an
+            // empty check list or a new not-yet-checked head must not let a trusted finding start a
+            // fix run before CI has resolved.
+            if ($this->ci->poll($request) === CiController::READY) {
+                $this->review->poll($request);
             }
-            $this->review->poll($request);
 
             return;
         }
