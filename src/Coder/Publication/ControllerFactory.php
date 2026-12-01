@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Coder\Publication;
 
+use GpsLab\WorkspaceAssistant\Coder\Ci\CheckClassifier;
+use GpsLab\WorkspaceAssistant\Coder\Ci\CiController;
+use GpsLab\WorkspaceAssistant\Coder\Ci\Config as CiConfig;
 use GpsLab\WorkspaceAssistant\Coder\Github\CredentialProviders;
 use GpsLab\WorkspaceAssistant\Coder\Github\GhCliTransport;
 use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
@@ -16,7 +19,7 @@ use GpsLab\WorkspaceAssistant\Env;
 /** Explicit controller composition. It starts no worker and configures no production OS user. */
 final readonly class ControllerFactory
 {
-    /** @return array{publication:PublicationController, lifecycle:LifecycleController} */
+    /** @return array{publication:PublicationController, lifecycle:LifecycleController, ci:CiController} */
     public static function fromEnv(Env $env, Store $store, string $repository, string $stateDirectory, string $worktreeDirectory): array
     {
         $config = Config::fromEnv($env);
@@ -36,6 +39,9 @@ final readonly class ControllerFactory
             'publication' => $publication,
             'lifecycle' => new LifecycleController(
                 $store, $clients, $publication, new CleanupScheduler($store, $repository, $worktreeDirectory),
+            ),
+            'ci' => new CiController(
+                $store, $clients, $publication, new CheckClassifier(), CiConfig::fromEnv($env),
             ),
         ];
     }

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Tests\Coder\Publication;
 
+use GpsLab\WorkspaceAssistant\Coder\Github\GithubHttpException;
 use GpsLab\WorkspaceAssistant\Coder\Github\GithubTransport;
 
 /** Stateful fake GitHub API with explicit actor attribution and crash injection. */
@@ -27,6 +28,19 @@ final class FakeGithubTransport implements GithubTransport
     public ?string $crashAfter = null;
     public bool $staleCreatedTitle = false;
     public ?string $headBeforeDelete = null;
+    public string $baseSha = '0000000000000000000000000000000000000000';
+    /** @var array<string, list<array<string, mixed>>> repository:head => check runs */
+    public array $checkRuns = [];
+    /** @var array<string, list<array<string, mixed>>> repository:head => workflow runs */
+    public array $workflowRuns = [];
+    /** @var array<string, array<string, mixed>> repository#runId => workflow run */
+    public array $workflowRunById = [];
+    /** @var array<string, list<string>> repository#checkRunId => annotation messages */
+    public array $annotations = [];
+    /** @var list<int> */
+    public array $reruns = [];
+    /** @var array<string, int> action => HTTP status to throw */
+    public array $httpErrors = [];
     private int $nextPr = 70;
 
     public function call(string $action, string $repository, array $parameters, array $environment, int $timeoutSeconds): array
@@ -43,6 +57,9 @@ final class FakeGithubTransport implements GithubTransport
             }
         }
         $this->calls[] = ['actor' => $actor, 'action' => $action, 'repository' => $repository, 'parameters' => $parameters, 'push' => $push];
+        if (isset($this->httpErrors[$action])) {
+            throw new GithubHttpException($this->httpErrors[$action], 'repos/'.$repository.'/'.$action, self::fakeRunId($parameters), 'HTTP '.$this->httpErrors[$action]);
+        }
         if ($this->crashBefore === $action) {
             $this->crashBefore = null;
             throw new \RuntimeException('Injected crash before '.$action);
@@ -136,6 +153,18 @@ final class FakeGithubTransport implements GithubTransport
                 $this->comments[$issueKey][] = $comment;
 
                 return $comment;
+            case 'check_runs':
+                return $this->checkRuns[$repository.':'.(string) $parameters['head']] ?? [];
+            case 'workflow_runs':
+                return $this->workflowRuns[$repository.':'.(string) $parameters['head']] ?? [];
+            case 'workflow_run':
+                return $this->workflowRunById[$repository.'#'.(int) $parameters['run_id']] ?? [];
+            case 'check_annotations':
+                return array_map(static fn (string $message): array => ['message' => $message], $this->annotations[$repository.'#'.(int) $parameters['check_run_id']] ?? []);
+            case 'rerun_failed_jobs':
+                $this->reruns[] = (int) $parameters['run_id'];
+
+                return [];
             default:
                 throw new \InvalidArgumentException('Unknown fake action '.$action);
         }
@@ -147,14 +176,28 @@ final class FakeGithubTransport implements GithubTransport
         return [
             '_repository' => $repository, 'number' => $number, 'state' => 'open', 'merged' => false,
             'draft' => true, 'title' => $title, 'body' => $body, 'head' => ['ref' => $branch],
+            'base' => ['ref' => 'master', 'sha' => $this->baseSha],
         ];
     }
 
     /** @return list<array{actor:string,action:string,repository:string,parameters:array<string, mixed>,push:bool}> */
     public function writes(?string $action = null): array
     {
-        $reads = ['self', 'probe', 'issue', 'branch', 'find_pr', 'pr', 'comments'];
+        $reads = ['self', 'probe', 'issue', 'branch', 'find_pr', 'pr', 'comments', 'check_runs', 'workflow_runs', 'workflow_run', 'check_annotations'];
 
         return array_values(array_filter($this->calls, static fn (array $call): bool => !in_array($call['action'], $reads, true) && ($action === null || $call['action'] === $action)));
+    }
+
+    /** @param array<string, mixed> $parameters */
+    private static function fakeRunId(array $parameters): ?int
+    {
+        foreach (['run_id', 'check_run_id'] as $key) {
+            $value = $parameters[$key] ?? null;
+            if (is_int($value) || (is_string($value) && ctype_digit($value))) {
+                return (int) $value;
+            }
+        }
+
+        return null;
     }
 }

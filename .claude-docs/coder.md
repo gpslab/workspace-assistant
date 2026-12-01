@@ -131,6 +131,48 @@ request creation finds the deterministic branch's existing open PR and restores 
 labels read current labels; comments carry a hidden response key and reconcile every result page. An
 exception after a write marks its outcome uncertain rather than authorizing a blind repeat.
 
+## Current-head CI readiness and classification
+
+`Coder\Ci\CiController` owns the `waiting_ci_review` job and decides when the standalone coder PR may
+leave draft. In one poll it reads the PR's current `head.sha` and `base.sha`, then every page of check
+runs and workflow runs for both heads (never only the first page). Readiness requires a non-empty set
+of completed green checks on the exact current head, none failing, and at least one `success`.
+`checks-none` and any pending check mean not ready, and every new head resets readiness and check
+events. Immediately before the `ready_for_review` publication the controller re-reads the head and the
+full check list and aborts if the head changed or any check is pending, while the C1d publication path
+keeps its lease, cancel, head and full-diff gates. Draft removal uses the coder actor, so the existing
+cold reviewer receives `ready_for_review`.
+
+`Coder\Ci\CheckClassifier` is a pure, I/O-free classifier with fixed constant tables. Green means
+`success`, `neutral` or `skipped`. Each non-green check of the current head is classified first-match:
+
+1. `uncertain` — `action_required`/`stale`, an unmapped conclusion, no resolvable identity, or
+   unreadable annotations/workflow run;
+2. `infrastructure` — `cancelled`/`timed_out`/`startup_failure`, or a `failure` whose annotations
+   match the fixed runner-loss signatures (runner lost communication, runner received a shutdown
+   signal, hosted compute agent lost — no generic disk/network messages);
+3. `base_failure` — the matched base check failed; no coder run and no rerun;
+4. `flaky` — `failure` with a different conclusion for the same check identity on the same head;
+5. `regression` — `failure` with the base check green or absent.
+
+A regression produces a single coder fix run (deduplicated by a processed head-bound event).
+Infrastructure and flaky produce bounded reruns (`rerun-failed-jobs`) with no code edit, counted per
+(job, head, check identity) from `coder_publications` rows so ceilings survive restart, and gated by
+backoff measured from the failed check's `completed_at`. Base failure, uncertain, an exhausted
+rerun/wait ceiling, and any 403 all move the job to `awaiting_action` with evidence in `last_error`
+and `diagnostics` — a 403 keeps only the status, endpoint and run id (no token or header) and never
+retries or escalates. A pending check or a pending base check is capped at two hours per head; expiry
+records the pending set as evidence and moves to `awaiting_action`. An `uncertain` rerun is reconciled
+by reading the run's `run_attempt`, and an `uncertain` ready by reading the PR `draft` flag, before
+either side effect repeats.
+
+All CI reads (check runs, workflow runs, annotations, PR and base reads) use `IdentityRouter::polling()`
+(the coder client). `ready_for_review` uses `IdentityRouter::READY` and bounded reruns use the new
+`IdentityRouter::CI_RERUN`, both routing to the coder client only; the reviewer client is never
+selected for a CI operation and no global `GH_TOKEN`/`GH_CONFIG_DIR` is switched. The rerun ceilings
+are initial, unmeasured defaults configured through `CODER_CI_*` and clamped in `Coder\Ci\Config`.
+Red default-branch CI remains outside the standalone worker.
+
 ## Terminal reconciliation and explicit retry
 
 `LifecycleController` maps a merged PR to `done`; a closed-unmerged PR, closed issue or author

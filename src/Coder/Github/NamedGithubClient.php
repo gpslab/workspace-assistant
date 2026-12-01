@@ -119,6 +119,43 @@ final class NamedGithubClient implements GithubClient
         $this->call('ready', $repository, ['number' => $number]);
     }
 
+    public function checkRuns(string $repository, string $headSha): array
+    {
+        $response = $this->call('check_runs', $repository, ['head' => $headSha]);
+
+        return array_values(array_filter($response, is_array(...)));
+    }
+
+    public function workflowRuns(string $repository, string $headSha): array
+    {
+        $response = $this->call('workflow_runs', $repository, ['head' => $headSha]);
+
+        return array_values(array_filter($response, is_array(...)));
+    }
+
+    public function workflowRun(string $repository, int $runId): array
+    {
+        return self::object($this->call('workflow_run', $repository, ['run_id' => $runId]));
+    }
+
+    public function checkAnnotations(string $repository, int $checkRunId): array
+    {
+        $response = $this->call('check_annotations', $repository, ['check_run_id' => $checkRunId]);
+        $messages = [];
+        foreach ($response as $annotation) {
+            if (is_array($annotation) && is_string($annotation['message'] ?? null)) {
+                $messages[] = $annotation['message'];
+            }
+        }
+
+        return $messages;
+    }
+
+    public function rerunFailedJobs(string $repository, int $runId): void
+    {
+        $this->call('rerun_failed_jobs', $repository, ['run_id' => $runId]);
+    }
+
     public function addLabel(string $repository, int $issueNumber, string $label): void
     {
         $this->call('add_label', $repository, ['number' => $issueNumber, 'label' => $label]);

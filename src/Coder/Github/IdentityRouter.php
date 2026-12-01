@@ -13,6 +13,7 @@ final readonly class IdentityRouter
     public const string PR_FIND = 'coder_pr_find';
     public const string PR_UPDATE = 'coder_pr_update';
     public const string READY = 'coder_ready_for_review';
+    public const string CI_RERUN = 'coder_ci_rerun';
     public const string LABEL = 'coder_lifecycle_label';
     public const string COMMENT = 'coder_comment';
     public const string REVIEW = 'reviewer_review';
@@ -28,7 +29,7 @@ final readonly class IdentityRouter
     {
         return match ($action) {
             self::PUSH, self::DELETE_BRANCH, self::PR_CREATE, self::PR_FIND, self::PR_UPDATE,
-            self::READY, self::LABEL, self::COMMENT => $this->coder,
+            self::READY, self::CI_RERUN, self::LABEL, self::COMMENT => $this->coder,
             self::REVIEW, self::EPIC => $this->reviewer,
             default => throw new \InvalidArgumentException("No explicit GitHub identity is configured for '{$action}'."),
         };

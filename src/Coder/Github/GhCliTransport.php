@@ -37,6 +37,11 @@ final readonly class GhCliTransport implements GithubTransport
             'add_label' => ['gh', 'api', '-X', 'POST', "repos/{$repo}/issues/{$number}/labels", '-f', 'labels[]='.(string) $parameters['label']],
             'remove_label' => ['gh', 'api', '-X', 'DELETE', "repos/{$repo}/issues/{$number}/labels/".rawurlencode((string) $parameters['label'])],
             'comment' => ['gh', 'api', '-X', 'POST', "repos/{$repo}/issues/{$number}/comments", '-f', 'body='.(string) $parameters['body']],
+            'check_runs' => ['gh', 'api', '--paginate', '--slurp', "repos/{$repo}/commits/".rawurlencode((string) $parameters['head']).'/check-runs?per_page=100'],
+            'workflow_runs' => ['gh', 'api', '--paginate', '--slurp', "repos/{$repo}/actions/runs?head_sha=".rawurlencode((string) $parameters['head']).'&per_page=100'],
+            'workflow_run' => ['gh', 'api', "repos/{$repo}/actions/runs/".(int) $parameters['run_id']],
+            'check_annotations' => ['gh', 'api', '--paginate', '--slurp', "repos/{$repo}/check-runs/".(int) $parameters['check_run_id'].'/annotations?per_page=100'],
+            'rerun_failed_jobs' => ['gh', 'api', '-X', 'POST', "repos/{$repo}/actions/runs/".(int) $parameters['run_id'].'/rerun-failed-jobs'],
             'push' => ['git', 'push', $url, (string) $parameters['head'].':refs/heads/'.$branch],
             default => throw new \InvalidArgumentException("Unknown GitHub transport action '{$action}'."),
         };
@@ -49,12 +54,17 @@ final readonly class GhCliTransport implements GithubTransport
         }
         $result = $this->run($argv, $cwd, $environment, $timeoutSeconds);
         if ($result['exit'] !== 0) {
-            if (in_array($action, ['branch', 'pr'], true) && str_contains($result['stderr'].$result['stdout'], 'HTTP 404')) {
+            $combined = $result['stderr'].$result['stdout'];
+            if (in_array($action, ['branch', 'pr'], true) && str_contains($combined, 'HTTP 404')) {
                 return [];
             }
-            throw new \RuntimeException('GitHub '.$action.' failed: '.trim($result['stderr']."\n".$result['stdout']));
+            $status = self::httpStatus($combined);
+            if ($status !== null) {
+                throw new GithubHttpException($status, self::endpoint($action, $repository, $parameters), self::runId($parameters), 'GitHub '.$action.' failed with HTTP '.$status.'.');
+            }
+            throw new \RuntimeException('GitHub '.$action.' failed: '.trim($combined));
         }
-        if (in_array($action, ['push', 'ready', 'delete_branch', 'add_label', 'remove_label'], true)) {
+        if (in_array($action, ['push', 'ready', 'delete_branch', 'add_label', 'remove_label', 'rerun_failed_jobs'], true)) {
             return [];
         }
         $decoded = json_decode($result['stdout'], true);
@@ -62,21 +72,8 @@ final readonly class GhCliTransport implements GithubTransport
             throw new \RuntimeException('GitHub '.$action.' returned an invalid JSON response.');
         }
 
-        if ($action === 'comments') {
-            $comments = [];
-            foreach ($decoded as $page) {
-                if (!is_array($page)) {
-                    throw new \RuntimeException('GitHub comments returned an invalid page.');
-                }
-                foreach ($page as $comment) {
-                    if (!is_array($comment)) {
-                        throw new \RuntimeException('GitHub comments returned an invalid comment.');
-                    }
-                    $comments[] = $comment;
-                }
-            }
-
-            return $comments;
+        if (in_array($action, ['comments', 'check_runs', 'workflow_runs', 'check_annotations'], true)) {
+            return $this->flattenPages($decoded, $action);
         }
 
         return $decoded;
@@ -93,6 +90,64 @@ final readonly class GhCliTransport implements GithubTransport
         $inherited = getenv();
 
         return Process::run($argv, $cwd, $timeoutSeconds, [...ExecutionEnvironment::sanitize($inherited), ...$environment]);
+    }
+
+    /** @param array<mixed> $decoded
+     * @return list<array<string, mixed>>
+     */
+    private function flattenPages(array $decoded, string $action): array
+    {
+        $items = [];
+        foreach ($decoded as $page) {
+            if (!is_array($page)) {
+                throw new \RuntimeException('GitHub '.$action.' returned an invalid page.');
+            }
+            foreach ($page as $item) {
+                if (!is_array($item)) {
+                    throw new \RuntimeException('GitHub '.$action.' returned an invalid record.');
+                }
+                $items[] = $item;
+            }
+        }
+
+        return $items;
+    }
+
+    private static function httpStatus(string $combined): ?int
+    {
+        if (preg_match('~HTTP\s+(\d{3})~', $combined, $matches) !== 1) {
+            return null;
+        }
+
+        return (int) $matches[1];
+    }
+
+    /** @param array<string, mixed> $parameters */
+    private static function endpoint(string $action, string $repository, array $parameters): string
+    {
+        $repo = self::repository($repository, $action);
+
+        return match ($action) {
+            'check_runs' => "repos/{$repo}/commits/".(string) ($parameters['head'] ?? '').'/check-runs',
+            'workflow_runs' => "repos/{$repo}/actions/runs",
+            'workflow_run' => "repos/{$repo}/actions/runs/".(int) ($parameters['run_id'] ?? 0),
+            'check_annotations' => "repos/{$repo}/check-runs/".(int) ($parameters['check_run_id'] ?? 0).'/annotations',
+            'rerun_failed_jobs' => "repos/{$repo}/actions/runs/".(int) ($parameters['run_id'] ?? 0).'/rerun-failed-jobs',
+            default => $action,
+        };
+    }
+
+    /** @param array<string, mixed> $parameters */
+    private static function runId(array $parameters): ?int
+    {
+        foreach (['run_id', 'check_run_id'] as $key) {
+            $value = $parameters[$key] ?? null;
+            if (is_int($value) || (is_string($value) && ctype_digit($value))) {
+                return (int) $value;
+            }
+        }
+
+        return null;
     }
 
     private static function repository(string $repository, string $action): string
