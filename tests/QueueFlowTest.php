@@ -1248,6 +1248,28 @@ final class QueueFlowTest extends TestCase
         self::assertSame([], glob($this->root.'/state/review-shas/*'), 'the file is removed with the run');
     }
 
+    public function testEpicReviewRunInstallsNoReviewStopHook(): void
+    {
+        $this->captureClaude();
+        $this->db->epicCreate('demo', 100, 1, [['task' => 'gpslab/ws#4', 'after' => []]], []);
+        ColdFindings::save(ColdFindings::path($this->root.'/state', 'demo', 'gpslab/ws#5'), [
+            'task' => 'gpslab/ws#4',
+            'pr' => 'gpslab/ws#5',
+            'head' => str_repeat('a', 40),
+            'findings' => [],
+        ]);
+
+        self::assertTrue($this->queueScheduler()->enqueueEpicRun('demo', Run::REVIEW, 'gpslab/ws#5'));
+        $this->call('startQueueHead');
+        $this->finishJob();
+
+        $captured = (string) file_get_contents($this->root.'/captured.txt');
+        // An epic review's verdict and coverage are the signal's job, not the review body, so it
+        // carries the commit hook (the SHA guard) but no review Stop hook.
+        self::assertStringNotContainsString('review-stop-hook.php', $captured);
+        self::assertStringContainsString('review-commit-hook.php', $captured);
+    }
+
     public function testEpicTickRunHasNoCommitHook(): void
     {
         $this->captureClaude();
@@ -2833,14 +2855,15 @@ final class QueueFlowTest extends TestCase
     /**
      * {@see opencodeSessions()}, plus the epic-signal env of every launch to signal.<n>: an epic run
      * carries `WORKSPACE_ASSISTANT_EPIC_SIGNAL`, a chat run does not, so the repeat of an epic review
-     * is told apart from a chat repeat by it.
+     * is told apart from a chat repeat by it. A `signal.src` in the run home is copied to the signal
+     * path, so a test can let the epic run finish through the signal.
      */
     private function opencodeEpicSessions(string ...$sets): void
     {
         foreach ($sets as $i => $ndjson) {
             file_put_contents($this->root.'/out.'.$i.'.ndjson', $ndjson."\n");
         }
-        file_put_contents($this->root.'/opencode', "#!/bin/sh\nd=\"$(dirname \"\$0\")\"\necho x >> \"\$d/calls.log\"\nn=\$(ls \"\$d\"/argv.* 2>/dev/null | wc -l)\nfor a in \"\$@\"; do printf '%s\\0' \"\$a\"; done > \"\$d/argv.\$n\"\nprintenv WORKSPACE_ASSISTANT_EPIC_SIGNAL > \"\$d/signal.\$n\"\ncat \"\$d/out.\$n.ndjson\"\n");
+        file_put_contents($this->root.'/opencode', "#!/bin/sh\nd=\"$(dirname \"\$0\")\"\necho x >> \"\$d/calls.log\"\nn=\$(ls \"\$d\"/argv.* 2>/dev/null | wc -l)\nfor a in \"\$@\"; do printf '%s\\0' \"\$a\"; done > \"\$d/argv.\$n\"\nprintenv WORKSPACE_ASSISTANT_EPIC_SIGNAL > \"\$d/signal.\$n\"\n[ -f \"\$d/signal.src\" ] && mkdir -p \"\$(dirname \"\$WORKSPACE_ASSISTANT_EPIC_SIGNAL\")\" && cp \"\$d/signal.src\" \"\$WORKSPACE_ASSISTANT_EPIC_SIGNAL\"\ncat \"\$d/out.\$n.ndjson\"\n");
         chmod($this->root.'/opencode', 0755);
     }
 
@@ -3126,16 +3149,32 @@ final class QueueFlowTest extends TestCase
         $this->finishJob();
 
         self::assertSame(1, $this->launches(), 'the epic review turn is not repeated when its review status is missing');
+        // The early return hands the run to the normal epic finish path: no missing-status marker and
+        // no warning in the reply (the review-body status check is the manual review's only).
+        self::assertStringNotContainsString((new Locale('en'))->t('result.review_status_missing'), $this->textsOfTopic());
+        self::assertSame([], glob($this->root.'/state/review-status-missing/*') ?: []);
     }
 
-    public function testOpencodeEpicReviewRunWithoutAStatusAgainIsNotRepeated(): void
+    public function testOpencodeEpicReviewRunFinishesThroughTheSignalWithoutAStatus(): void
     {
-        $withoutStatus = self::opencodeTurn('gh pr view 1');
-        $this->opencodeSessions($withoutStatus, $withoutStatus);
+        $head = str_repeat('a', 40);
+        ColdFindings::save(ColdFindings::path($this->root.'/state', 'demo', 'gpslab/ws#5'), [
+            'task' => 'gpslab/ws#4',
+            'pr' => 'gpslab/ws#5',
+            'head' => $head,
+            'findings' => [['id' => 'C1', 'source' => ColdFindings::SOURCE_INLINE, 'path' => 'src/X.php', 'line' => 7, 'body' => 'nope']],
+        ]);
+        file_put_contents($this->root.'/signal.src', '{"verdict":"approve","cold_findings":[{"id":"C1","verdict":"fixed","where":"src/X.php:7"}],"message":"epic review done"}');
+        $this->opencodeEpicSessions(self::opencodeTurn('gh pr view 1'));
         $this->startOpencodeEpicRun(Run::REVIEW);
         $this->finishJob();
 
-        self::assertSame(1, $this->launches(), 'a missing status again does not start a repeat epic run');
+        self::assertSame(1, $this->launches(), 'a missing review-body status is not a reason to repeat an epic review run');
+        // The run finished through the signal (the message it carries is delivered) instead of being
+        // stopped for a review status, and left no missing-status warning behind.
+        self::assertStringContainsString('epic review done', $this->textsOfTopic());
+        self::assertStringNotContainsString((new Locale('en'))->t('result.review_status_missing'), $this->textsOfTopic());
+        self::assertSame([], glob($this->root.'/state/review-status-missing/*') ?: []);
     }
 
     /**

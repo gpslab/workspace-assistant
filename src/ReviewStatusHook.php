@@ -17,7 +17,8 @@ use GpsLab\WorkspaceAssistant\Epic\ColdFindings;
  * `gh pr comment`, no status). The check does not set the status itself — the model does,
  * since it has the context (PR number, review body); the check only keeps the
  * turn from ending without it. On Claude Code the bot attaches it as a Stop hook via `--settings`,
- * only in review mode (see ClaudeRunner, JobRunner::launchJob), with the transcript as its input
+ * on a review-mode run that is not an epic review — an epic review's verdict and coverage are the
+ * signal's job (see ClaudeRunner, JobRunner::launchJob), with the transcript as its input
  * (bin/review-stop-hook.php). On an engine with no hook to attach it to (OpenCode) the Bot runs the
  * same check after the run instead, on the neutral record of the finished turn
  * ({@see TurnRecord}, {@see JobRunner::repeatReviewRun()}); the "this turn is the repeat" flag, which

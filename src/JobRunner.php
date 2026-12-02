@@ -192,7 +192,11 @@ final class JobRunner implements JobLauncher, RunControl
             }
         }
         $gateRunId = null;
-        $settingsJson = $mode === SystemPrompt::MODE_REVIEW ? ReviewStatusHook::settingsJson($this->config->stateDir, $this->config->forge) : '';
+        // An epic review's verdict and coverage are the signal's job, not the review body, so it carries
+        // no review Stop hook (and its post-run check is skipped, see repeatReviewRun()). Every other
+        // review-mode run — a manual review and a reseeded review run — keeps the Stop hook.
+        $reviewStop = $mode === SystemPrompt::MODE_REVIEW && $kind !== RunKind::KIND_EPIC;
+        $settingsJson = $reviewStop ? ReviewStatusHook::settingsJson($this->config->stateDir, $this->config->forge) : '';
         if ($gateKind !== null) {
             $gateRunId = $queueId.'-'.bin2hex(random_bytes(4));
             try {
@@ -212,7 +216,7 @@ final class JobRunner implements JobLauncher, RunControl
             $env[PmGateHook::KIND_ENV] = $gateKind;
             $env[PmGateHook::RUN_ENV] = $gateRunId;
             $env[PmGateHook::PHP_ENV] = PHP_BINARY;
-            $settingsJson = PmGateHook::settingsJson($this->config->stateDir, $gateKind, $gateRunId, $mode === SystemPrompt::MODE_REVIEW, $this->config->forge);
+            $settingsJson = PmGateHook::settingsJson($this->config->stateDir, $gateKind, $gateRunId, $reviewStop, $this->config->forge);
             // A formal review goes onto the reviewed commit: review mode and the epic review run.
             if ($mode === SystemPrompt::MODE_REVIEW || ($epicRun !== null && $epicRun['run'] === Run::REVIEW)) {
                 try {
@@ -658,7 +662,8 @@ final class JobRunner implements JobLauncher, RunControl
      * The post-run review status check of an engine whose Stop hook cannot continue a turn (OpenCode,
      * Kimi): the same {@see ReviewStatusHook} decision, taken by the Bot after the run, on the neutral
      * record of the finished turn ({@see TurnRecord}). A Claude Code review run needs none of this —
-     * its status is enforced by the Stop hook while the turn runs. An epic hot review
+     * its status is enforced by the Stop hook while the turn runs, and the hook is attached to every
+     * review-mode run except an epic review ({@see launchJob()}). An epic hot review
      * ({@see RunKind::KIND_EPIC} + {@see SystemPrompt::MODE_REVIEW}) is not repeated: its verdict and
      * coverage are the signal's job ({@see Epic\RunLifecycle::checkColdCoverage()}),
      * not the review body, so a missing review-body status is not a reason to repeat the turn.
