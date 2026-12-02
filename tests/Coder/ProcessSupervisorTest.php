@@ -71,6 +71,59 @@ final class ProcessSupervisorTest extends TestCase
         self::assertFalse($this->groupAlive($pgid));
     }
 
+    public function testCrashRecoveryReconcilesGroupWhoseSupervisorAlreadyExited(): void
+    {
+        $go = $this->root.'/go';
+        $memberFile = $this->root.'/member';
+        $pid = pcntl_fork();
+        self::assertGreaterThanOrEqual(0, $pid);
+        if ($pid === 0) {
+            // Group leader: its own session + process group, then a member that outlives it.
+            if (posix_setsid() === -1) {
+                posix_kill(posix_getpid(), SIGKILL);
+                exit(250);
+            }
+            $member = pcntl_fork();
+            if ($member === 0) {
+                usleep(5_000_000);
+                // A fork must not run the parent's PHPUnit shutdown handlers.
+                posix_kill(posix_getpid(), SIGKILL);
+                exit(250);
+            }
+            file_put_contents($memberFile, (string) $member);
+            $deadline = microtime(true) + 5;
+            while (!file_exists($go) && microtime(true) < $deadline) {
+                usleep(10_000);
+            }
+            posix_kill(posix_getpid(), SIGKILL);
+            exit(250);
+        }
+
+        $deadline = microtime(true) + 5;
+        $member = null;
+        while (microtime(true) < $deadline) {
+            $member = @file_get_contents($memberFile);
+            if (is_string($member) && ctype_digit($member)) {
+                break;
+            }
+            usleep(20_000);
+        }
+        self::assertNotNull($member, 'The headless group member did not appear.');
+
+        // Capture the durable identity while the leader is still alive, then let it exit so the
+        // group survives only through its member (a headless group).
+        $identity = ProcessSupervisor::identity($pid, 'headless-run');
+        file_put_contents($go, '1');
+        pcntl_waitpid($pid, $status);
+
+        self::assertTrue($this->groupAlive($pid), 'The member must keep the headless group alive.');
+        self::assertTrue(
+            ProcessSupervisor::reconcile($pid, 'headless-run', $identity),
+            'The headless group must be recognised and terminated.',
+        );
+        self::assertFalse($this->groupAlive($pid));
+    }
+
     private function groupAlive(int $pgid): bool
     {
         foreach (glob('/proc/[0-9]*') ?: [] as $path) {

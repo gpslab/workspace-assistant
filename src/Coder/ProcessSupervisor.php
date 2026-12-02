@@ -104,8 +104,10 @@ final class ProcessSupervisor
     }
 
     /**
-     * Stop a surviving group only when a live supervisor or engine matches the durable process start
-     * identity. A post-fork putenv() is not visible in /proc/<pid>/environ and is not an identity.
+     * Stop a surviving group only when it matches the durable process start identity: a live supervisor
+     * or engine with the recorded start time, or a group whose supervisor and engine have fully exited
+     * (their pids not reused) leaving only our own orphaned children. A post-fork putenv() is not visible
+     * in /proc/<pid>/environ and is not an identity.
      *
      * @param array<string, mixed> $identity
      */
@@ -254,16 +256,31 @@ final class ProcessSupervisor
         if ($bootId === '' || ($identity['boot_id'] ?? null) !== $bootId) {
             return false;
         }
+        $gone = false;
+        $present = false;
         foreach (['supervisor', 'engine'] as $kind) {
             $pid = $identity[$kind.'_pid'] ?? null;
             $started = $identity[$kind.'_start_time'] ?? null;
-            if (is_int($pid) && $pid > 0 && is_string($started) && $started !== ''
-                && posix_getpgid($pid) === $pgid && self::processStartTime($pid) === $started) {
+            if (!is_int($pid) || $pid < 1 || !is_string($started) || $started === '') {
+                continue;
+            }
+            $pgidNow = posix_getpgid($pid);
+            if ($pgidNow === $pgid && self::processStartTime($pid) === $started) {
                 return true;
+            }
+            if ($pgidNow === false && self::processStartTime($pid) === null) {
+                $gone = true;
+            } else {
+                $present = true;
             }
         }
 
-        return false;
+        // A surviving group whose recorded supervisor and engine have fully exited without their pids
+        // being reused is our own orphaned group: the leader died but its children still live in the
+        // group. Recognise it so crash recovery terminates the survivors instead of failing on a
+        // transient identity mismatch. A recycled pid (still present under a different identity) keeps
+        // the guard intact and is never terminated.
+        return $gone && !$present;
     }
 
     private static function processStartTime(int $pid): ?string
