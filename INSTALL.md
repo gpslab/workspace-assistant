@@ -387,7 +387,10 @@ When a repository is mapped to `coder`, the Bot additionally composes the public
 CI and trusted-review controllers once at startup and drives every controller-owned job with a
 bounded pass next to intake. A job that recorded a local publication request is published as a draft
 pull request whose title is the current issue title and whose body closes the issue; the job then
-moves to `waiting_ci_review`, where the pass polls lifecycle and current-head CI readiness. An
+moves to `waiting_ci_review`, where the pass polls lifecycle, current-head CI readiness and the
+trusted review loop. Once CI marks the pull request ready, the review loop collects trusted findings
+from the configured cold reviewer (and any explicitly allowlisted trusted humans) and drives a bounded
+coder fix run for the accepted findings. An
 escalated job keeps its pull request and is polled so a merged or closed pull request still reaches
 its terminal state and releases the worker slot. Each pass is capped by
 `CODER_CONTROLLER_MAX_JOBS` and `CODER_CONTROLLER_TICK_BUDGET` because the Bot loop is

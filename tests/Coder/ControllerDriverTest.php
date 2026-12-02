@@ -12,6 +12,9 @@ use GpsLab\WorkspaceAssistant\Coder\ControllerDriver;
 use GpsLab\WorkspaceAssistant\Coder\Publication\CleanupScheduler;
 use GpsLab\WorkspaceAssistant\Coder\Publication\LifecycleController;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationRefused;
+use GpsLab\WorkspaceAssistant\Coder\Review\Config as ReviewConfig;
+use GpsLab\WorkspaceAssistant\Coder\Review\ReviewController;
+use GpsLab\WorkspaceAssistant\Coder\Review\ReviewTrust;
 use GpsLab\WorkspaceAssistant\Coder\Routing;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Env;
@@ -33,6 +36,7 @@ final class ControllerDriverTest extends PublicationTestCase
             $publication,
             new LifecycleController($this->store, $this->clients, $publication, new CleanupScheduler($this->store, $this->root.'/managed', $this->worktreeRoot), fn (): int => $this->now),
             new CiController($this->store, $this->clients, $publication, new CheckClassifier(), new CiConfig(), fn (): int => $this->now),
+            new ReviewController($this->store, $this->clients, $publication, new ReviewTrust('human', 'reviewer', 'coder'), new ReviewConfig(), fn (): int => $this->now),
             fn (): int => $this->now,
         );
     }
@@ -242,6 +246,66 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertNotNull($job);
         $pr = $this->transport->pullRequests['acme/repo#'.$job['pull_request_number']];
         self::assertFalse($pr['draft'], 'The controller pass must poll CI and mark a green current head ready.');
+    }
+
+    public function testPollsReviewForAWaitingCiReviewJob(): void
+    {
+        $request = $this->job();
+        $driver = $this->driver();
+        $driver->poll();
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state']);
+        $number = $job['pull_request_number'];
+        self::assertIsInt($number);
+
+        // CI is green on the current head and a trusted finding exists: the combined poll must mark the
+        // head ready, then run the review loop and request a fix run.
+        $this->now = 110;
+        $this->transport->checkRuns['acme/repo:'.$request->head] = [self::checkRun(100, 'success')];
+        $this->transport->workflowRuns['acme/repo:'.$request->head] = [self::workflowRun(10, 500, 'success')];
+        $this->transport->reviews['acme/repo#'.$number] = [[
+            'id' => 42, 'user' => ['login' => 'reviewer'], 'body' => 'Fix this.', 'commit_id' => $request->head, 'state' => 'changes_requested',
+        ]];
+
+        $driver->poll();
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::RUNNING, $job['state'], 'The controller pass must poll review and request a fix run for a trusted finding.');
+        self::assertSame('finding', $job['fix_run_evidence']['kind'] ?? null);
+        self::assertFalse($this->transport->pullRequests['acme/repo#'.$number]['draft'], 'CI must mark the head ready before the review loop runs.');
+    }
+
+    public function testDoesNotPollReviewWhileCiIsPendingEvenForANonDraftPullRequest(): void
+    {
+        $request = $this->job();
+        $driver = $this->driver();
+        $driver->poll();
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state']);
+        $number = $job['pull_request_number'];
+        self::assertIsInt($number);
+
+        // The pull request is non-draft (e.g. a human undrafted it, or a previous head was already
+        // ready) but the current head's CI is still pending. A trusted finding exists on this head, but
+        // the review loop must not start a fix run before CI has resolved.
+        $this->now = 110;
+        $this->transport->pullRequests['acme/repo#'.$number]['draft'] = false;
+        $this->transport->checkRuns['acme/repo:'.$request->head] = [self::checkRun(100, null, 'in_progress')];
+        $this->transport->workflowRuns['acme/repo:'.$request->head] = [self::workflowRun(10, 500, null, 'in_progress')];
+        $this->transport->reviews['acme/repo#'.$number] = [[
+            'id' => 42, 'user' => ['login' => 'reviewer'], 'body' => 'Fix this.', 'commit_id' => $request->head, 'state' => 'changes_requested',
+        ]];
+
+        $driver->poll();
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state'], 'Pending CI must not let a trusted finding start a fix run.');
+        self::assertFalse($job['fix_run_requested']);
+        self::assertSame([], $this->store->findings($request->jobId), 'The review loop must not collect findings while CI is pending.');
     }
 
     public function testControllerTokenNeverPersistsInDiagnostics(): void

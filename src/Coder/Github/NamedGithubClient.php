@@ -94,6 +94,20 @@ final class NamedGithubClient implements GithubClient
         return array_values(array_filter($response, is_array(...)));
     }
 
+    public function reviews(string $repository, int $pullRequestNumber): array
+    {
+        $response = $this->call('reviews', $repository, ['number' => $pullRequestNumber]);
+
+        return array_values(array_filter($response, is_array(...)));
+    }
+
+    public function reviewComments(string $repository, int $pullRequestNumber): array
+    {
+        $response = $this->call('review_comments', $repository, ['number' => $pullRequestNumber]);
+
+        return array_values(array_filter($response, is_array(...)));
+    }
+
     public function push(string $repository, string $branch, string $worktree, string $expectedHead): void
     {
         $this->call('push', $repository, ['branch' => $branch, 'worktree' => $worktree, 'head' => $expectedHead], true);

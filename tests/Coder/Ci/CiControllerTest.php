@@ -88,7 +88,7 @@ final class CiControllerTest extends PublicationTestCase
         $request = $this->publishedJob();
         $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'success')], [self::workflowRun(10, 500, 'success')]);
 
-        self::assertNull($this->ci()->poll($request));
+        self::assertSame(CiController::READY, $this->ci()->poll($request));
         self::assertFalse($this->transport->pullRequests['acme/repo#70']['draft']);
         $ready = $this->transport->writes('ready');
         self::assertCount(1, $ready);
@@ -106,7 +106,7 @@ final class CiControllerTest extends PublicationTestCase
         self::assertNotNull($token);
         self::assertTrue($this->store->renewControllerLease($request->jobId, $request->workerId, $token, 300, $this->now));
 
-        self::assertNull($this->ci()->poll($request));
+        self::assertSame(CiController::READY, $this->ci()->poll($request));
         self::assertFalse($this->transport->pullRequests['acme/repo#70']['draft']);
         self::assertCount(1, $this->transport->writes('ready'));
     }
@@ -370,7 +370,7 @@ final class CiControllerTest extends PublicationTestCase
             self::assertStringContainsString('reconciliation', $e->getMessage());
         }
 
-        self::assertNull($this->ci()->poll($request));
+        self::assertSame(CiController::READY, $this->ci()->poll($request));
         self::assertCount(1, $this->transport->writes('ready'));
         self::assertFalse($this->transport->pullRequests['acme/repo#70']['draft']);
     }

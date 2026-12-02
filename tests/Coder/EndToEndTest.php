@@ -20,6 +20,9 @@ use GpsLab\WorkspaceAssistant\Coder\Publication\Config as PublicationConfig;
 use GpsLab\WorkspaceAssistant\Coder\Publication\DiffGuard;
 use GpsLab\WorkspaceAssistant\Coder\Publication\LifecycleController;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
+use GpsLab\WorkspaceAssistant\Coder\Review\Config as ReviewConfig;
+use GpsLab\WorkspaceAssistant\Coder\Review\ReviewController;
+use GpsLab\WorkspaceAssistant\Coder\Review\ReviewTrust;
 use GpsLab\WorkspaceAssistant\Coder\Routing;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Coder\Worker;
@@ -183,6 +186,7 @@ final class EndToEndTest extends TestCase
             new CleanupScheduler($this->store, $this->repository, $this->worktreeDir), $clock,
         );
         $ci = new CiController($this->store, $this->clients, $publication, new CheckClassifier(), new CiConfig(), $clock);
+        $review = new ReviewController($this->store, $this->clients, $publication, new ReviewTrust('human', 'reviewer', 'coder'), new ReviewConfig(), $clock);
 
         return new ControllerDriver(
             $this->store,
@@ -191,6 +195,7 @@ final class EndToEndTest extends TestCase
             $publication,
             $lifecycle,
             $ci,
+            $review,
             $clock,
         );
     }

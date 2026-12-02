@@ -949,7 +949,7 @@ final class WorkerTest extends TestCase
         // After the controller driver renews its lease, CI polling still advances the published PR.
         self::assertTrue($this->store->renewControllerLease($id, $workerId, $controller['token'], 300, $advanced));
         $this->setChecks('example/repo', $request->head, [self::checkRun(100, 'success')], [self::workflowRun(10, 500, 'success')]);
-        self::assertNull($this->ciController(static fn (): int => $advanced)->poll($request));
+        self::assertSame(CiController::READY, $this->ciController(static fn (): int => $advanced)->poll($request));
         self::assertFalse($this->transport->pullRequests['example/repo#70']['draft'] ?? true, 'CI polling must mark the published PR ready.');
         self::assertCount(1, $this->transport->writes('ready'));
     }
