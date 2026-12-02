@@ -331,6 +331,14 @@ final class RunLifecycle
      * review again. On the last attempt the task is blocked with the mark kept, and the topic is told
      * once. The message carries no error text on purpose: a provider error may quote an API key URL.
      *
+     * A failed run whose review is already published on this head did publish and then died (credit
+     * exhaustion, engine cut-off) before writing the signal file. Re-offering the head would publish
+     * a duplicate review. An APPROVED verdict is applied instead — the coverage the signal would have
+     * recorded is written, so the merge gate opens without a re-review. Any other verdict keeps the
+     * head reviewed and is not re-queued: the merge gate waits for a new commit. In both cases the
+     * rest of the lost signal (added tasks, hold, blocked, done) is not applied and is called out in
+     * the topic message and `failures.log`.
+     *
      * @param string $pr `repo#N`
      */
     private function handleFailedReview(string $slug, string $pr): void
@@ -351,18 +359,33 @@ final class RunLifecycle
         }
 
         // A failed run whose review is already published on this head did publish and then died
-        // (credit exhaustion, engine cut-off) before writing the signal file. Clearing
-        // `reviewed_head` would re-offer the same head and publish a duplicate review, so the
-        // head stays reviewed and the operator is told once. A forge that cannot answer is
-        // indistinguishable from "no review": keep the current bounded retry.
+        // (credit exhaustion, engine cut-off) before writing the signal file. Re-offering the head
+        // would publish a duplicate review. A forge that cannot answer is indistinguishable from
+        // "no review": keep the current bounded retry.
         if ($this->forge !== null) {
             try {
                 $state = $this->forge->taskState($cold['task'], Run::marker($slug), null);
                 if ($state->epicReviewHead === $cold['head']) {
+                    if ($state->epicVerdict === 'APPROVED') {
+                        // An approval means the cold findings were covered: record the coverage the
+                        // signal would have written, so the merge gate opens without a duplicate
+                        // review. The rest of the lost signal is not applied.
+                        $this->db->epicSetTaskCounter($slug, $cold['task'], 'coverage_head', $cold['head']);
+                        $this->db->epicSetTaskCounter($slug, $cold['task'], 'review_failures', '');
+                        $this->notifier->notifyEpic($slug, $this->locale->t('gate.review_approved_after_death', ['task' => $cold['task'], 'head' => $cold['head']]));
+                        $this->failLog(
+                            $this->config->stateDir.'/epics/'.$slug,
+                            "approved review already published on head {$cold['head']} (task {$cold['task']}): the run published it and then died before writing the signal file, so the coverage is applied and the rest of the signal (added tasks, hold, blocked, done) is lost",
+                            null,
+                        );
+
+                        return;
+                    }
+
                     $this->notifier->notifyEpic($slug, $this->locale->t('gate.review_already_published', ['task' => $cold['task'], 'head' => $cold['head']]));
                     $this->failLog(
                         $this->config->stateDir.'/epics/'.$slug,
-                        "review already published on head {$cold['head']} (task {$cold['task']}): the run published it and then died before writing the signal file, so the head is not re-queued",
+                        "review already published on head {$cold['head']} (task {$cold['task']}): the run published it and then died before writing the signal file, so the head is not re-queued and the rest of the signal (added tasks, hold, blocked, done) is lost",
                         null,
                     );
 

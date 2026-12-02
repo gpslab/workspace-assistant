@@ -805,13 +805,13 @@ final class FlowTest extends TestCase
     }
 
     /** An orchestrator with the epic's a#1 PR open, quiet and ready for the hot review on `h1`. */
-    private function orchestratorWithOpenPr(?string $epicReviewHead = null, bool $forgeFails = false): \GpsLab\WorkspaceAssistant\Epic\Orchestrator
+    private function orchestratorWithOpenPr(?string $epicReviewHead = null, bool $forgeFails = false, ?string $epicVerdict = null): \GpsLab\WorkspaceAssistant\Epic\Orchestrator
     {
         require_once __DIR__.'/OrchestratorTest.php';
         $gh = new FakeGitHub();
         $gh->states['a#1'] = new TaskState(
             'a#1', [], TaskState::OPEN, 5, 'h1', TaskState::CHECKS_GREEN, TaskState::MERGEABLE_YES,
-            lastActivityAt: time() - 3600, coldReviewDone: true, epicReviewHead: $epicReviewHead,
+            lastActivityAt: time() - 3600, coldReviewDone: true, epicReviewHead: $epicReviewHead, epicVerdict: $epicVerdict,
         );
         $gh->fail = $forgeFails;
         $this->buildBot(0, '', null, $gh);
@@ -857,6 +857,53 @@ final class FlowTest extends TestCase
         // The next poll does not offer the same head for review again.
         $this->orchestratorWithOpenPr('h1')->poll();
         self::assertSame([], $this->db->epicReviewPrs('demo'));
+    }
+
+    public function testFailedReviewRunWithPublishedApprovedReviewAppliesCoverageAndOpensTheMergeGate(): void
+    {
+        require_once __DIR__.'/OrchestratorTest.php';
+        $this->startEpic();
+        $gh = new FakeGitHub();
+        $gh->states['a#1'] = new TaskState(
+            'a#1', [], TaskState::OPEN, 5, 'h1', TaskState::CHECKS_GREEN, TaskState::MERGEABLE_YES,
+            lastActivityAt: time() - 3600, coldReviewDone: true, epicReviewHead: 'h1', epicVerdict: 'APPROVED',
+        );
+        $this->buildBot(0, '', null, $gh);
+        $orchestrator = (new \ReflectionProperty(Bot::class, 'orchestrator'))->getValue($this->bot);
+        self::assertInstanceOf(\GpsLab\WorkspaceAssistant\Epic\Orchestrator::class, $orchestrator);
+
+        $this->storeCold([], 'h1');
+        $this->db->epicSetTaskCounter('demo', 'a#1', 'reviewed_head', 'h1');
+        $this->failRun();
+
+        $this->runEpic(Run::REVIEW, 'a#5');
+
+        $counters = $this->counters();
+        self::assertSame('h1', $counters['coverage_head']);
+        self::assertSame('h1', $counters['reviewed_head']);
+        self::assertStringContainsString('is APPROVED', $this->allText());
+
+        // The merge gate opens on the next poll without a duplicate review.
+        $orchestrator->poll();
+        self::assertSame(['a#1 5'], $gh->merged);
+        self::assertSame([], $this->db->epicReviewPrs('demo'));
+    }
+
+    public function testFailedReviewRunWithPublishedReviewStatesTheLostSignalContent(): void
+    {
+        $this->startEpic();
+        $this->orchestratorWithOpenPr('h1');
+        $this->storeCold([], 'h1');
+        $this->db->epicSetTaskCounter('demo', 'a#1', 'reviewed_head', 'h1');
+        // The run died before writing the signal file, so whatever the signal would have applied
+        // beyond the review is lost — the message says so and nothing of it is applied.
+        $this->failRun();
+
+        $this->runEpic(Run::REVIEW, 'a#5');
+
+        self::assertStringContainsString('added tasks, hold, blocked, done', $this->allText());
+        self::assertSame(['a#1', 'a#2'], array_column($this->db->epicTasks('demo'), 'task'));
+        self::assertFalse(array_column($this->db->epicTasks('demo'), null, 'task')['a#1']['hold']);
     }
 
     public function testFailedReviewRunWithReviewOnAnotherHeadKeepsBoundedRetry(): void
