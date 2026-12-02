@@ -29,11 +29,18 @@ final class CheckRunner
         ?\Closure $onTick = null,
         bool $dedicatedGroup = false,
         ?\Closure $onGroupStart = null,
+        ?string $runId = null,
     ): array {
+        // The per-run marker is set in the environment before exec, so every check descendant carries
+        // it in /proc/<pid>/environ. It is what crash recovery uses to recognise an orphaned group.
+        $environment = $this->environment;
+        if ($runId !== null && $runId !== '') {
+            $environment[ProcessSupervisor::RUN_ID_ENV] = $runId;
+        }
         $records = [];
         foreach ($commands as $argv) {
             $started = microtime(true);
-            $result = Process::run($argv, $worktree, $this->timeout, $this->environment, $onTick, $dedicatedGroup, $onGroupStart);
+            $result = Process::run($argv, $worktree, $this->timeout, $environment, $onTick, $dedicatedGroup, $onGroupStart);
             $records[] = [
                 'argv' => $argv,
                 'exit' => $result['exit'],
