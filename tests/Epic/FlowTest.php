@@ -516,7 +516,7 @@ final class FlowTest extends TestCase
         }
     }
 
-    public function testRunKindReachesPmGateHookAndReviewKeepsStopHook(): void
+    public function testRunKindReachesPmGateHookWithoutReviewStopHook(): void
     {
         $this->startEpic();
         $expected = [Run::TICK => 'tick', Run::FINAL => 'final', Run::REVIEW => 'epic_review'];
@@ -527,7 +527,7 @@ final class FlowTest extends TestCase
 
             $args = $this->args();
             self::assertMatchesRegularExpression("~pm-gate-hook\\.php' '[^']+' '{$kind}' '\\d+-[0-9a-f]+'~", $args, $run);
-            self::assertSame($run === Run::REVIEW, str_contains($args, 'review-stop-hook.php'), $run);
+            self::assertStringNotContainsString('review-stop-hook.php', $args, $run);
         }
         self::assertSame([], glob($this->root.'/state/pm-gate/*') ?: [], 'the gate files are removed after the run');
     }
