@@ -102,6 +102,7 @@ final class ProcessSupervisorTest extends TestCase
 
     public function testCrashRecoveryRefusesLivePidWhoseRecordedStartTimeDiffers(): void
     {
+        $readyFile = $this->root.'/ready';
         $pid = pcntl_fork();
         self::assertGreaterThanOrEqual(0, $pid);
         if ($pid === 0) {
@@ -111,10 +112,18 @@ final class ProcessSupervisorTest extends TestCase
                 posix_kill(posix_getpid(), SIGKILL);
                 exit(250);
             }
+            file_put_contents($readyFile, '1');
             usleep(5_000_000);
             posix_kill(posix_getpid(), SIGKILL);
             exit(250);
         }
+
+        // Wait until the leader has setsid()ed, so its process group is ours before we observe it.
+        $deadline = microtime(true) + 5;
+        while (!file_exists($readyFile) && microtime(true) < $deadline) {
+            usleep(10_000);
+        }
+        self::assertFileExists($readyFile, 'The group leader must setsid() before the parent observes it.');
 
         $identity = ProcessSupervisor::identity($pid, 'reused-run');
         $identity['supervisor_start_time'] = (string) (((int) $identity['supervisor_start_time']) + 1);
