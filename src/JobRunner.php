@@ -192,7 +192,11 @@ final class JobRunner implements JobLauncher, RunControl
             }
         }
         $gateRunId = null;
-        $settingsJson = $mode === SystemPrompt::MODE_REVIEW ? ReviewStatusHook::settingsJson($this->config->stateDir, $this->config->forge) : '';
+        // An epic review's verdict and coverage are the signal's job, not the review body, so it carries
+        // no review Stop hook (and its post-run check is skipped, see repeatReviewRun()). Every other
+        // review-mode run — a manual review and a reseeded review run — keeps the Stop hook.
+        $reviewStop = $mode === SystemPrompt::MODE_REVIEW && $kind !== RunKind::KIND_EPIC;
+        $settingsJson = $reviewStop ? ReviewStatusHook::settingsJson($this->config->stateDir, $this->config->forge) : '';
         if ($gateKind !== null) {
             $gateRunId = $queueId.'-'.bin2hex(random_bytes(4));
             try {
@@ -212,7 +216,7 @@ final class JobRunner implements JobLauncher, RunControl
             $env[PmGateHook::KIND_ENV] = $gateKind;
             $env[PmGateHook::RUN_ENV] = $gateRunId;
             $env[PmGateHook::PHP_ENV] = PHP_BINARY;
-            $settingsJson = PmGateHook::settingsJson($this->config->stateDir, $gateKind, $gateRunId, $mode === SystemPrompt::MODE_REVIEW, $this->config->forge);
+            $settingsJson = PmGateHook::settingsJson($this->config->stateDir, $gateKind, $gateRunId, $reviewStop, $this->config->forge);
             // A formal review goes onto the reviewed commit: review mode and the epic review run.
             if ($mode === SystemPrompt::MODE_REVIEW || ($epicRun !== null && $epicRun['run'] === Run::REVIEW)) {
                 try {
@@ -658,10 +662,11 @@ final class JobRunner implements JobLauncher, RunControl
      * The post-run review status check of an engine whose Stop hook cannot continue a turn (OpenCode,
      * Kimi): the same {@see ReviewStatusHook} decision, taken by the Bot after the run, on the neutral
      * record of the finished turn ({@see TurnRecord}). A Claude Code review run needs none of this —
-     * its status is enforced by the Stop hook while the turn runs. The epic hot review
-     * ({@see RunKind::KIND_EPIC} + {@see SystemPrompt::MODE_REVIEW}) is checked the same way: its
-     * finding ids are null ({@see ReviewStatusHook} — the epic run's coverage is the signal, not the
-     * review body), and the repeat is a full epic run of the same slug and run kind.
+     * its status is enforced by the Stop hook while the turn runs, and the hook is attached to every
+     * review-mode run except an epic review ({@see launchJob()}). An epic hot review
+     * ({@see RunKind::KIND_EPIC} + {@see SystemPrompt::MODE_REVIEW}) is not repeated: its verdict and
+     * coverage are the signal's job ({@see Epic\RunLifecycle::checkColdCoverage()}),
+     * not the review body, so a missing review-body status is not a reason to repeat the turn.
      *
      * false — the run is over as usual: it is not the review run this check is about, the turn passed,
      * or its missing status was recorded by the marker of {@see ReviewStatusHook::markMissing()} (the
@@ -683,7 +688,7 @@ final class JobRunner implements JobLauncher, RunControl
         // to re-ask a session that did not answer.
         if ($context === null || $turn === null
             || $this->config->hasContinuableStopHook()
-            || ($kind !== RunKind::KIND_CHAT && $kind !== RunKind::KIND_EPIC)
+            || $kind !== RunKind::KIND_CHAT
             || $mode !== SystemPrompt::MODE_REVIEW
             || $claude->isError
             || $claude->sessionId === null) {
@@ -691,10 +696,9 @@ final class JobRunner implements JobLauncher, RunControl
         }
 
         $ids = $this->reviewFindingIds();
-        // The manual review's marker (run id + reviewed SHA) carries over to the check; an epic review
-        // run keeps its own `epic:` marker, so it passes no marker.
-        $markerRunId = $kind === RunKind::KIND_CHAT ? (string) ($context['pm_gate_run_id'] ?? '') : '';
-        $markerShas = $kind === RunKind::KIND_CHAT ? (array) ($context['review_shas'] ?? []) : [];
+        // The manual review's marker (run id + reviewed SHA) carries over to the check.
+        $markerRunId = (string) ($context['pm_gate_run_id'] ?? '');
+        $markerShas = (array) ($context['review_shas'] ?? []);
         // Whether this is the run after the repeat: on Claude Code the same question is what
         // `stop_hook_active` of the second stop answers.
         $decision = ReviewStatusHook::decideTurn($turn, $context['review_repeated'] ?? false, $ids, $markerRunId, $markerShas);
@@ -723,11 +727,8 @@ final class JobRunner implements JobLauncher, RunControl
         try {
             // The findings of this review are passed on: the repeat answers for the same list. The
             // outbox files of the finished run are kept (clearOutbox=false) and go out with the
-            // repeat's reply when it is delivered. An epic review repeats as an epic run: the same
-            // kind, slug and run, so the repeat is a full epic run judged by its signal again. The
-            // manual review repeat also carries the same reviewed SHAs, so its marker and SHA binding
-            // stay bound to the same commits.
-            $isEpic = $kind === RunKind::KIND_EPIC;
+            // repeat's reply when it is delivered. The repeat also carries the same reviewed SHAs,
+            // so its marker and SHA binding stay bound to the same commits.
             $error = $this->launchJob(
                 $context['chat_id'],
                 $context['thread_id'],
@@ -738,8 +739,8 @@ final class JobRunner implements JobLauncher, RunControl
                 null,
                 SystemPrompt::MODE_REVIEW,
                 $context['queue_id'],
-                $isEpic ? $context['epic_slug'] : null,
-                $isEpic ? $context['epic_run'] : null,
+                null,
+                null,
                 idsPath: $context['ids_path'] ?? null,
                 localeCode: $context['locale'],
                 reviewShas: $markerShas,
