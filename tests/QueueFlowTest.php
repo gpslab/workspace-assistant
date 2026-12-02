@@ -3116,7 +3116,7 @@ final class QueueFlowTest extends TestCase
         self::assertStringNotContainsString((new Locale('en'))->t('result.review_status_missing'), $this->textsOfTopic());
     }
 
-    public function testOpencodeEpicReviewRunWithoutAStatusIsRepeatedOnce(): void
+    public function testOpencodeEpicReviewRunWithoutAStatusIsNotRepeated(): void
     {
         $this->opencodeEpicSessions(
             self::opencodeTurn('gh pr view 1'),
@@ -3125,23 +3125,17 @@ final class QueueFlowTest extends TestCase
         $this->startOpencodeEpicRun(Run::REVIEW);
         $this->finishJob();
 
-        self::assertSame(2, $this->launches(), 'the epic review turn is repeated once when its review status is missing');
-        // The repeat is a full epic run again (the same signalled run, not a chat run): the second
-        // launch carries the epic signal env of the `demo` epic.
-        self::assertSame(
-            $this->root.'/state/epics/demo/signal.json',
-            trim((string) file_get_contents($this->root.'/signal.1')),
-        );
+        self::assertSame(1, $this->launches(), 'the epic review turn is not repeated when its review status is missing');
     }
 
-    public function testOpencodeEpicReviewRunWithoutAStatusAgainIsReleasedWithAMarker(): void
+    public function testOpencodeEpicReviewRunWithoutAStatusAgainIsNotRepeated(): void
     {
         $withoutStatus = self::opencodeTurn('gh pr view 1');
         $this->opencodeSessions($withoutStatus, $withoutStatus);
         $this->startOpencodeEpicRun(Run::REVIEW);
         $this->finishJob();
 
-        self::assertSame(2, $this->launches(), 'a missing status again does not start a third epic run');
+        self::assertSame(1, $this->launches(), 'a missing status again does not start a repeat epic run');
     }
 
     /**
