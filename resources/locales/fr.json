@@ -52,6 +52,8 @@
     "epicrun.tails_ceiling": "Epic {slug} : le troisième tour de tâches de suivi ne démarre pas, les tâches supplémentaires du signal ont été écartées (plafond — {rounds} tours).",
     "epicrun.task_not_in_epic": "la tâche {ref} ne fait pas partie de l'epic",
     "gate.review_failed": "{task} : la revue de l'epic de la pull request a échoué {count} fois sur le même head sans revue réussie entre-temps — la tâche est arrêtée (blocked). La raison figure dans failures.log de l'epic ; corrigez la cause puis /epic resume.",
+    "gate.review_already_published": "{task} : la revue de l'epic est déjà publiée sur le head {head} (le run l'a publiée puis est mort avant d'écrire le fichier signal) — le head reste revu et n'est pas remis en file. Ce que le signal aurait fait au-delà de la revue (tâches ajoutées, hold, blocked, done) est perdu.",
+    "gate.review_approved_after_death": "{task} : la revue de l'epic du head {head} est APPROUVÉE (le run l'a publiée puis est mort avant d'écrire le fichier signal) — la couverture est appliquée pour ouvrir la porte de fusion et le head n'est pas remis en file. Ce que le signal aurait fait au-delà de la revue (tâches ajoutées, hold, blocked, done) est perdu.",
     "gate.kimi_home_agents": "le répertoire home contient un répertoire .agents, que chaque exécution Kimi lit (agents, skills et AGENTS.md) même avec un home déplacé.",
     "gate.kimi_protocol_unknown": "la version de protocole {version} des sessions Kimi est inconnue du bot.",
     "gate.kimi_self_test_failed": "le shim du contrôle échoue à son autotest : {detail}.",
