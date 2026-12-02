@@ -71,26 +71,104 @@ final class ProcessSupervisorTest extends TestCase
         self::assertFalse($this->groupAlive($pgid));
     }
 
-    public function testCrashRecoveryReconcilesGroupWhoseSupervisorAlreadyExited(): void
+    public function testCrashRecoveryReconcilesHeadlessGroupWhoseMembersCarryTheRunMarker(): void
+    {
+        [$pid, , $identity] = $this->forkHeadlessGroup('headless-run', [ProcessSupervisor::RUN_ID_ENV => 'headless-run']);
+
+        self::assertTrue($this->groupAlive($pid), 'The member must keep the headless group alive.');
+        self::assertTrue(
+            ProcessSupervisor::reconcile($pid, 'headless-run', $identity),
+            'The headless group whose members carry the run marker must be recognised and terminated.',
+        );
+        self::assertFalse($this->groupAlive($pid), 'The marker-carrying member must be terminated.');
+    }
+
+    public function testCrashRecoveryRefusesHeadlessGroupWhoseMembersLackTheRunMarker(): void
+    {
+        [$pid, , $identity] = $this->forkHeadlessGroup('headless-run', []);
+
+        self::assertTrue($this->groupAlive($pid), 'The member must keep the headless group alive.');
+        try {
+            ProcessSupervisor::reconcile($pid, 'headless-run', $identity);
+            self::fail('An unrelated headless group must not be terminated.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('does not match', $e->getMessage());
+        }
+        self::assertTrue($this->groupAlive($pid), 'The unrelated headless group must survive.');
+
+        ProcessSupervisor::terminateGroup($pid);
+        self::assertFalse($this->groupAlive($pid));
+    }
+
+    public function testCrashRecoveryRefusesLivePidWhoseRecordedStartTimeDiffers(): void
+    {
+        $pid = pcntl_fork();
+        self::assertGreaterThanOrEqual(0, $pid);
+        if ($pid === 0) {
+            // A live group leader that stays alive: the recorded identity claims a different start
+            // time, as if the pid had been reused by an unrelated process.
+            if (posix_setsid() === -1) {
+                posix_kill(posix_getpid(), SIGKILL);
+                exit(250);
+            }
+            usleep(5_000_000);
+            posix_kill(posix_getpid(), SIGKILL);
+            exit(250);
+        }
+
+        $identity = ProcessSupervisor::identity($pid, 'reused-run');
+        $identity['supervisor_start_time'] = (string) (((int) $identity['supervisor_start_time']) + 1);
+
+        self::assertTrue($this->groupAlive($pid), 'The live leader must keep the group alive.');
+        try {
+            ProcessSupervisor::reconcile($pid, 'reused-run', $identity);
+            self::fail('A reused pid with a different start time must not be terminated.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('does not match', $e->getMessage());
+        }
+        self::assertTrue($this->groupAlive($pid), 'The reused-pid group must survive.');
+
+        ProcessSupervisor::terminateGroup($pid);
+        self::assertFalse($this->groupAlive($pid));
+    }
+
+    /**
+     * Fork a group leader that setsid()s, spawns an exec'd member with the given environment, then
+     * exits, leaving a headless group. Returns the leader pid, the member pid and the durable identity
+     * captured while the leader was still alive.
+     *
+     * @param array<string, string> $memberEnv
+     *
+     * @return array{0: int, 1: string, 2: array<string, mixed>}
+     */
+    private function forkHeadlessGroup(string $runId, array $memberEnv): array
     {
         $go = $this->root.'/go';
         $memberFile = $this->root.'/member';
         $pid = pcntl_fork();
         self::assertGreaterThanOrEqual(0, $pid);
         if ($pid === 0) {
-            // Group leader: its own session + process group, then a member that outlives it.
+            // Group leader: its own session + process group, then an exec'd member that outlives it.
             if (posix_setsid() === -1) {
                 posix_kill(posix_getpid(), SIGKILL);
                 exit(250);
             }
-            $member = pcntl_fork();
-            if ($member === 0) {
-                usleep(5_000_000);
-                // A fork must not run the parent's PHPUnit shutdown handlers.
+            $pipes = [];
+            $proc = proc_open(
+                [PHP_BINARY, '-r', 'usleep(5000000); exit(0);'],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes,
+                $this->root,
+                $memberEnv,
+            );
+            if (!is_resource($proc)) {
                 posix_kill(posix_getpid(), SIGKILL);
                 exit(250);
             }
-            file_put_contents($memberFile, (string) $member);
+            file_put_contents($memberFile, (string) proc_get_status($proc)['pid']);
+            fclose($pipes[0]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
             $deadline = microtime(true) + 5;
             while (!file_exists($go) && microtime(true) < $deadline) {
                 usleep(10_000);
@@ -108,20 +186,15 @@ final class ProcessSupervisorTest extends TestCase
             }
             usleep(20_000);
         }
-        self::assertNotNull($member, 'The headless group member did not appear.');
+        self::assertIsString($member, 'The headless group member did not appear.');
 
-        // Capture the durable identity while the leader is still alive, then let it exit so the
-        // group survives only through its member (a headless group).
-        $identity = ProcessSupervisor::identity($pid, 'headless-run');
+        // Capture the durable identity while the leader is still alive, then let it exit so the group
+        // survives only through its exec'd member (a headless group).
+        $identity = ProcessSupervisor::identity($pid, $runId);
         file_put_contents($go, '1');
         pcntl_waitpid($pid, $status);
 
-        self::assertTrue($this->groupAlive($pid), 'The member must keep the headless group alive.');
-        self::assertTrue(
-            ProcessSupervisor::reconcile($pid, 'headless-run', $identity),
-            'The headless group must be recognised and terminated.',
-        );
-        self::assertFalse($this->groupAlive($pid));
+        return [$pid, $member, $identity];
     }
 
     private function groupAlive(int $pgid): bool

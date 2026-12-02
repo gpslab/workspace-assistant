@@ -105,9 +105,11 @@ final class ProcessSupervisor
 
     /**
      * Stop a surviving group only when it matches the durable process start identity: a live supervisor
-     * or engine with the recorded start time, or a group whose supervisor and engine have fully exited
-     * (their pids not reused) leaving only our own orphaned children. A post-fork putenv() is not visible
-     * in /proc/<pid>/environ and is not an identity.
+     * or engine with the recorded start time, or a group whose recorded leader has exited but whose
+     * surviving members each carry the per-run marker in their exec-time environment (a positive proof
+     * that the members are our own exec'd descendants). A post-fork putenv() is not visible in
+     * /proc/<pid>/environ and is not an identity, so the marker is set in the environment passed to
+     * proc_open() before exec.
      *
      * @param array<string, mixed> $identity
      */
@@ -256,31 +258,49 @@ final class ProcessSupervisor
         if ($bootId === '' || ($identity['boot_id'] ?? null) !== $bootId) {
             return false;
         }
-        $gone = false;
-        $present = false;
         foreach (['supervisor', 'engine'] as $kind) {
             $pid = $identity[$kind.'_pid'] ?? null;
             $started = $identity[$kind.'_start_time'] ?? null;
-            if (!is_int($pid) || $pid < 1 || !is_string($started) || $started === '') {
-                continue;
-            }
-            $pgidNow = posix_getpgid($pid);
-            if ($pgidNow === $pgid && self::processStartTime($pid) === $started) {
+            if (is_int($pid) && $pid > 0 && is_string($started) && $started !== ''
+                && posix_getpgid($pid) === $pgid && self::processStartTime($pid) === $started) {
                 return true;
-            }
-            if ($pgidNow === false && self::processStartTime($pid) === null) {
-                $gone = true;
-            } else {
-                $present = true;
             }
         }
 
-        // A surviving group whose recorded supervisor and engine have fully exited without their pids
-        // being reused is our own orphaned group: the leader died but its children still live in the
-        // group. Recognise it so crash recovery terminates the survivors instead of failing on a
-        // transient identity mismatch. A recycled pid (still present under a different identity) keeps
-        // the guard intact and is never terminated.
-        return $gone && !$present;
+        // The recorded supervisor/engine no longer match a live identity. A surviving group is ours
+        // only when every surviving member carries the per-run marker in its exec-time environment: a
+        // positive proof that the members are our own exec'd descendants. A pid reused by an unrelated
+        // process (or a foreign headless group sharing the pgid) never carries the marker, so it is
+        // never terminated.
+        $marked = false;
+        foreach (self::groupMembers($pgid) as $member) {
+            $carries = self::carriesRunMarker($member, $runId);
+            if ($carries === false) {
+                return false;
+            }
+            $marked = $marked || $carries === true;
+        }
+
+        return $marked;
+    }
+
+    /**
+     * @return bool|null true when the process carries the marker, false when it is live without it,
+     *                   null when the process vanished mid-scan (not evidence either way)
+     */
+    private static function carriesRunMarker(int $pid, string $runId): ?bool
+    {
+        $environ = @file_get_contents('/proc/'.$pid.'/environ');
+        if (!is_string($environ)) {
+            return null;
+        }
+        foreach (explode("\0", $environ) as $entry) {
+            if ($entry === self::RUN_ID_ENV.'='.$runId) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static function processStartTime(int $pid): ?string
