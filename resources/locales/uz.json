@@ -52,6 +52,7 @@
     "epicrun.tails_ceiling": "{slug} epigi: keyingi vazifalarning uchinchi bosqichi boshlanmaydi, signaldagi qo'shimcha vazifalar tashlab yuborildi (chegara — {rounds} bosqich).",
     "epicrun.task_not_in_epic": "{ref} vazifasi epikka kirmaydi",
     "gate.review_failed": "{task}: bitta head bo'yicha epik taqrizi {count} marta muvaffaqiyatsiz tugadi, orada muvaffaqiyatli taqriz bo'lmadi — vazifa to'xtatildi (blocked). Sabab epikning failures.log faylida; sababni tuzatib, /epic resume qiling.",
+    "gate.review_already_published": "{task}: epik taqrizi allaqachon head {head} da chop etilgan (ish uni chop etib, signal faylini yozishdan oldin o'ldi) — head ko'rib chiqilgan holda qoladi va qayta navbatga qo'yilmaydi.",
     "gate.kimi_home_agents": "uy katalogida .agents katalogi bor, uni har bir Kimi ishga tushirishi o'qiydi (agentlar, ko'nikmalar va AGENTS.md), uy katalogi ko'chirilgan bo'lsa ham.",
     "gate.kimi_protocol_unknown": "Kimi seanslarining wire protokol versiyasi {version} botga noma'lum.",
     "gate.kimi_self_test_failed": "gate shim o'z-o'zini sinovdan o'tmaydi: {detail}.",

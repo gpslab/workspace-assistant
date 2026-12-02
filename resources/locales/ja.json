@@ -52,6 +52,7 @@
     "epicrun.tails_ceiling": "エピック {slug}：フォローアップタスクの3回目のラウンドは開始しません。シグナルの余分なタスクは破棄しました（上限 — {rounds} ラウンド）。",
     "epicrun.task_not_in_epic": "タスク {ref} はエピックに含まれていません",
     "gate.review_failed": "{task}：同じ head でエピックレビューが {count} 回失敗し、その間に成功したレビューはありませんでした — タスクを停止しました（blocked）。理由はエピックの failures.log にあります。原因を直して /epic resume してください。",
+    "gate.review_already_published": "{task}: エピックレビューは既に head {head} に公開されています（実行が公開した後、シグナルファイルを書く前に死にました）— head はレビュー済みのまま維持され、再キューされません。",
     "gate.kimi_home_agents": "ホームディレクトリに .agents ディレクトリがあり、Kimi の実行はホームを移してもそこから（エージェント、スキル、AGENTS.md を）読み込みます。",
     "gate.kimi_protocol_unknown": "Kimi セッションの wire プロトコルバージョン {version} はボットにとって未知です。",
     "gate.kimi_self_test_failed": "ゲート shim のセルフテストが失敗します：{detail}。",

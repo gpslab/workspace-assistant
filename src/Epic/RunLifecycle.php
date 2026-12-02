@@ -350,6 +350,29 @@ final class RunLifecycle
             return;
         }
 
+        // A failed run whose review is already published on this head did publish and then died
+        // (credit exhaustion, engine cut-off) before writing the signal file. Clearing
+        // `reviewed_head` would re-offer the same head and publish a duplicate review, so the
+        // head stays reviewed and the operator is told once. A forge that cannot answer is
+        // indistinguishable from "no review": keep the current bounded retry.
+        if ($this->forge !== null) {
+            try {
+                $state = $this->forge->taskState($cold['task'], Run::marker($slug), null);
+                if ($state->epicReviewHead === $cold['head']) {
+                    $this->notifier->notifyEpic($slug, $this->locale->t('gate.review_already_published', ['task' => $cold['task'], 'head' => $cold['head']]));
+                    $this->failLog(
+                        $this->config->stateDir.'/epics/'.$slug,
+                        "review already published on head {$cold['head']} (task {$cold['task']}): the run published it and then died before writing the signal file, so the head is not re-queued",
+                        null,
+                    );
+
+                    return;
+                }
+            } catch (\RuntimeException) {
+                // ForgeNotFound and network/CLI errors: fall through to the bounded retry.
+            }
+        }
+
         [$prevHead, $prevCount] = array_pad(explode(':', (string) ($counters['review_failures'] ?? ''), 2), 2, '');
         $failures = ($prevHead === $cold['head'] ? (int) $prevCount : 0) + 1;
         $this->db->epicSetTaskCounter($slug, $cold['task'], 'review_failures', $cold['head'].':'.$failures);

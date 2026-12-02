@@ -52,6 +52,7 @@
     "epicrun.tails_ceiling": "史诗 {slug}：不再开始第三轮后续任务，信号中的额外任务已丢弃（上限 — {rounds} 轮）。",
     "epicrun.task_not_in_epic": "任务 {ref} 不属于该史诗",
     "gate.review_failed": "{task}：同一 head 上的史诗审查失败了 {count} 次，其间没有成功的审查 — 任务已停止（blocked）。原因见史诗的 failures.log；请修复原因后 /epic resume。",
+    "gate.review_already_published": "{task}：史诗审查已发布在 head {head} 上（运行已发布，随后在写入信号文件之前死亡）— head 保持已审查状态，不会重新入队。",
     "gate.kimi_home_agents": "主目录中存在 .agents 目录，每次 Kimi 运行都会读取它（代理、技能和 AGENTS.md），即使主目录已迁移。",
     "gate.kimi_protocol_unknown": "Kimi 会话的 wire 协议版本 {version} 对机器人来说是未知的。",
     "gate.kimi_self_test_failed": "网关 shim 未通过自检：{detail}。",

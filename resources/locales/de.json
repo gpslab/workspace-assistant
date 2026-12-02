@@ -52,6 +52,7 @@
     "epicrun.tails_ceiling": "Epic {slug}: Die dritte Runde der Folgeaufgaben startet nicht, zusätzliche Aufgaben aus dem Signal wurden verworfen (Obergrenze — {rounds} Runden).",
     "epicrun.task_not_in_epic": "Aufgabe {ref} gehört nicht zum Epic",
     "gate.review_failed": "{task}: Die Epic-Review des Pull Requests ist {count} Mal auf demselben Head fehlgeschlagen, ohne erfolgreiche Review dazwischen — die Aufgabe wurde gestoppt (blocked). Der Grund steht in failures.log des Epics; behebe die Ursache und /epic resume.",
+    "gate.review_already_published": "{task}: Das Epic-Review ist bereits auf Head {head} veröffentlicht (der Run hat es veröffentlicht und starb dann, bevor die Signal-Datei geschrieben wurde) — der Head bleibt reviewed und wird nicht erneut eingereiht.",
     "gate.kimi_home_agents": "das Home-Verzeichnis enthält ein .agents-Verzeichnis, das jeder Kimi-Lauf liest (Agents, Skills und AGENTS.md), auch mit verlagertem Home.",
     "gate.kimi_protocol_unknown": "die Wire-Protokollversion {version} der Kimi-Sitzungen ist dem Bot unbekannt.",
     "gate.kimi_self_test_failed": "der Gate-Shim besteht seinen Selbsttest nicht: {detail}.",

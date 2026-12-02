@@ -52,6 +52,7 @@
     "epicrun.tails_ceiling": "Épica {slug}: no comienza la tercera ronda de tareas de seguimiento, se descartaron las tareas adicionales de la señal (límite — {rounds} rondas).",
     "epicrun.task_not_in_epic": "la tarea {ref} no forma parte de la épica",
     "gate.review_failed": "{task}: la revisión de la épica del pull request falló {count} veces en el mismo head sin una revisión exitosa entre medias — la tarea se detuvo (blocked). El motivo está en failures.log de la épica; corrige la causa y /epic resume.",
+    "gate.review_already_published": "{task}: la revisión de la épica ya está publicada en el head {head} (la ejecución la publicó y luego murió antes de escribir el archivo de señal) — el head queda revisado y no se vuelve a encolar.",
     "gate.kimi_home_agents": "el directorio home tiene un directorio .agents, que cada ejecución de Kimi lee (agentes, skills y AGENTS.md) incluso con el home reubicado.",
     "gate.kimi_protocol_unknown": "la versión de protocolo {version} de las sesiones de Kimi es desconocida para el bot.",
     "gate.kimi_self_test_failed": "el shim de la comprobación no supera su autoprueba: {detail}.",

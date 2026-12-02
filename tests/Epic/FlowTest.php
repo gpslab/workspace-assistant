@@ -805,14 +805,15 @@ final class FlowTest extends TestCase
     }
 
     /** An orchestrator with the epic's a#1 PR open, quiet and ready for the hot review on `h1`. */
-    private function orchestratorWithOpenPr(): \GpsLab\WorkspaceAssistant\Epic\Orchestrator
+    private function orchestratorWithOpenPr(?string $epicReviewHead = null, bool $forgeFails = false): \GpsLab\WorkspaceAssistant\Epic\Orchestrator
     {
         require_once __DIR__.'/OrchestratorTest.php';
         $gh = new FakeGitHub();
         $gh->states['a#1'] = new TaskState(
             'a#1', [], TaskState::OPEN, 5, 'h1', TaskState::CHECKS_GREEN, TaskState::MERGEABLE_YES,
-            lastActivityAt: time() - 3600, coldReviewDone: true,
+            lastActivityAt: time() - 3600, coldReviewDone: true, epicReviewHead: $epicReviewHead,
         );
+        $gh->fail = $forgeFails;
         $this->buildBot(0, '', null, $gh);
         $orchestrator = (new \ReflectionProperty(Bot::class, 'orchestrator'))->getValue($this->bot);
         self::assertInstanceOf(\GpsLab\WorkspaceAssistant\Epic\Orchestrator::class, $orchestrator);
@@ -836,6 +837,70 @@ final class FlowTest extends TestCase
         // The next poll offers the same head for review again.
         $this->orchestratorWithOpenPr()->poll();
         self::assertSame(['a#5'], $this->db->epicReviewPrs('demo'));
+    }
+
+    public function testFailedReviewRunWithPublishedReviewKeepsHeadAndNotifiesOnce(): void
+    {
+        $this->startEpic();
+        $this->orchestratorWithOpenPr('h1');
+        $this->storeCold([], 'h1');
+        $this->db->epicSetTaskCounter('demo', 'a#1', 'reviewed_head', 'h1');
+        $this->failRun();
+
+        $this->runEpic(Run::REVIEW, 'a#5');
+
+        $counters = $this->counters();
+        self::assertSame('h1', $counters['reviewed_head']);
+        self::assertArrayNotHasKey('review_failures', $counters);
+        self::assertSame(1, substr_count($this->allText(), 'already published on head h1'));
+        self::assertStringContainsString('review already published on head h1', (string) file_get_contents($this->root.'/state/epics/demo/failures.log'));
+        // The next poll does not offer the same head for review again.
+        $this->orchestratorWithOpenPr('h1')->poll();
+        self::assertSame([], $this->db->epicReviewPrs('demo'));
+    }
+
+    public function testFailedReviewRunWithReviewOnAnotherHeadKeepsBoundedRetry(): void
+    {
+        $this->startEpic();
+        $this->orchestratorWithOpenPr('other-head');
+        $this->storeCold([], 'h1');
+        $this->db->epicSetTaskCounter('demo', 'a#1', 'reviewed_head', 'h1');
+        $this->failRun();
+
+        $this->runEpic(Run::REVIEW, 'a#5');
+
+        $counters = $this->counters();
+        self::assertSame('', $counters['reviewed_head']);
+        self::assertSame('h1:1', $counters['review_failures']);
+    }
+
+    public function testFailedReviewRunWithForgeFailureKeepsBoundedRetry(): void
+    {
+        $this->startEpic();
+        $this->orchestratorWithOpenPr(null, true);
+        $this->storeCold([], 'h1');
+        $this->db->epicSetTaskCounter('demo', 'a#1', 'reviewed_head', 'h1');
+        $this->failRun();
+
+        $this->runEpic(Run::REVIEW, 'a#5');
+
+        $counters = $this->counters();
+        self::assertSame('', $counters['reviewed_head']);
+        self::assertSame('h1:1', $counters['review_failures']);
+    }
+
+    public function testFailedReviewRunWithoutForgeKeepsBoundedRetry(): void
+    {
+        $this->startEpic();
+        $this->storeCold([], 'h1');
+        $this->db->epicSetTaskCounter('demo', 'a#1', 'reviewed_head', 'h1');
+        $this->failRun();
+
+        $this->runEpic(Run::REVIEW, 'a#5');
+
+        $counters = $this->counters();
+        self::assertSame('', $counters['reviewed_head']);
+        self::assertSame('h1:1', $counters['review_failures']);
     }
 
     public function testSecondFailedReviewRunOnSameHeadBlocksTaskAndNotifiesOnce(): void
