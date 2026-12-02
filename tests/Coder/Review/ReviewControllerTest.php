@@ -441,6 +441,29 @@ final class ReviewControllerTest extends PublicationTestCase
         }
     }
 
+    public function testPollTreatsACommentOnAnOlderShaWithoutOriginalCommitIdAsOutdated(): void
+    {
+        $request = $this->publishedReadyJob();
+        $old = self::B; // an older SHA than the current head
+        // A trusted inline comment bound to an older commit whose `original_commit_id` is absent must
+        // still be outdated: the finding falls back to `commit_id`, not the current head, so it cannot
+        // drive a fix run of the current head.
+        $comment = self::reviewComment(43, 'reviewer', $old);
+        unset($comment['original_commit_id']);
+        $this->transport->reviewComments['acme/repo#70'] = [$comment];
+
+        self::assertNull($this->reviewController()->poll($request));
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state']);
+        self::assertFalse($job['fix_run_requested']);
+        self::assertSame([], $this->reviewController()->activeForHead($request->jobId, $request->head));
+        $findings = $this->store->findings($request->jobId);
+        self::assertCount(1, $findings);
+        self::assertTrue($findings[0]->outdated, 'A comment on an older SHA with no original_commit_id must be marked outdated.');
+    }
+
     public function testPollSkipsUntrustedInlineComments(): void
     {
         $request = $this->publishedReadyJob();
