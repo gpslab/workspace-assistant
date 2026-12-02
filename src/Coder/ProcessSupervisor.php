@@ -104,8 +104,12 @@ final class ProcessSupervisor
     }
 
     /**
-     * Stop a surviving group only when a live supervisor or engine matches the durable process start
-     * identity. A post-fork putenv() is not visible in /proc/<pid>/environ and is not an identity.
+     * Stop a surviving group only when it matches the durable process start identity: a live supervisor
+     * or engine with the recorded start time, or a group whose recorded leader has exited but whose
+     * surviving members each carry the per-run marker in their exec-time environment (a positive proof
+     * that the members are our own exec'd descendants). A post-fork putenv() is not visible in
+     * /proc/<pid>/environ and is not an identity, so the marker is set in the environment passed to
+     * proc_open() before exec.
      *
      * @param array<string, mixed> $identity
      */
@@ -259,6 +263,39 @@ final class ProcessSupervisor
             $started = $identity[$kind.'_start_time'] ?? null;
             if (is_int($pid) && $pid > 0 && is_string($started) && $started !== ''
                 && posix_getpgid($pid) === $pgid && self::processStartTime($pid) === $started) {
+                return true;
+            }
+        }
+
+        // The recorded supervisor/engine no longer match a live identity. A surviving group is ours
+        // only when every surviving member carries the per-run marker in its exec-time environment: a
+        // positive proof that the members are our own exec'd descendants. A pid reused by an unrelated
+        // process (or a foreign headless group sharing the pgid) never carries the marker, so it is
+        // never terminated.
+        $marked = false;
+        foreach (self::groupMembers($pgid) as $member) {
+            $carries = self::carriesRunMarker($member, $runId);
+            if ($carries === false) {
+                return false;
+            }
+            $marked = $marked || $carries === true;
+        }
+
+        return $marked;
+    }
+
+    /**
+     * @return bool|null true when the process carries the marker, false when it is live without it,
+     *                   null when the process vanished mid-scan (not evidence either way)
+     */
+    private static function carriesRunMarker(int $pid, string $runId): ?bool
+    {
+        $environ = @file_get_contents('/proc/'.$pid.'/environ');
+        if (!is_string($environ)) {
+            return null;
+        }
+        foreach (explode("\0", $environ) as $entry) {
+            if ($entry === self::RUN_ID_ENV.'='.$runId) {
                 return true;
             }
         }

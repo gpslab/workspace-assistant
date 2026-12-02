@@ -203,6 +203,7 @@ final class Worker
                     $runDirectory,
                     $path,
                     $this->config->checkTimeout,
+                    $runId,
                     fn () => $this->releaseInheritedJobLock(),
                 );
                 $diagnostics['process_groups']['targeted'] = $implementationChecks->identity($runId);
@@ -275,6 +276,7 @@ final class Worker
                             ];
                             $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Full check process group running');
                         },
+                        $runId,
                     );
                     foreach (array_keys($diagnostics['process_groups'] ?? []) as $key) {
                         if (($diagnostics['process_groups'][$key]['kind'] ?? null) === 'full') {

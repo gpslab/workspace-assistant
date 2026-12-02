@@ -36,6 +36,7 @@ final class ImplementationChecks
         string $runDirectory,
         string $worktree,
         int $timeout,
+        string $runId,
         ?\Closure $beforeBrokerStart = null,
     ): self {
         if (!function_exists('pcntl_fork') || !function_exists('posix_setpgid')) {
@@ -67,7 +68,7 @@ final class ImplementationChecks
                 posix_kill(posix_getpid(), SIGKILL);
                 exit(250);
             }
-            self::serve($server, $parentPid, $commands, $checkDefinitions, $runDirectory, $worktree, $timeout, $secret);
+            self::serve($server, $parentPid, $commands, $checkDefinitions, $runDirectory, $worktree, $timeout, $secret, $runId);
         }
         if (!posix_setpgid($pid, $pid)) {
             // Close the race with stop(): the parent establishes the same group before returning.
@@ -228,6 +229,7 @@ final class ImplementationChecks
         string $worktree,
         int $timeout,
         string $secret,
+        string $runId,
     ): never {
         while (posix_getppid() === $parentPid) {
             $connection = @stream_socket_accept($server, 1.0);
@@ -244,7 +246,7 @@ final class ImplementationChecks
                 if (!is_string($current) || CheckContract::definitions($current) !== $checkDefinitions) {
                     throw new \RuntimeException('A coder job cannot change the Composer check definitions.');
                 }
-                $records = (new CheckRunner($timeout))->run(CheckContract::targetedCommands($commands), $worktree);
+                $records = (new CheckRunner($timeout))->run(CheckContract::targetedCommands($commands), $worktree, runId: $runId);
                 $payload = json_encode([
                     'commands' => $commands,
                     'check_definitions' => $checkDefinitions,
