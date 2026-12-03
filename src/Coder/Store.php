@@ -1624,12 +1624,12 @@ final class Store
         if ($this->pdo !== null) {
             return $this->pdo;
         }
-        if (!is_dir($this->stateDir) && !mkdir($this->stateDir, 0700, true) && !is_dir($this->stateDir)) {
+        if (!is_dir($this->stateDir) && !mkdir($this->stateDir, 0710, true) && !is_dir($this->stateDir)) {
             throw new \RuntimeException("Unable to create coder state directory '{$this->stateDir}'.");
         }
-        @chmod($this->stateDir, 0700);
+        @chmod($this->stateDir, 0710);
         $pdo = new \PDO('sqlite:'.$this->path());
-        @chmod($this->path(), 0600);
+        @chmod($this->path(), 0660);
         $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
         $pdo->setAttribute(\PDO::ATTR_DEFAULT_FETCH_MODE, \PDO::FETCH_ASSOC);
         $pdo->exec('PRAGMA busy_timeout = '.$this->busyTimeoutMs);

@@ -63,8 +63,8 @@ final class StoreTest extends TestCase
         }
 
         try {
-            self::assertSame(0700, fileperms($dir) & 0777);
-            self::assertSame(0600, fileperms($dir.'/coder.sqlite') & 0777);
+            self::assertSame(0710, fileperms($dir) & 0777);
+            self::assertSame(0660, fileperms($dir.'/coder.sqlite') & 0777);
         } finally {
             $store->disconnect();
             foreach (glob($dir.'/*') ?: [] as $file) {
@@ -85,8 +85,8 @@ final class StoreTest extends TestCase
         $store = new Store($dir);
 
         try {
-            self::assertSame(0700, fileperms($dir) & 0777);
-            self::assertSame(0600, fileperms($dir.'/coder.sqlite') & 0777);
+            self::assertSame(0710, fileperms($dir) & 0777);
+            self::assertSame(0660, fileperms($dir.'/coder.sqlite') & 0777);
         } finally {
             $store->disconnect();
             foreach (glob($dir.'/*') ?: [] as $file) {
