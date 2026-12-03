@@ -90,7 +90,7 @@ SHELL;
 
         $this->configureAuthor($path, $onTick);
         $this->configureCommitTrailers($path, $onTick);
-        $this->reconcile($path, $branch, $baseHead, $issueNumber, $onTick);
+        $this->reconcile($path, $branch, $baseHead, $issueNumber, $jobId, $onTick);
         $this->installDependencies($path, $onTick);
 
         return ['path' => $path, 'branch' => $branch, 'base_head' => $baseHead, 'created' => $created];
@@ -106,7 +106,7 @@ SHELL;
      *
      * @return array{head:string, status:string, commits:list<string>}
      */
-    public function reconcile(string $path, string $branch, string $baseHead, int $issueNumber, ?\Closure $onTick = null): array
+    public function reconcile(string $path, string $branch, string $baseHead, int $issueNumber, int $jobId, ?\Closure $onTick = null): array
     {
         if (!is_file($path.'/.git')) {
             throw new \RuntimeException('The isolated coder worktree is missing or is not a linked worktree.');
@@ -124,7 +124,11 @@ SHELL;
                 if ($name !== $this->authorName || $email !== $this->authorEmail) {
                     throw new \RuntimeException("Coder commit {$hash} has an unexpected author; history will not be rewritten.");
                 }
-                if (!str_starts_with($subject, '#'.$issueNumber.':')) {
+                // Jobs created before the descriptive-subject change already carry the worker's legacy
+                // ``Coder job <jobId>`` subject on their branch, and a fix run or recovery keeps that
+                // commit in ``baseHead..HEAD``. Accept it (author still gated above) so those jobs do not
+                // fail after the upgrade; new commits always use the ``#<N>: <description>`` grammar.
+                if (!str_starts_with($subject, '#'.$issueNumber.':') && $subject !== 'Coder job '.$jobId) {
                     throw new \RuntimeException("Coder commit {$hash} has an unexpected subject; the '#{$issueNumber}:' prefix is required; history will not be rewritten.");
                 }
                 $this->assertCommitTrailers($path, $hash, $onTick);

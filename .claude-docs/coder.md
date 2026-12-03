@@ -215,9 +215,12 @@ from a diff summary: `#<N>: implement` for an intake run, `#<N>: fix <check>` fo
 CI check, or `#<N>: address findings <ids>` for a fix run targeting review findings. `Worktree::reconcile()`
 extends the per-commit author check with a fail-closed subject gate: every commit in `baseHead..HEAD`
 must start with `#<N>:` for the job's issue number, and a missing prefix or a wrong number fails the job
-with no amend, rebase or filter-branch. Only the issue-number prefix is gated; description quality is
-instructed through the prompt and never checked, and the worker never generates a description from the
-diff.
+with no amend, rebase or filter-branch. A job created before this grammar shipped carries the worker's
+legacy `Coder job <jobId>` subject on its branch, and a fix run or recovery keeps that commit in
+`baseHead..HEAD`, so `reconcile()` also accepts the exact legacy `Coder job <jobId>` subject (author
+still gated); new commits always use the `#<N>: <description>` grammar. Only the issue-number prefix is
+gated; description quality is instructed through the prompt and never checked, and the worker never
+generates a description from the diff.
 
 Commit co-authorship is configured the same worktree-scoped way. `Coder\Config` reads the
 comma-separated `CODER_COMMIT_TRAILERS` list of `Name <email>` entries (default empty, disabled) and

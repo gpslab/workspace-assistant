@@ -159,7 +159,6 @@ final class Worker
     {
         $jobId = $job['id'];
         $diagnostics = $job['diagnostics'];
-        $issueNumber = self::issueNumber($job);
         $isFixRun = (bool) ($job['fix_run_requested'] ?? false);
         $path = $this->config->worktreeDir.'/job-'.$jobId;
         $branch = Worktree::branch($jobId);
@@ -171,13 +170,16 @@ final class Worker
         };
 
         try {
+            // Fail closed at the job level: a job without an issue number must reach ``store->fail()``
+            // below, never an uncaught exception that would leave it leased in STARTING forever.
+            $issueNumber = self::issueNumber($job);
             $this->reconcileProcesses($diagnostics);
             if ($isFixRun) {
                 $diagnostics = $this->resetForFixRun($job, $diagnostics);
             }
             $prepared = $this->worktrees->prepare($jobId, $issueNumber, self::nullableString($diagnostics['base_head'] ?? null), $tick);
             $path = $prepared['path'];
-            $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $tick)['head'];
+            $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
             $diagnostics = array_merge($diagnostics, $prepared, [
                 'run_id' => $runId, 'phase' => 'prepared', 'engine_pid' => null, 'pgid' => null,
                 'timeouts' => [
@@ -246,7 +248,7 @@ final class Worker
                     throw new \RuntimeException('The coder engine returned no resumable session id.');
                 }
                 // Untrusted engine work may switch branches or create commits with another identity.
-                $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $tick)['head'];
+                $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
                 // Pin the gates again after untrusted engine work and before accepting its check report.
                 $contract = CheckContract::forRepository($path, $diagnostics, $tick);
                 $diagnostics['checks']['targeted'] = $implementationChecks->results($contract['targeted']);
@@ -352,7 +354,7 @@ final class Worker
                 $this->reconcileProcesses($diagnostics);
                 if ($job !== null && isset($diagnostics['base_head'], $diagnostics['branch']) && is_string($diagnostics['base_head']) && is_string($diagnostics['branch'])) {
                     $prepared = $this->worktrees->prepare($jobId, self::issueNumber($job), $diagnostics['base_head']);
-                    $this->worktrees->reconcile($prepared['path'], $diagnostics['branch'], $diagnostics['base_head'], self::issueNumber($job));
+                    $this->worktrees->reconcile($prepared['path'], $diagnostics['branch'], $diagnostics['base_head'], self::issueNumber($job), $jobId);
                 }
                 $requeue = true;
             } catch (\Throwable $e) {

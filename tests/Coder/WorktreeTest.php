@@ -148,7 +148,7 @@ final class WorktreeTest extends TestCase
 
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('unexpected author');
-        $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 81);
+        $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 81, 8);
     }
 
     public function testCommitSubjectMissingIssuePrefixFailsCrashReconciliation(): void
@@ -162,7 +162,7 @@ final class WorktreeTest extends TestCase
         $head = $this->git($path, ['rev-parse', 'HEAD']);
 
         try {
-            $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 300);
+            $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 300, 30);
             self::fail('A commit whose subject lacks the issue-number prefix must be refused.');
         } catch (\RuntimeException $e) {
             self::assertStringContainsString('unexpected subject', $e->getMessage());
@@ -181,8 +181,40 @@ final class WorktreeTest extends TestCase
         $head = $this->git($path, ['rev-parse', 'HEAD']);
 
         try {
-            $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 301);
+            $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 301, 31);
             self::fail('A commit written against the wrong issue number must be refused.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('unexpected subject', $e->getMessage());
+        }
+        self::assertSame($head, $this->git($path, ['rev-parse', 'HEAD']), 'Refusal must not rewrite history.');
+    }
+
+    public function testLegacyCoderJobSubjectPassesCrashReconciliation(): void
+    {
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(40, 400);
+        $path = $prepared['path'];
+        // A job created before the descriptive-subject change carries the worker's legacy subject.
+        file_put_contents($path.'/legacy.txt', "legacy\n");
+        $worktrees->commit($path, 'Coder job 40');
+
+        $reconciled = $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 400, 40);
+        self::assertCount(1, $reconciled['commits'], 'The legacy subject must pass the subject gate.');
+    }
+
+    public function testLegacySubjectWithWrongJobIdFailsCrashReconciliation(): void
+    {
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(41, 410);
+        $path = $prepared['path'];
+        file_put_contents($path.'/legacy.txt', "legacy\n");
+        $this->git($path, ['add', '-A']);
+        $this->git($path, ['commit', '-q', '-m', 'Coder job 999']);
+        $head = $this->git($path, ['rev-parse', 'HEAD']);
+
+        try {
+            $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 410, 41);
+            self::fail('A legacy subject written against a different job must be refused.');
         } catch (\RuntimeException $e) {
             self::assertStringContainsString('unexpected subject', $e->getMessage());
         }
@@ -233,7 +265,7 @@ final class WorktreeTest extends TestCase
             $this->git($path, ['log', '-1', '--format=%B']),
         );
         self::assertSame(['Coder Author'], explode("\n", $this->git($path, ['log', '-1', '--format=%an'])));
-        $reconciled = $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 221);
+        $reconciled = $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 221, 22);
         self::assertCount(1, $reconciled['commits'], 'The engine commit must pass the trailer and subject verification.');
     }
 
@@ -283,7 +315,7 @@ final class WorktreeTest extends TestCase
         $head = $this->git($path, ['rev-parse', 'HEAD']);
 
         try {
-            $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 241);
+            $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 241, 24);
             self::fail('A commit missing a configured co-author must be refused.');
         } catch (\RuntimeException $e) {
             self::assertStringContainsString('missing the configured Co-authored-by trailer', $e->getMessage());
@@ -323,7 +355,7 @@ final class WorktreeTest extends TestCase
 
         self::assertSame("#251: implement\n\nCo-authored-by: {$entry}", $this->git($path, ['log', '-1', '--format=%B']));
         self::assertFileDoesNotExist($marker, 'The trailer value must land verbatim, never be executed.');
-        $reconciled = $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 251);
+        $reconciled = $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 251, 25);
         self::assertCount(1, $reconciled['commits'], 'The verbatim metacharacter trailer must pass verification.');
     }
 
