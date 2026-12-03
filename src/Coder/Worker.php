@@ -55,7 +55,7 @@ final class Worker
         ExecutionEnvironment::apply();
         $this->clock = $clock ?? time(...);
         $this->runnerFactory = $runnerFactory ?? fn (string $worktree): AgentRunner => $this->claudeRunner($worktree);
-        $this->worktrees = new Worktree($config->repository, $config->worktreeDir, $config->authorName, $config->authorEmail);
+        $this->worktrees = new Worktree($config->repository, $config->worktreeDir, $config->authorName, $config->authorEmail, $config->commitTrailers);
         $this->supervisor = $supervisor ?? new ProcessSupervisor();
         $this->checks = $checks ?? new CheckRunner($config->checkTimeout);
         $this->admission = $admission;
