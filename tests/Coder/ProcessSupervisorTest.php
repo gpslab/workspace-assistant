@@ -100,6 +100,72 @@ final class ProcessSupervisorTest extends TestCase
         self::assertFalse($this->groupAlive($pid));
     }
 
+    public function testCrashRecoveryTreatsAnAlreadyExitedGroupAsGoneNotAMismatch(): void
+    {
+        $go = $this->root.'/go';
+        $memberFile = $this->root.'/member';
+        $pid = pcntl_fork();
+        self::assertGreaterThanOrEqual(0, $pid);
+        if ($pid === 0) {
+            // Group leader: setsid()s, execs a marker-carrying member that exits on its own, then
+            // exits, leaving a headless group whose last member also vanishes before recovery runs.
+            if (posix_setsid() === -1) {
+                posix_kill(posix_getpid(), SIGKILL);
+                exit(250);
+            }
+            $pipes = [];
+            $proc = proc_open(
+                [PHP_BINARY, '-r', 'usleep(100000); exit(0);'],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes,
+                $this->root,
+                [ProcessSupervisor::RUN_ID_ENV => 'gone-run'],
+            );
+            if (!is_resource($proc)) {
+                posix_kill(posix_getpid(), SIGKILL);
+                exit(250);
+            }
+            file_put_contents($memberFile, (string) proc_get_status($proc)['pid']);
+            fclose($pipes[0]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $deadline = microtime(true) + 5;
+            while (!file_exists($go) && microtime(true) < $deadline) {
+                usleep(10_000);
+            }
+            posix_kill(posix_getpid(), SIGKILL);
+            exit(250);
+        }
+
+        $deadline = microtime(true) + 5;
+        $member = null;
+        while (microtime(true) < $deadline) {
+            $member = @file_get_contents($memberFile);
+            if (is_string($member) && ctype_digit($member)) {
+                break;
+            }
+            usleep(20_000);
+        }
+        self::assertIsString($member, 'The headless group member did not appear.');
+
+        // Capture the durable identity while the leader is alive, then let it exit so the group
+        // survives only through its exec'd member.
+        $identity = ProcessSupervisor::identity($pid, 'gone-run');
+        file_put_contents($go, '1');
+        pcntl_waitpid($pid, $status);
+
+        // The member exits on its own, so the group becomes fully empty before recovery runs.
+        $deadline = microtime(true) + 5;
+        while ($this->groupAlive($pid) && microtime(true) < $deadline) {
+            usleep(10_000);
+        }
+        self::assertFalse($this->groupAlive($pid), 'The headless group must have fully exited.');
+
+        // A group that has already exited is "nothing to terminate", never a mismatched foreign
+        // group to refuse (see ProcessSupervisor::reconcile()).
+        self::assertFalse(ProcessSupervisor::reconcile($pid, 'gone-run', $identity));
+    }
+
     public function testCrashRecoveryRefusesLivePidWhoseRecordedStartTimeDiffers(): void
     {
         $readyFile = $this->root.'/ready';

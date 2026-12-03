@@ -119,6 +119,12 @@ final class ProcessSupervisor
             return false;
         }
         if ($runId === null || $runId === '' || !self::identityMatches($pgid, $runId, $identity)) {
+            // The group can empty between the groupAlive() probe above and the identity scan: the
+            // recorded anchor may exit and its last member follow in the same instant. A group that is
+            // already gone is "nothing to terminate", not a foreign group to refuse.
+            if (!self::groupAlive($pgid)) {
+                return false;
+            }
             throw new \RuntimeException('A surviving process group does not match the persisted coder run identity.');
         }
         self::terminateGroup($pgid);
