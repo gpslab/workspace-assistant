@@ -1,9 +1,11 @@
 # Standalone coder intake and storage
 
 `GpsLab\WorkspaceAssistant\Coder\Store` is the durable storage and lease dispatcher for standalone
-coder jobs. Its default file is `state/coder.sqlite`; the Bot's `Database` continues to use
-`state/state.sqlite`. Each `Store` instance owns a PDO connection, enables WAL, foreign keys and a
-busy timeout, and can reconnect after `disconnect()`. There is no shared or static connection.
+coder jobs. Its default file is `state/coder/coder.sqlite` (a group-writable `02770` subdirectory,
+so SQLite's WAL `-wal`/`-shm` sidecars can be created by any member of the coder group); the Bot's
+`Database` continues to use `state/state.sqlite`. Each `Store` instance owns a PDO connection,
+enables WAL, foreign keys and a busy timeout, and can reconnect after `disconnect()`. There is no
+shared or static connection.
 
 ## Explicit intake
 
@@ -31,7 +33,7 @@ the queued job in one immediate transaction, so a repeated or concurrent event r
 another job. The same transaction also checks for an active `(repository, issue_number)` job before
 inserting, so distinct re-label events cannot create concurrent jobs for one issue.
 
-The controller owns both durable cursors in `state/coder.sqlite`: the last examined issue number in
+The controller owns both durable cursors in `state/coder/coder.sqlite`: the last examined issue number in
 each repository's server-filtered, creation-ordered scan and the repository starting the next
 round-robin pass. Passes normally resume from page one and skip only issue identities at or before
 the issue cursor, so closing an earlier issue cannot shift a numeric offset past new work. When the

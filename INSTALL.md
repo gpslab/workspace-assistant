@@ -337,7 +337,7 @@ Claude; nothing filters the injected memory. The same holds for a Kimi run and t
 | `SECRET_ENV_FILES` | empty | Comma-separated dotenv files (`~` is expanded, an `export ` prefix is allowed) whose **values** are all masked in what the bot sends to Telegram. Listing a file is the statement that its values are secret. A missing file is a log line, not a failure. Values of `.env` and of the environment are masked by key name without this setting, see [README](README.md#secret-masking) |
 | `CLAUDE_APPEND_SYSTEM_PROMPT` | empty | Text appended to the system prompt |
 | `PROMPTS_DIR` | empty | Persona files, relative to `REPO_PATH`; the texts in `prompts/` apply without it |
-| `STATE_DIR` | `./state` | State directory (SQLite, inbox, outbox, epic signals). The coder forces the directory to mode `0710` (group traversal, no listing/writing) and its `coder.sqlite` to `0660` on every coder start, so the coder group can reach `coder.sqlite`; `state.sqlite` is forced to `0600` and stays owner-only |
+| `STATE_DIR` | `./state` | State directory (SQLite, inbox, outbox, epic signals). The coder forces `STATE_DIR` to mode `0710` (group traversal, no listing/writing) and the `STATE_DIR/coder/` subdirectory to `02770` (group-writable, setgid — the WAL sidecars of `coder.sqlite` are created here), so the coder group can reach `coder.sqlite` (`0660`); `state.sqlite` is forced to `0600` and inbox/outbox to `0700`, so they stay owner-only. The `coder` subdirectory's group is set by the operator |
 | `FAILED_RUN_EVIDENCE_DAYS` | `14` | Days the masked evidence (event stream and stderr tail) of a failed run is kept in `STATE_DIR/failed-runs`; `0` = no age limit. At most the newest 20 failed runs are kept |
 | `POLL_TIMEOUT` | `30` | Long-polling timeout, seconds |
 | `GIT_TIMEOUT` | `120` | Timeout of `git pull`/`push`, seconds |
@@ -372,7 +372,7 @@ Request and repository failures retain the durable cursor, are logged as warning
 a later scheduled pass.
 
 Changing `REPOSITORY_EXECUTORS` or the intake settings requires a bot restart. On that restart the
-store automatically applies the pending `state/coder.sqlite` migration for stable polling cursors;
+store automatically applies the pending `state/coder/coder.sqlite` migration for stable polling cursors;
 no manual SQL is needed. Intake transactions enforce one active job per repository and issue.
 
 Each repository can have only one executor assignment. Routing a repository to `coder` is rejected

@@ -25,6 +25,10 @@ final class StoreTest extends TestCase
     protected function tearDown(): void
     {
         $this->store->disconnect();
+        foreach (glob($this->dir.'/coder/*') ?: [] as $file) {
+            @unlink($file);
+        }
+        @rmdir($this->dir.'/coder');
         foreach (glob($this->dir.'/*') ?: [] as $file) {
             @unlink($file);
         }
@@ -37,8 +41,8 @@ final class StoreTest extends TestCase
         $other = new Store($this->dir, 4321);
 
         self::assertFileExists($this->dir.'/state.sqlite');
-        self::assertFileExists($this->dir.'/coder.sqlite');
-        self::assertSame($this->dir.'/coder.sqlite', $other->path());
+        self::assertFileExists($this->dir.'/coder/coder.sqlite');
+        self::assertSame($this->dir.'/coder/coder.sqlite', $other->path());
         self::assertSame(10, $other->schemaVersion());
         self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], $other->migrationVersions());
         self::assertSame(
@@ -64,9 +68,14 @@ final class StoreTest extends TestCase
 
         try {
             self::assertSame(0710, fileperms($dir) & 0777);
-            self::assertSame(0660, fileperms($dir.'/coder.sqlite') & 0777);
+            self::assertSame(02770, fileperms($dir.'/coder') & 07777);
+            self::assertSame(0660, fileperms($dir.'/coder/coder.sqlite') & 0777);
         } finally {
             $store->disconnect();
+            foreach (glob($dir.'/coder/*') ?: [] as $file) {
+                @unlink($file);
+            }
+            @rmdir($dir.'/coder');
             foreach (glob($dir.'/*') ?: [] as $file) {
                 @unlink($file);
             }
@@ -79,16 +88,23 @@ final class StoreTest extends TestCase
         $dir = sys_get_temp_dir().'/coder-store-perms-'.uniqid('', true);
         mkdir($dir, 0755);
         chmod($dir, 0755);
-        touch($dir.'/coder.sqlite');
-        chmod($dir.'/coder.sqlite', 0644);
+        mkdir($dir.'/coder', 0777);
+        chmod($dir.'/coder', 0777);
+        touch($dir.'/coder/coder.sqlite');
+        chmod($dir.'/coder/coder.sqlite', 0644);
 
         $store = new Store($dir);
 
         try {
             self::assertSame(0710, fileperms($dir) & 0777);
-            self::assertSame(0660, fileperms($dir.'/coder.sqlite') & 0777);
+            self::assertSame(02770, fileperms($dir.'/coder') & 07777);
+            self::assertSame(0660, fileperms($dir.'/coder/coder.sqlite') & 0777);
         } finally {
             $store->disconnect();
+            foreach (glob($dir.'/coder/*') ?: [] as $file) {
+                @unlink($file);
+            }
+            @rmdir($dir.'/coder');
             foreach (glob($dir.'/*') ?: [] as $file) {
                 @unlink($file);
             }
@@ -104,7 +120,7 @@ final class StoreTest extends TestCase
         self::assertCount(1, $this->store->jobs());
 
         $this->store->disconnect();
-        $pdo = new \PDO('sqlite:'.$this->dir.'/coder.sqlite');
+        $pdo = new \PDO('sqlite:'.$this->dir.'/coder/coder.sqlite');
         $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
         $pdo->exec('DROP INDEX coder_one_active_pr_per_worker');
         $pdo->exec('ALTER TABLE coder_intake_cursors DROP COLUMN issue_number');
@@ -128,7 +144,7 @@ final class StoreTest extends TestCase
         self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], $upgraded->migrationVersions());
         $index = $upgraded->connectionSettings();
         self::assertSame('wal', $index['journal_mode']);
-        $pdo = new \PDO('sqlite:'.$this->dir.'/coder.sqlite');
+        $pdo = new \PDO('sqlite:'.$this->dir.'/coder/coder.sqlite');
         $stmt = $pdo->query("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'coder_one_active_pr_per_worker'");
         self::assertNotFalse($stmt);
         $found = $stmt->fetchColumn();
@@ -139,7 +155,7 @@ final class StoreTest extends TestCase
     public function testMigrationNineBackfillsControllerLeaseExpiryForExistingOwnedRows(): void
     {
         $this->store->disconnect();
-        $pdo = new \PDO('sqlite:'.$this->dir.'/coder.sqlite');
+        $pdo = new \PDO('sqlite:'.$this->dir.'/coder/coder.sqlite');
         $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN controller_lease_expires_at');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_requested');
@@ -197,6 +213,10 @@ final class StoreTest extends TestCase
             self::assertSame($id, $store->job($id)['id'] ?? null);
             $store->disconnect();
         } finally {
+            foreach (glob($dir.'/coder/*') ?: [] as $file) {
+                @unlink($file);
+            }
+            @rmdir($dir.'/coder');
             foreach (glob($dir.'/*') ?: [] as $file) {
                 @unlink($file);
             }

@@ -238,7 +238,13 @@ final class Store
 
     public function path(): string
     {
-        return $this->stateDir.'/coder.sqlite';
+        return $this->coderDir().'/coder.sqlite';
+    }
+
+    /** The group-writable subdirectory holding the shared database and its WAL sidecars. */
+    private function coderDir(): string
+    {
+        return $this->stateDir.'/coder';
     }
 
     /** Close only this instance's connection. The next operation reconnects and migrates. */
@@ -1628,6 +1634,11 @@ final class Store
             throw new \RuntimeException("Unable to create coder state directory '{$this->stateDir}'.");
         }
         @chmod($this->stateDir, 0710);
+        $coderDir = $this->coderDir();
+        if (!is_dir($coderDir) && !mkdir($coderDir, 02770, true) && !is_dir($coderDir)) {
+            throw new \RuntimeException("Unable to create coder database directory '{$coderDir}'.");
+        }
+        @chmod($coderDir, 02770);
         $pdo = new \PDO('sqlite:'.$this->path());
         @chmod($this->path(), 0660);
         $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
