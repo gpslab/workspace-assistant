@@ -6,7 +6,7 @@ namespace GpsLab\WorkspaceAssistant\Callback;
 
 use GpsLab\WorkspaceAssistant\ModeAndLang;
 
-/** `mode:` keyboard of /mode. Stateless: the topic is carried in the data, the decision record is not touched. */
+/** `mode:` keyboard of /role. Stateless: the topic is carried in the data, the decision record is not touched. */
 final readonly class ModeHandler implements Handler
 {
     public function __construct(private ModeAndLang $modeAndLang)

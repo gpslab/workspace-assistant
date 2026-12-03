@@ -14,7 +14,7 @@ final readonly class ModeCommand implements Command
 
     public function name(): string
     {
-        return 'mode';
+        return 'role';
     }
 
     public function emoji(): string
@@ -24,7 +24,7 @@ final readonly class ModeCommand implements Command
 
     public function aliases(): array
     {
-        return [];
+        return ['mode'];
     }
 
     public function execute(CommandRequest $request): void

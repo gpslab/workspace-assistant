@@ -398,7 +398,7 @@ class TelegramClient
     }
 
     /**
-     * Overwrite the message text (for live progress and editing the /mode
+     * Overwrite the message text (for live progress and editing the /role
      * keyboard). Plain text, no parse_mode. Errors are not thrown but returned
      * as a status ({@see EditStatus}): the queue needs to know that the
      * message/topic was deleted.

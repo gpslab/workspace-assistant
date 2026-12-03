@@ -41,7 +41,7 @@ final class Keyboards
     }
 
     /**
-     * /mode keyboard: three buttons arch/review/pm, the active mode's label gets ' ✓'. thread_id is
+     * /role keyboard: three buttons arch/review/pm, the active mode's label gets ' ✓'. thread_id is
      * baked into callback_data (the keyboard lives in the feed indefinitely).
      */
     public static function mode(string $currentMode, int $threadId): Keyboard

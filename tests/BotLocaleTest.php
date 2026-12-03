@@ -111,13 +111,13 @@ final class BotLocaleTest extends TestCase
         $this->command($bot, '/nope');
         self::assertSame('Unknown command: /nope', $this->lastText($tg));
 
-        $this->command($bot, '/mode');
+        $this->command($bot, '/role');
         self::assertSame('Current mode: pm', $this->lastText($tg));
 
-        $this->command($bot, '/mode bogus');
+        $this->command($bot, '/role bogus');
         self::assertSame("Unknown mode: bogus\nAvailable: arch, review, pm", $this->lastText($tg));
 
-        $this->command($bot, '/mode review');
+        $this->command($bot, '/role review');
         self::assertSame('Mode switched: review.', $this->lastText($tg));
 
         $this->command($bot, '/verbose');
@@ -134,6 +134,18 @@ final class BotLocaleTest extends TestCase
 
         $this->command($bot, '/help');
         self::assertStringStartsWith('A bot for working with a knowledge base through Claude Code.', $this->lastText($tg));
+    }
+
+    public function testModeIsAnAliasOfRole(): void
+    {
+        $tg = new FakeTelegram();
+        $bot = $this->makeBot($tg);
+
+        $this->command($bot, '/mode');
+        self::assertSame('Current mode: pm', $this->lastText($tg));
+
+        $this->command($bot, '/mode review');
+        self::assertSame('Mode switched: review.', $this->lastText($tg));
     }
 
     public function testExplicitEnglishAndRussianDiffer(): void
@@ -219,7 +231,7 @@ final class BotLocaleTest extends TestCase
     {
         $expected = [];
         $emoji = ['new' => '🆕', 'compact' => '🗜️', 'cancel' => '⛔', 'queue' => '📋', 'stats' => '📊', 'verbose' => '🔍',
-            'mode' => '🎭', 'model' => '🤖', 'lang' => '🌐', 'epic' => '🗺️', 'restart' => '🔄', 'help' => '❓'];
+            'role' => '🎭', 'model' => '🤖', 'lang' => '🌐', 'epic' => '🗺️', 'restart' => '🔄', 'help' => '❓'];
         foreach ($emoji as $command => $icon) {
             $expected[] = ['command' => $command, 'description' => $icon.' '.($texts["command.{$command}"] ?? $english["command.{$command}"])];
         }

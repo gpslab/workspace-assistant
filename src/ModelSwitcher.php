@@ -8,7 +8,7 @@ use GpsLab\WorkspaceAssistant\Command\RunControl;
 
 /**
  * The `/model` command, its inline keyboards and the `model:` callbacks: the Claude model of a
- * topic or of all topics (see {@see ModelChoice}). The topic level behaves like `/mode`: sticky,
+ * topic or of all topics (see {@see ModelChoice}). The topic level behaves like `/role`: sticky,
  * refused while the topic has a running job, closes the topic's gluing group.
  */
 final class ModelSwitcher
