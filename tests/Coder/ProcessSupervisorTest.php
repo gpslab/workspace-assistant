@@ -21,6 +21,7 @@ final class ProcessSupervisorTest extends TestCase
 
     protected function tearDown(): void
     {
+        ProcessSupervisor::setGroupAliveProbe(null);
         $items = new \RecursiveIteratorIterator(
             new \RecursiveDirectoryIterator($this->root, \FilesystemIterator::SKIP_DOTS),
             \RecursiveIteratorIterator::CHILD_FIRST,
@@ -98,6 +99,39 @@ final class ProcessSupervisorTest extends TestCase
 
         ProcessSupervisor::terminateGroup($pid);
         self::assertFalse($this->groupAlive($pid));
+    }
+
+    public function testCrashRecoveryTreatsAGroupThatEmptiesBetweenTheAliveProbeAndTheReprobeAsGone(): void
+    {
+        // The race: reconcile() first probes groupAlive() (alive), identityMatches() then fails, and
+        // by the time reconcile() re-probes groupAlive() the group has emptied. A group that is
+        // already gone is "nothing to terminate", not a foreign group to refuse. The run_id mismatch
+        // is only the deterministic vehicle for identityMatches() returning false; the probe seam
+        // simulates the group emptying between the two groupAlive() calls.
+        $probes = 0;
+        ProcessSupervisor::setGroupAliveProbe(static function (int $pgid) use (&$probes): bool {
+            ++$probes;
+
+            return $probes === 1;
+        });
+
+        self::assertFalse(
+            ProcessSupervisor::reconcile(42, 'some-run', ['run_id' => 'other-run', 'pgid' => 42]),
+            'A group that has already emptied must be treated as gone, not as a foreign group to refuse.',
+        );
+        self::assertSame(2, $probes, 'The alive probe and the re-probe must both run.');
+    }
+
+    public function testCrashRecoveryStillRefusesAMismatchedGroupThatStaysAlive(): void
+    {
+        // The re-probe must not weaken the guard: a mismatched group that is still alive when
+        // re-probed is still refused.
+        ProcessSupervisor::setGroupAliveProbe(static fn (int $pgid): bool => true);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('does not match');
+
+        ProcessSupervisor::reconcile(42, 'some-run', ['run_id' => 'other-run', 'pgid' => 42]);
     }
 
     public function testCrashRecoveryRefusesLivePidWhoseRecordedStartTimeDiffers(): void
