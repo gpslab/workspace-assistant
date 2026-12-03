@@ -141,13 +141,20 @@ final class Config
      * The reviewer credential environment of a manual Assistant review run: the reviewer token replaces
      * the bot's own `GH_TOKEN`, so the review engine publishes under the reviewer service user, in an
      * isolated config directory. Empty when no reviewer credential is configured (the review engine then
-     * keeps the bot's own identity, as before).
+     * keeps the bot's own identity, as before), or when the reviewer login coincides with the trusted
+     * intake author (`CODER_INTAKE_AUTHOR`): the reviewer token would then be the human's own token, and
+     * a prompt-injected review run could add the `openronin:do-it` label as the trusted author and
+     * approve issue intake. The engine keeps the bot's identity instead.
      *
      * @return array<string, string>
      */
     public function reviewerEngineEnv(): array
     {
         if ($this->reviewerGithubToken === '') {
+            return [];
+        }
+        $human = trim($this->coderIntake->trustedAuthor);
+        if ($human !== '' && strcasecmp($this->reviewerGithubLogin, $human) === 0) {
             return [];
         }
 

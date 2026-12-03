@@ -124,8 +124,10 @@ Each `NamedGithubClient` has its own expected login, credential provider and `se
 `GhCliTransport` supplies `GH_TOKEN` and `GH_CONFIG_DIR` only in the child-process environment; no
 identity selection calls `putenv()` or mutates process-global authorization. The coder provider
 rejects a configured `workflow` scope. `ControllerFactory::fromEnv()` performs startup validation:
-the resolved human, reviewer and coder logins must be distinct and both clients must complete
-non-mutating repository probes. These probes establish current read access only; they do not claim
+the reviewer and coder logins must be distinct (an account cannot request changes on its own pull
+request); the human may coincide with either, so full role separation is opt-in, and a warning names
+the coinciding pair. Both clients must complete non-mutating repository
+probes. These probes establish current read access only; they do not claim
 to prove every future write permission. Read-only polling explicitly selects the coder client.
 
 Immediately before every push, pull-request operation, readiness change, label operation and coder
@@ -288,8 +290,11 @@ not outdated and collected against the requested head, so an old or outdated fin
 change to a new head without explicit re-evaluation; `markFindingsOutdated()` re-binds older findings
 when a new head is collected.
 
-`Coder\Review\ReviewTrust` enforces three distinct actors — the human author, the reviewer service user
-and the coder service user — and rejects a reviewer equal to the human author's personal login. A
+`Coder\Review\ReviewTrust` requires the reviewer and coder service users to be distinct (an account
+cannot request changes on its own pull request); the human author may coincide with either. When the
+human author coincides with the reviewer, the review engine is not handed the reviewer token (see
+[manual Assistant review](#trusted-review-findings-fixes-and-bounded-rebuttals)), so a review run cannot
+act as the trusted intake author. A
 machine finding is accepted only from the configured cold reviewer (the reviewer service user). A manual
 Assistant review is accepted only when published by the reviewer service user with the authenticated
 marker `Coder\Review\ReviewMarker` (`<!-- openronin:review run=<run-id> sha=<sha> -->`), validated
@@ -318,11 +323,16 @@ Manual Assistant review remains engine-mediated: the review engine's per-run env
 the per-run reviewer credential. `JobRunner` injects `Config::reviewerEngineEnv()` — the reviewer
 `GH_TOKEN` in an isolated `GH_CONFIG_DIR`, replacing the bot's own login — when
 `CODER_REVIEWER_GITHUB_TOKEN` is configured, and the existing SHA hooks keep binding publication to the
-reviewed SHA. The engine-mediated path also emits the authenticated marker: `JobRunner` injects
+reviewed SHA. When the reviewer login coincides with the trusted intake author (`CODER_INTAKE_AUTHOR`),
+`reviewerEngineEnv()` returns empty so the engine keeps the bot's own identity: the reviewer token
+would otherwise be the human's own token, and a prompt-injected review run could add the
+`openronin:do-it` label as the trusted author and approve issue intake. The engine-mediated path also
+emits the authenticated marker: `JobRunner` injects
 `ReviewMarker::produce()` — the actual run id and reviewed SHA — into the review prompt, and
 `ReviewStatusHook` requires the published review body to carry that exact marker (an epic review run
 keeps its own identity model and no marker). The coder engine remains credential-free.
-`ControllerFactory` composes the `ReviewController` at startup, so the three-actor validation and the
+`ControllerFactory` composes the `ReviewController` at startup, so the reviewer/coder separation
+validation and the
 `CODER_REVIEW_MAX_DISPUTE_ROUNDS` / `CODER_REVIEW_TRUSTED_HUMANS` settings take effect as soon as the
 controller pass is wired. `ControllerDriver` polls lifecycle, CI and review for every `waiting_ci_review`
 job, so after CI marks the pull request ready the review loop collects trusted findings and answers

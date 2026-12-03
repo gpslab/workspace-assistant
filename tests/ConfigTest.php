@@ -416,6 +416,15 @@ final class ConfigTest extends TestCase
         ], Config::load($this->envFile)->reviewerEngineEnv());
     }
 
+    public function testReviewerEngineEnvIsEmptyWhenTheReviewerCoincidesWithTheIntakeAuthor(): void
+    {
+        $this->writeEnv(
+            "CODER_REVIEWER_GITHUB_LOGIN=ws-human\nCODER_REVIEWER_GITHUB_TOKEN=r-token-1\nCODER_INTAKE_AUTHOR=ws-human"
+        );
+
+        self::assertSame([], Config::load($this->envFile)->reviewerEngineEnv());
+    }
+
     public function testRejectsPlaceholderToken(): void
     {
         file_put_contents(

@@ -21,18 +21,41 @@ final class ReviewTrustTest extends TestCase
         return new ReviewTrust('human', 'reviewer', 'coder', $trustedHumans);
     }
 
-    public function testRequiresThreeDistinctActors(): void
+    public function testRejectsReviewerEqualToCoder(): void
     {
         $this->expectException(\InvalidArgumentException::class);
-        $this->expectExceptionMessage('three different actors');
+        $this->expectExceptionMessage('different actors');
         new ReviewTrust('human', 'coder', 'coder');
     }
 
-    public function testRejectsReviewerEqualToTheHumanAuthorsPersonalLogin(): void
+    public function testAllowsHumanToCoincideWithTheReviewer(): void
+    {
+        $trust = new ReviewTrust('alice', 'Alice', 'coder');
+
+        self::assertTrue($trust->isHumanAuthor('Alice'));
+    }
+
+    public function testAllowsHumanToCoincideWithTheCoder(): void
+    {
+        $trust = new ReviewTrust('alice', 'reviewer', 'Alice');
+
+        self::assertTrue($trust->isHumanAuthor('Alice'));
+    }
+
+    public function testAllowsThreeDistinctLogins(): void
+    {
+        $trust = $this->trust();
+
+        self::assertTrue($trust->isHumanAuthor('human'));
+        self::assertFalse($trust->isHumanAuthor('reviewer'));
+        self::assertFalse($trust->isHumanAuthor('coder'));
+    }
+
+    public function testRejectsEmptyLogin(): void
     {
         $this->expectException(\InvalidArgumentException::class);
-        $this->expectExceptionMessage('personal login');
-        new ReviewTrust('alice', 'Alice', 'coder');
+        $this->expectExceptionMessage('required');
+        new ReviewTrust('', 'reviewer', 'coder');
     }
 
     public function testReviewerMarkerIsValidatedAgainstTheReviewerLogin(): void
@@ -90,10 +113,17 @@ final class ReviewTrustTest extends TestCase
         self::assertFalse($trust->isTrustedHuman('reviewer'));
     }
 
-    public function testTrustedHumanCannotBeAReviewerOrCoderServiceUser(): void
+    public function testTrustedHumanCannotBeAReviewerServiceUser(): void
     {
         $this->expectException(\InvalidArgumentException::class);
         $this->expectExceptionMessage('service user');
         new ReviewTrust('human', 'reviewer', 'coder', ['reviewer']);
+    }
+
+    public function testTrustedHumanCannotBeTheCoderServiceUser(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('service user');
+        new ReviewTrust('human', 'reviewer', 'coder', ['coder']);
     }
 }
