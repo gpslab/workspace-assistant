@@ -211,7 +211,7 @@ What differs from a Claude instance:
 - **Chat and `/compact` work; the gated modes (`pm`, `review`) and the epics run while their gate
   preconditions hold.** A Kimi run without its gate looks normal and is not, so a `pm` or `review` message
   and an epic run are refused while one of these three conditions fails, with the failing one named in the
-  refusal and nothing queued (`/mode arch` is the mode to chat in until then):
+  refusal and nothing queued (`/role arch` is the mode to chat in until then):
   - **`$HOME/.agents` exists.** Kimi reads agents, skills and `AGENTS.md` from that directory whatever
     `KIMI_HOME` and the run home say, so the bot does not control what the model is told. Remove it, or run
     the bot under a home that has none, if the model must be told only what the bot wrote.

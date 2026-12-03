@@ -3366,7 +3366,7 @@ final class QueueFlowTest extends TestCase
         $this->say(100, 1, 'hi', 10);
 
         self::assertSame(
-            ['Mode pm is refused on this instance: '.$this->agentsReason().' Switch with /mode arch.'],
+            ['Mode pm is refused on this instance: '.$this->agentsReason().' Switch with /role arch.'],
             $this->tg->textsTo(100, 1),
         );
         self::assertSame([], $this->db->queueWaiting());
@@ -3380,7 +3380,7 @@ final class QueueFlowTest extends TestCase
         $this->say(100, 1, 'hi', 11);
 
         self::assertSame(
-            ['Mode review is refused on this instance: '.$this->agentsReason().' Switch with /mode arch.'],
+            ['Mode review is refused on this instance: '.$this->agentsReason().' Switch with /role arch.'],
             $this->tg->textsTo(100, 1),
         );
         self::assertSame([], $this->db->queueWaiting());
@@ -3402,7 +3402,7 @@ final class QueueFlowTest extends TestCase
         self::assertSame(0, $this->launches());
         $texts = $this->tg->textsTo(100, 1);
         self::assertSame(
-            'Mode pm is refused on this instance: '.$this->agentsReason().' Switch with /mode arch.',
+            'Mode pm is refused on this instance: '.$this->agentsReason().' Switch with /role arch.',
             $texts[count($texts) - 1],
         );
     }

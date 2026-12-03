@@ -306,7 +306,7 @@ final class ChatSurface
     /**
      * The /epic keyboard branch. Forms of callback_data: `epic:<pause|resume|status>:<thread>:<slug>`,
      * `epic:list:<thread>`, `epic:pick:<thread>:<slug>`, `epic:go:<thread>:<slug>`, `epic:cancel:<thread>`.
-     * The topic comes from callback_data (like for /mode), the chat from the update. The state is
+     * The topic comes from callback_data (like for /role), the chat from the update. The state is
      * checked afresh on every tap; an action on the topic's epic needs its slug to match the
      * topic's current epic, otherwise the keyboard is stale and nothing is done.
      *

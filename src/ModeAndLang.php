@@ -8,7 +8,7 @@ use GpsLab\WorkspaceAssistant\Command\LocaleResolver;
 use GpsLab\WorkspaceAssistant\Command\RunControl;
 
 /**
- * The `/mode` and `/lang` commands and their inline keyboards: the working mode of a topic
+ * The `/role` and `/lang` commands and their inline keyboards: the working mode of a topic
  * and the chat language of a user.
  */
 final class ModeAndLang
@@ -23,7 +23,7 @@ final class ModeAndLang
     }
 
     /**
-     * /mode [arch|review|pm] — without an argument it sends via direct sendText() (not through
+     * /role [arch|review|pm] — without an argument it sends via direct sendText() (not through
      * deliver(), see the affected places in gotchas.md) a message with
      * the current mode and an inline keyboard of three buttons; tapping a button
      * switches the mode and edits the same message (see handleCallback()). With an
@@ -178,7 +178,7 @@ final class ModeAndLang
     }
 
     /**
-     * Parses the /mode keyboard callback_data: 'mode:<mode>:<thread_id>'.
+     * Parses the /role keyboard callback_data: 'mode:<mode>:<thread_id>'.
      * Returns null on a malformed format, an unknown mode or a
      * non-numeric thread_id - the caller must not touch anything in that case.
      * Database::setMode().
@@ -201,7 +201,7 @@ final class ModeAndLang
     }
 
     /**
-     * The /mode keyboard branch. The topic is taken from callback_data (see
+     * The /role keyboard branch. The topic is taken from callback_data (see
      * parseModeCallback()), not from the message object — for a sufficiently
      * old message Telegram sends a truncated message without topic markers,
      * and threadIdOf() would then silently return 0. chat_id is still taken

@@ -37,7 +37,7 @@ Telegram getUpdates (long poll)
         ▼
    Bot::dispatch ──► whitelist (ALLOWED_USER_IDS)? ──no──► access denied
         │ yes
-        ├─ "/..." ──► handleCommand → Command\Router (/new /compact /cancel /queue /stats /verbose /mode /model /lang /epic /restart /help)
+        ├─ "/..." ──► handleCommand → Command\Router (/new /compact /cancel /queue /stats /verbose /role /model /lang /epic /restart /help)
         │
         └─ text or files ──► enqueue (FIFO in SQLite) ──► QueueScheduler::startQueueHead (each tick, when no job is active)
                                 │

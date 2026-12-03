@@ -108,7 +108,7 @@ final class BotTest extends TestCase
     }
 
     /**
-     * The /mode gate looks at "this topic has a running job" (activeJob + jobContext) —
+     * The /role gate looks at "this topic has a running job" (activeJob + jobContext) —
      * a constructed but not started ClaudeRunner is enough.
      */
     private function markJobActive(Bot $bot, int $chatId = 100, int $threadId = 0): void

@@ -40,9 +40,9 @@ final class Router
 
     public function handle(int $chatId, int $threadId, string $text, int $messageId = 0, int $userId = 0): void
     {
-        // /mode is the first command with an argument: we parse the tail separately from
+        // /role is the first command with an argument: we parse the tail separately from
         // the command itself (lowercasing and trimming are done inside
-        // the command — here we only split "/mode" from "review").
+        // the command — here we only split "/role" from "review").
         $parts = preg_split('/\s+/', $text, 2) ?: [$text];
         $command = strtolower($parts[0]);
         $argument = $parts[1] ?? '';

@@ -227,7 +227,7 @@ final class QueueScheduler implements QueueControl
      * Enqueues a message (text or files). Merging: consecutive pending
      * messages of the SAME topic with the same pinned mode, model and language are
      * appended to the topic's last pending item (until the group is closed by
-     * /mode, /new or /compact). A message to a topic whose job is already running
+     * /role, /new or /compact). A message to a topic whose job is already running
      * is not merged with it - it becomes a new item at the end of the shared queue.
      *
      * @param list<array<string, mixed>> $parts
@@ -249,7 +249,7 @@ final class QueueScheduler implements QueueControl
         // A `pm` or `review` run whose gate does not hold would pass without it, and such a run looks
         // normal: refuse the message instead of queuing it. This covers text and files alike; `arch` and
         // `/compact` need no gate and stay available. The default mode is pm, so a new topic is refused
-        // until /mode arch while the refusal stands.
+        // until /role arch while the refusal stands.
         $gateRefusal = $mode !== SystemPrompt::MODE_ARCH ? $this->kimiGate->refusal() : null;
         if ($gateRefusal !== null) {
             $this->tg->sendText($chatId, $this->t('mode.gates_unavailable', ['mode' => $mode, 'reason' => $gateRefusal]), null, $threadId);

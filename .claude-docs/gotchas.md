@@ -266,7 +266,7 @@ Traps:
   successful run. On `--resume` of a chat run (`ClaudeRunner` with `updateOnResume`), a missing or different
   hash prepends the `session_update` block (`prompts/session_update.md.dist`) to the message: it declares
   that it replaces all earlier instructions as a whole and carries the full new prompt. Once is enough, the
-  session keeps it. So `/mode`, `/lang` and edits of the prompt files take effect from the next message
+  session keeps it. So `/role`, `/lang` and edits of the prompt files take effect from the next message
   without `/new`. The hash is written by `recordRun` only after a successful run, never after the
   `compact_summarize` phase; the reseed session gets its hash in `CompactFlow::finishReseed`; `resetSession`
   clears it. Epic and compact runs never get the block. The contract recognizes the block only by the
@@ -403,7 +403,7 @@ Decide by exception **type**:
 - **Stateful** (`commit`/`discard`): checked against the decision record (`Database::getDecision()`: topic
   and `message_id` of the buttons message; one slot for the whole bot).
 
-The decision record is shared by all topics. The `/mode`, `/model`, `/lang` and `/epic` keyboards live in the feed indefinitely, so if they
+The decision record is shared by all topics. The `/role`, `/model`, `/lang` and `/epic` keyboards live in the feed indefinitely, so if they
 went through the commit/discard branch (`AUTO_COMMIT=1`) a tap would overwrite a pending decision from another topic. Put a
 new stateless handler **before** `DirtyTreeDecision` in `Bot::$callbackHandlers` (the list is `mode:`, `model:`, `lang:`, `epic:`,
 `DirtyTreeDecision`; `DirtyTreeDecision::supports()` accepts any data, so a handler after it never runs). `CallbackHandlerOrderTest`
@@ -527,8 +527,8 @@ working tree). No parallel runs, no `git worktree`, no priorities: the queue ser
   neutral commit message.
 - **The mode is read only from `jobContext['mode']`.** It is fixed at enqueue (`queue.mode`) and used by
   `launchJob` (including the `ReviewStatusHook` choice), `QueueTexts::thinkingText`, `overflowCaption`, `RunResult::sendResult`.
-  Never from `sessions` (`Database::getMode`), otherwise `/mode` sent while another run is going would
-  restyle an already queued request. The `/mode` gate is "THIS topic has a job", not "the bot is busy".
+  Never from `sessions` (`Database::getMode`), otherwise `/role` sent while another run is going would
+  restyle an already queued request. The `/role` gate is "THIS topic has a job", not "the bot is busy".
 - **`session_id` is read when the item starts, not at enqueue.** A run of the same topic may have forked
   the session meanwhile; a stored id would `--resume` a stale transcript.
 - **`state/outbox` is cleaned before every `launchJob` and on `/cancel`,** otherwise files of a cancelled
@@ -553,7 +553,7 @@ working tree). No parallel runs, no `git worktree`, no priorities: the queue ser
   start is a job killed by a restart: removed with "repeat the request", **not** relaunched (the prompt
   would be duplicated in the transcript).
 - **Merging** only into the last pending item of the same topic with the same mode (and language), not
-  closed by `/mode`, `/new`, `/compact` (`queue.closed`), and never into a running job.
+  closed by `/role`, `/new`, `/compact` (`queue.closed`), and never into a running job.
 - **"Queued: Nth" is written once** and not renumbered; `/queue` shows the current picture.
 - **An epic run (`kind = epic`) is isolated from the topic session.** `QueueScheduler::startEpicItem` starts claude with
   `sessionId = null`; `persistSessionEarly` skips it (only `RunKind::KIND_CHAT`), `recordRun` in `JobRunner::poll()` excludes
@@ -597,7 +597,7 @@ Deliberately **outside** the catalog: Claude prompts (`prompts/compact_*`, `prom
 - A resumed session does not pick up a changed `--append-system-prompt` (the CLI keeps the prompt the
   session was created with). The bot delivers the change itself: see "Updated instructions in a resumed
   session" below. `/lang` does not reset sessions (it is per user, a reset would drop context in every topic).
-- The `/lang` reply always carries `lang.session_warning` (unlike `/mode`, which warns only when the
+- The `/lang` reply always carries `lang.session_warning` (unlike `/role`, which warns only when the
   topic had a session): the language is per user while sessions are per topic, so there is no single
   session to check.
 
