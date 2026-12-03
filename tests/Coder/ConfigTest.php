@@ -27,9 +27,9 @@ final class ConfigTest extends TestCase
 
     public function testCommitTrailersAreParsedIntoANameEmailList(): void
     {
-        $config = $this->config('CODER_COMMIT_TRAILERS=Claude Code <noreply@anthropic.com>,Peter Gribanov <info@peter-gribanov.ru>');
+        $config = $this->config('CODER_COMMIT_TRAILERS=Jane Doe <jane@example.test>,John Smith <john@example.test>');
 
-        self::assertSame(['Claude Code <noreply@anthropic.com>', 'Peter Gribanov <info@peter-gribanov.ru>'], $config->commitTrailers);
+        self::assertSame(['Jane Doe <jane@example.test>', 'John Smith <john@example.test>'], $config->commitTrailers);
     }
 
     public function testCommitTrailersDefaultToEmpty(): void

@@ -19,8 +19,8 @@ final class WorktreeTest extends TestCase
 
     /** @var list<string> */
     private const array TRAILERS = [
-        'Claude Code <noreply@anthropic.com>',
-        'Peter Gribanov <info@peter-gribanov.ru>',
+        'Jane Doe <jane@example.test>',
+        'John Smith <john@example.test>',
     ];
 
     protected function setUp(): void
@@ -159,7 +159,7 @@ final class WorktreeTest extends TestCase
         file_put_contents($path.'/first.txt', "first\n");
         $first = $worktrees->commit($path, 21)['head'];
         self::assertSame(
-            "Coder job 21\n\nCo-authored-by: Claude Code <noreply@anthropic.com>\nCo-authored-by: Peter Gribanov <info@peter-gribanov.ru>",
+            "Coder job 21\n\nCo-authored-by: Jane Doe <jane@example.test>\nCo-authored-by: John Smith <john@example.test>",
             $this->git($path, ['log', '-1', '--format=%B']),
         );
 
@@ -171,7 +171,7 @@ final class WorktreeTest extends TestCase
 
         self::assertSame($first, $this->git($path, ['rev-parse', $second.'^']));
         self::assertSame(
-            "Coder job 21\n\nCo-authored-by: Claude Code <noreply@anthropic.com>\nCo-authored-by: Peter Gribanov <info@peter-gribanov.ru>",
+            "Coder job 21\n\nCo-authored-by: Jane Doe <jane@example.test>\nCo-authored-by: John Smith <john@example.test>",
             $this->git($path, ['log', '-1', '--format=%B']),
         );
         self::assertSame(['Coder Author', 'Coder Author'], explode("\n", $this->git($path, ['log', '-2', '--format=%an'])));
@@ -191,7 +191,7 @@ final class WorktreeTest extends TestCase
         $this->git($path, ['commit', '-q', '-m', 'Engine change']);
 
         self::assertSame(
-            "Engine change\n\nCo-authored-by: Claude Code <noreply@anthropic.com>\nCo-authored-by: Peter Gribanov <info@peter-gribanov.ru>",
+            "Engine change\n\nCo-authored-by: Jane Doe <jane@example.test>\nCo-authored-by: John Smith <john@example.test>",
             $this->git($path, ['log', '-1', '--format=%B']),
         );
         self::assertSame(['Coder Author'], explode("\n", $this->git($path, ['log', '-1', '--format=%an'])));
@@ -210,6 +210,26 @@ final class WorktreeTest extends TestCase
         self::assertSame('Coder job 23', $this->git($path, ['log', '-1', '--format=%B']));
         self::assertSame('', $this->gitConfigOrEmpty($path, ['config', '--worktree', 'core.hooksPath']));
         self::assertDirectoryDoesNotExist($this->root.'/isolated/coder-hooks');
+    }
+
+    public function testDisablingTrailersRemovesTheHookFromAnExistingWorktree(): void
+    {
+        $withTrailers = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test', self::TRAILERS);
+        $prepared = $withTrailers->prepare(26);
+        $path = $prepared['path'];
+        self::assertSame($this->root.'/isolated/coder-hooks', $this->gitConfigOrEmpty($path, ['config', '--worktree', 'core.hooksPath']));
+
+        // Turning the feature off on the same worktree must unset the hooks path and drop the hook,
+        // so a resumed commit no longer appends trailers.
+        $withoutTrailers = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $resumed = $withoutTrailers->prepare(26, $prepared['base_head']);
+        self::assertFalse($resumed['created']);
+        self::assertSame('', $this->gitConfigOrEmpty($path, ['config', '--worktree', 'core.hooksPath']));
+        self::assertDirectoryDoesNotExist($this->root.'/isolated/coder-hooks');
+
+        file_put_contents($path.'/off.txt', "off\n");
+        $withoutTrailers->commit($path, 26);
+        self::assertSame('Coder job 26', $this->git($path, ['log', '-1', '--format=%B']));
     }
 
     public function testCommitMissingConfiguredCoAuthorIsRefusedWithoutHistoryRewrite(): void

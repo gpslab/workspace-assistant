@@ -204,14 +204,25 @@ SHELL;
      * and ``core.hooksPath`` is set worktree-scoped, so the main checkout's commits are unaffected.
      * The ``Co-authored-by:`` key is prefixed here, never typed by the operator.
      *
+     * A worktree-scoped ``core.hooksPath`` *replaces* hook lookup for that worktree: while trailers
+     * are configured, the coder worktree runs only this hook, and repository-local hooks
+     * (``.git/hooks/*``) plus a shared ``core.hooksPath`` (for example Git LFS ``pre-push``) are not
+     * run for coder commits. This is consistent with the controller-side neutralization of
+     * engine-controlled repository hooks. With an empty trailer list the worktree-scoped
+     * ``core.hooksPath`` is unset and the hook directory removed, so a worktree prepared while the
+     * feature was enabled stops appending trailers once the operator turns it off.
+     *
      * @param \Closure():void|null $onTick
      */
     private function configureCommitTrailers(string $path, ?\Closure $onTick = null): void
     {
+        $hooksDir = $this->root.'/coder-hooks';
         if ($this->commitTrailers === []) {
+            $this->unsetCommitTrailerHooksPath($path, $onTick);
+            $this->removeCommitTrailerHooks($hooksDir);
+
             return;
         }
-        $hooksDir = $this->root.'/coder-hooks';
         if (!is_dir($hooksDir) && !mkdir($hooksDir, 0700, true) && !is_dir($hooksDir)) {
             throw new \RuntimeException('Unable to create the coder commit-trailer hooks directory.');
         }
@@ -225,6 +236,34 @@ SHELL;
             throw new \RuntimeException('Unable to write the coder commit-trailer hook.');
         }
         $this->git($path, ['config', '--worktree', 'core.hooksPath', $hooksDir], $onTick);
+    }
+
+    /**
+     * Remove the worktree-scoped ``core.hooksPath`` override. ``git config --unset-all`` exits 5
+     * when the key is absent, which is the expected steady state and not an error.
+     *
+     * @param \Closure():void|null $onTick
+     */
+    private function unsetCommitTrailerHooksPath(string $path, ?\Closure $onTick = null): void
+    {
+        $result = Process::run(['git', 'config', '--worktree', '--unset-all', 'core.hooksPath'], $path, 30, $this->environment, $onTick);
+        if ($result['exit'] !== 0 && $result['exit'] !== 5) {
+            throw new \RuntimeException('Local git operation failed: '.trim($result['stderr']."\n".$result['stdout']));
+        }
+    }
+
+    /** Best-effort removal of the shared trailer hook directory; an absent directory is a no-op. */
+    private function removeCommitTrailerHooks(string $hooksDir): void
+    {
+        foreach (['prepare-commit-msg', 'trailers'] as $file) {
+            $hook = $hooksDir.'/'.$file;
+            if (is_file($hook)) {
+                @unlink($hook);
+            }
+        }
+        if (is_dir($hooksDir)) {
+            @rmdir($hooksDir);
+        }
     }
 
     /**

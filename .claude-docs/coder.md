@@ -218,6 +218,14 @@ Enforcement is fail-closed with no history rewrite: `Worktree::reconcile()` exte
 author check to require every commit in `baseHead..HEAD` to carry each configured `Co-authored-by`
 trailer, and a commit missing one fails the job instead of publishing an unattributed commit.
 
+A worktree-scoped `core.hooksPath` *replaces* hook lookup for that worktree, so while trailers are
+configured the coder worktree runs only this hook: repository-local hooks (`.git/hooks/*`) and a
+shared `core.hooksPath` (for example Git LFS `pre-push`) are not run for coder commits. This matches
+the controller-side neutralization of engine-controlled repository hooks (see
+"Controller-side git neutralization"). When the trailer list is empty, `prepare()` unsets the
+worktree-scoped `core.hooksPath` and removes the hook directory, so a worktree prepared while the
+feature was enabled stops appending trailers once the operator turns it off.
+
 These measures reduce but do not replace OS-user separation and file-permission boundaries, which M1
 verifies.
 
