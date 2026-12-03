@@ -196,24 +196,27 @@ final class Config
 
         $installDir ??= dirname(__DIR__);
         $stateDir = self::resolvePath((string) $env->get('STATE_DIR', $installDir.'/state'), $installDir);
-        if (!is_dir($stateDir) && !mkdir($stateDir, 0775, true) && !is_dir($stateDir)) {
+        if (!is_dir($stateDir) && !mkdir($stateDir, 0700, true) && !is_dir($stateDir)) {
             throw new \RuntimeException("Failed to create STATE_DIR={$stateDir}.");
         }
+        @chmod($stateDir, 0700);
 
         // Outbox directory: Claude puts files here (screenshots etc.) and the bot
         // sends them to the chat after the run (see Delivery::flushOutbox).
         $outboxDir = $stateDir.'/outbox';
-        if (!is_dir($outboxDir) && !mkdir($outboxDir, 0775, true) && !is_dir($outboxDir)) {
+        if (!is_dir($outboxDir) && !mkdir($outboxDir, 0700, true) && !is_dir($outboxDir)) {
             throw new \RuntimeException("Failed to create the outbox directory {$outboxDir}.");
         }
+        @chmod($outboxDir, 0700);
 
         // Inbox directory: the bot downloads files sent in Telegram here,
         // before attaching their absolute paths to the Claude prompt (see
         // Bot::tryStartQueueHead, Inbox::downloadIncomingFile). Files are deleted after the run.
         $inboxDir = $stateDir.'/inbox';
-        if (!is_dir($inboxDir) && !mkdir($inboxDir, 0775, true) && !is_dir($inboxDir)) {
+        if (!is_dir($inboxDir) && !mkdir($inboxDir, 0700, true) && !is_dir($inboxDir)) {
             throw new \RuntimeException("Failed to create the inbox directory {$inboxDir}.");
         }
+        @chmod($inboxDir, 0700);
 
         $timezone = trim((string) $env->get('TIMEZONE', ''));
         if ($timezone === '') {

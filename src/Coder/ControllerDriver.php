@@ -65,13 +65,13 @@ final class ControllerDriver
      * configuration/startup-validation failure disables the pass. A failure is logged as an
      * operator-visible warning and never stops the rest of the Bot.
      */
-    public static function fromEnv(Env $env, string $repository, string $stateDirectory, string $worktreeDirectory): ?self
+    public static function fromEnv(Env $env, string $repository, string $stateDirectory, string $coderStateDirectory, string $worktreeDirectory): ?self
     {
         $routing = Routing::fromEnv($env);
         if ($routing->coderRepositories() === []) {
             return null;
         }
-        $store = new Store($stateDirectory);
+        $store = new Store($coderStateDirectory);
         try {
             $controllers = Publication\ControllerFactory::fromEnv(
                 $env, $store, $repository, $stateDirectory, $worktreeDirectory,

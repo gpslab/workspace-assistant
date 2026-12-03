@@ -1,9 +1,12 @@
 # Standalone coder intake and storage
 
 `GpsLab\WorkspaceAssistant\Coder\Store` is the durable storage and lease dispatcher for standalone
-coder jobs. Its default file is `state/coder.sqlite`; the Bot's `Database` continues to use
-`state/state.sqlite`. Each `Store` instance owns a PDO connection, enables WAL, foreign keys and a
-busy timeout, and can reconnect after `disconnect()`. There is no shared or static connection.
+coder jobs. Its default file is `coder-state/coder.sqlite` in a dedicated, group-writable `02770`
+`CODER_STATE_DIR` outside `STATE_DIR` (so SQLite's WAL `-wal`/`-shm` sidecars can be created by any
+member of the coder group without traversing into the bot state); the Bot's `Database` continues to
+use `state/state.sqlite` in the owner-only (`0700`) `STATE_DIR`. Each `Store` instance owns a PDO
+connection, enables WAL, foreign keys and a busy timeout, and can reconnect after `disconnect()`.
+There is no shared or static connection.
 
 ## Explicit intake
 
@@ -31,7 +34,7 @@ the queued job in one immediate transaction, so a repeated or concurrent event r
 another job. The same transaction also checks for an active `(repository, issue_number)` job before
 inserting, so distinct re-label events cannot create concurrent jobs for one issue.
 
-The controller owns both durable cursors in `state/coder.sqlite`: the last examined issue number in
+The controller owns both durable cursors in `coder-state/coder.sqlite`: the last examined issue number in
 each repository's server-filtered, creation-ordered scan and the repository starting the next
 round-robin pass. Passes normally resume from page one and skip only issue identities at or before
 the issue cursor, so closing an earlier issue cannot shift a numeric offset past new work. When the
@@ -389,7 +392,7 @@ coder env file (see [coder.md](#deployment-templates)).
 `Coder\CleanupJanitor` performs the safe terminal cleanup that `CleanupScheduler` only schedules. It
 deletes only the deterministic `worktree-root/job-ID` path of a terminal (`failed`, `cancelled` or
 `done`/merged) job after verifying that path is outside the managed repository, and never touches the
-managed repository or the retained execution diagnostics under `state/coder-runs`. The worker
+managed repository or the retained execution diagnostics under `coder-state/coder-runs`. The worker
 schedules cleanup for failed and locally cancelled jobs; `LifecycleController` schedules it for merged
 and controller-cancelled jobs. `Store::scheduleCleanup()` accepts the three terminal states,
 `pendingCleanups()` lists scheduled-but-unfinished cleanups and `completeCleanup()` records a finished

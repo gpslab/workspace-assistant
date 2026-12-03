@@ -47,6 +47,7 @@ final readonly class Config
     {
         $repository = BotConfig::resolvePath($env->require('REPO_PATH'), $baseDir);
         $stateDir = BotConfig::resolvePath((string) $env->get('STATE_DIR', $baseDir.'/state'), $baseDir);
+        $stateDir = BotConfig::resolvePath((string) $env->get('CODER_STATE_DIR', dirname($stateDir).'/coder-state'), $baseDir);
         $worktreeDir = BotConfig::resolvePath((string) $env->get('CODER_WORKTREE_DIR', dirname($repository).'/coder-worktrees'), $baseDir);
 
         return new self(
