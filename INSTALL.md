@@ -337,7 +337,7 @@ Claude; nothing filters the injected memory. The same holds for a Kimi run and t
 | `SECRET_ENV_FILES` | empty | Comma-separated dotenv files (`~` is expanded, an `export ` prefix is allowed) whose **values** are all masked in what the bot sends to Telegram. Listing a file is the statement that its values are secret. A missing file is a log line, not a failure. Values of `.env` and of the environment are masked by key name without this setting, see [README](README.md#secret-masking) |
 | `CLAUDE_APPEND_SYSTEM_PROMPT` | empty | Text appended to the system prompt |
 | `PROMPTS_DIR` | empty | Persona files, relative to `REPO_PATH`; the texts in `prompts/` apply without it |
-| `STATE_DIR` | `./state` | State directory (SQLite, inbox, outbox, epic signals) |
+| `STATE_DIR` | `./state` | State directory (SQLite, inbox, outbox, epic signals). The coder forces the directory to mode `0700` and its `coder.sqlite` to `0600` on every coder start, so group access granted to files under it is lost on the next coder start |
 | `FAILED_RUN_EVIDENCE_DAYS` | `14` | Days the masked evidence (event stream and stderr tail) of a failed run is kept in `STATE_DIR/failed-runs`; `0` = no age limit. At most the newest 20 failed runs are kept |
 | `POLL_TIMEOUT` | `30` | Long-polling timeout, seconds |
 | `GIT_TIMEOUT` | `120` | Timeout of `git pull`/`push`, seconds |
