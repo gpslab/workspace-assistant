@@ -430,7 +430,7 @@ final class WorkerRunnerTest extends TestCase
     {
         $lines = [
             'REPO_PATH='.$this->repository,
-            'STATE_DIR='.$this->stateDir,
+            'CODER_STATE_DIR='.$this->stateDir,
             'CODER_WORKTREE_DIR='.$this->worktreeDir,
             'CODER_GIT_USER_NAME=Coder Fixture',
             'CODER_GIT_USER_EMAIL=coder@example.test',

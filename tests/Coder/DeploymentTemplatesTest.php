@@ -30,7 +30,7 @@ final class DeploymentTemplatesTest extends TestCase
         $environment = DeploymentTemplates::coderEnvironment();
 
         self::assertStringContainsString('REPO_PATH=__REPO_PATH__', $environment);
-        self::assertStringContainsString('STATE_DIR=__STATE_DIR__', $environment);
+        self::assertStringContainsString('CODER_STATE_DIR=__CODER_STATE_DIR__', $environment);
     }
 
     public function testCoderUnitRunsTheWorkerCommandAndHasNoStaleM2Reference(): void

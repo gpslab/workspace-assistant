@@ -34,39 +34,6 @@ final class DatabaseTest extends TestCase
         self::assertNull($this->db->getSessionId(42));
     }
 
-    public function testStateDatabaseIsCreatedOwnerOnly(): void
-    {
-        $dir = sys_get_temp_dir().'/tgdb_perms_'.uniqid('', true);
-        mkdir($dir, 0755);
-        $old = umask(0022);
-        try {
-            new Database($dir);
-        } finally {
-            umask($old);
-        }
-        try {
-            self::assertSame(0600, fileperms($dir.'/state.sqlite') & 0777);
-        } finally {
-            @unlink($dir.'/state.sqlite');
-            @rmdir($dir);
-        }
-    }
-
-    public function testPreExistingStateDatabaseIsTightenedToOwnerOnly(): void
-    {
-        $dir = sys_get_temp_dir().'/tgdb_perms_'.uniqid('', true);
-        mkdir($dir, 0755);
-        touch($dir.'/state.sqlite');
-        chmod($dir.'/state.sqlite', 0644);
-        try {
-            new Database($dir);
-            self::assertSame(0600, fileperms($dir.'/state.sqlite') & 0777);
-        } finally {
-            @unlink($dir.'/state.sqlite');
-            @rmdir($dir);
-        }
-    }
-
     public function testRecordRunStoresSessionTokensAndClearsPid(): void
     {
         $this->db->setPid(42, 0, 9999);

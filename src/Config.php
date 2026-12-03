@@ -196,9 +196,10 @@ final class Config
 
         $installDir ??= dirname(__DIR__);
         $stateDir = self::resolvePath((string) $env->get('STATE_DIR', $installDir.'/state'), $installDir);
-        if (!is_dir($stateDir) && !mkdir($stateDir, 0775, true) && !is_dir($stateDir)) {
+        if (!is_dir($stateDir) && !mkdir($stateDir, 0700, true) && !is_dir($stateDir)) {
             throw new \RuntimeException("Failed to create STATE_DIR={$stateDir}.");
         }
+        @chmod($stateDir, 0700);
 
         // Outbox directory: Claude puts files here (screenshots etc.) and the bot
         // sends them to the chat after the run (see Delivery::flushOutbox).

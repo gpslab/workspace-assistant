@@ -331,7 +331,7 @@ final class ControllerDriverTest extends PublicationTestCase
         file_put_contents($envPath, "REPOSITORY_EXECUTORS=acme/repo:coder\nCODER_INTAKE_AUTHOR=peter\n");
         try {
             // The coder/reviewer credentials are missing, so composition must disable the pass, not throw.
-            self::assertNull(ControllerDriver::fromEnv(Env::load($envPath, true), $dir.'/repo', $dir.'/state', $dir.'/worktrees'));
+            self::assertNull(ControllerDriver::fromEnv(Env::load($envPath, true), $dir.'/repo', $dir.'/state', $dir.'/coder-state', $dir.'/worktrees'));
         } finally {
             exec('rm -rf '.escapeshellarg($dir));
         }

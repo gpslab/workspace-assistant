@@ -74,7 +74,7 @@ Which file to read for which task. Start here when unsure.
 | `src/IncomingFile.php` / `AlbumBuffer.php`       | Incoming files of any type (pure functions); album buffer with debounce                                                          |
 | `src/MarkdownConverter.php`                      | Markdown → Telegram HTML subset                                                                                                  |
 | `src/Database.php`                               | SQLite: sessions `(chat_id, thread_id)`, queue, key-value state                                                                  |
-| `src/Coder/Store.php`                            | Independent `state/coder/coder.sqlite`: standalone coder job/worker identities, migrations, atomic intake and retry, durable polling cursors, publication idempotency and transactional leases |
+| `src/Coder/Store.php`                            | Independent `coder-state/coder.sqlite` (group-writable `CODER_STATE_DIR`): standalone coder job/worker identities, migrations, atomic intake and retry, durable polling cursors, publication idempotency and transactional leases |
 | `src/Coder/IntakeController.php`                 | Bounded read-only standalone issue intake in the Bot loop; explicit coder allowlist and trusted label-event approval; never starts a worker |
 | `src/Coder/Worker.php` / `Worktree.php`           | Explicit local-only execution and commits in isolated worktrees; returns a leased publication request and has no forge write path |
 | `src/Coder/Github/*`                             | Named reviewer/coder clients and credential providers, per-child identity environments, action routing and startup actor/read-access validation |
