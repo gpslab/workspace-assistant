@@ -204,6 +204,24 @@ that ran an older version, `prepare()` removes a coder identity left in the shar
 the pre-`extensions.worktreeConfig` `git config --local` writes, but only when the stored name or email
 exactly matches the coder identity, so an operator's own shared identity is never touched.
 
+Every standalone coder commit subject uses one fixed grammar, `#<N>: <description>`, where `<N>` is the
+job's issue number. The intake prompt (`Coder\IntakeController`) and the fix-run prompt
+(`Coder\FixRunPrompt`) both instruct the engine to commit each change with the subject
+`#<N>: <short description of what this commit does>`, injecting the issue number into the prompt, so the
+prompt text and the worker-side gate share the exact same grammar with no "equivalent convention".
+`Worktree::commit()` no longer writes the opaque `Coder job <N>` subject. When the engine left its
+changes uncommitted, the worker commits them with a deterministic subject built from the run goal, never
+from a diff summary: `#<N>: implement` for an intake run, `#<N>: fix <check>` for a fix run targeting a
+CI check, or `#<N>: address findings <ids>` for a fix run targeting review findings. `Worktree::reconcile()`
+extends the per-commit author check with a fail-closed subject gate: every commit in `baseHead..HEAD`
+must start with `#<N>:` for the job's issue number, and a missing prefix or a wrong number fails the job
+with no amend, rebase or filter-branch. A job created before this grammar shipped carries the worker's
+legacy `Coder job <jobId>` subject on its branch, and a fix run or recovery keeps that commit in
+`baseHead..HEAD`, so `reconcile()` also accepts the exact legacy `Coder job <jobId>` subject (author
+still gated); new commits always use the `#<N>: <description>` grammar. Only the issue-number prefix is
+gated; description quality is instructed through the prompt and never checked, and the worker never
+generates a description from the diff.
+
 Commit co-authorship is configured the same worktree-scoped way. `Coder\Config` reads the
 comma-separated `CODER_COMMIT_TRAILERS` list of `Name <email>` entries (default empty, disabled) and
 passes it to `Worktree`. When non-empty, `Worktree::prepare()` creates a coder hooks directory outside
@@ -211,14 +229,14 @@ the managed repository containing a `prepare-commit-msg` hook plus a trailer dat
 `Co-authored-by: <entry>` line per entry — the key is prefixed by the hook, never typed by the
 operator), and sets worktree-scoped `core.hooksPath` to that directory, so the main checkout's commits
 are unaffected. The hook appends the trailers to every commit made in the worktree — the worker's own
-`Coder job <N>` commit and the engine's commits alike — reading each data-file line verbatim and
+`#<N>: <description>` commit and the engine's commits alike — reading each data-file line verbatim and
 passing it as a single `--trailer` argument to `git interpret-trailers --if-exists addIfDifferent
 --if-missing add`, never eval'd, so shell metacharacters land verbatim and are not executed.
 Enforcement is fail-closed with no history rewrite: `Worktree::reconcile()` extends the per-commit
 author check to require every commit in `baseHead..HEAD` to carry each configured `Co-authored-by`
 trailer, and `commit()` re-installs the hook immediately before committing (the full-check phase runs
 repository scripts that can unset `core.hooksPath` or rewrite the hook directory), asserts that the
-worktree-scoped `core.hooksPath` stuck, and verifies the worker's own `Coder job <N>` commit carries
+worktree-scoped `core.hooksPath` stuck, and verifies the worker's own `#<N>: <description>` commit carries
 the trailers too. A commit missing one fails the job instead of publishing an unattributed commit.
 
 A worktree-scoped `core.hooksPath` *replaces* hook lookup for that worktree, so while trailers are

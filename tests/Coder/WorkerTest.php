@@ -143,6 +143,7 @@ final class WorkerTest extends TestCase
         self::assertSame('coder/job-'.$id, $this->git($result->worktree, ['branch', '--show-current']));
         self::assertSame(self::AUTHOR_NAME, $this->git($result->worktree, ['log', '-1', '--format=%an']));
         self::assertSame(self::AUTHOR_EMAIL, $this->git($result->worktree, ['log', '-1', '--format=%ae']));
+        self::assertSame('#1: implement', $this->git($result->worktree, ['log', '-1', '--format=%s']));
         self::assertSame($this->baseHead, $this->git($result->worktree, ['rev-parse', 'HEAD^']));
 
         $job = $this->store->job($id);
@@ -326,6 +327,7 @@ final class WorkerTest extends TestCase
         $id = $this->store->enqueue(
             'example/repo',
             'fixture',
+            issueNumber: 1,
             sessionId: 'session-before-retry',
             diagnostics: ['prompt' => 'Resume the fixture'],
         );
@@ -359,9 +361,9 @@ final class WorkerTest extends TestCase
         if ($resumed) {
             $diagnostics['base_head'] = $this->baseHead;
         }
-        $id = $this->store->enqueue('example/repo', 'fixture', diagnostics: $diagnostics);
+        $id = $this->store->enqueue('example/repo', 'fixture', issueNumber: 1, diagnostics: $diagnostics);
         if ($resumed) {
-            (new Worktree($this->repository, $this->worktreeDir, self::AUTHOR_NAME, self::AUTHOR_EMAIL))->prepare($id, $this->baseHead);
+            (new Worktree($this->repository, $this->worktreeDir, self::AUTHOR_NAME, self::AUTHOR_EMAIL))->prepare($id, 1, $this->baseHead);
         }
 
         $result = $this->worker(mode: $mode)->runNext();
@@ -469,7 +471,7 @@ final class WorkerTest extends TestCase
 
     public function testTargetedChecksCannotInjectAnArbitraryWorkerCommand(): void
     {
-        $id = $this->store->enqueue('example/repo', 'fixture', diagnostics: [
+        $id = $this->store->enqueue('example/repo', 'fixture', issueNumber: 1, diagnostics: [
             'prompt' => 'Implement the fixture',
             'targeted_checks' => [[PHP_BINARY, '-r', 'file_put_contents("escaped", "yes");']],
         ]);
@@ -1045,6 +1047,7 @@ final class WorkerTest extends TestCase
         self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
         self::assertNotSame($first->head, $second->head, 'The fix run must produce a new head.');
         self::assertNotNull($second->publicationRequest());
+        self::assertSame('#7: fix lint/phpstan', $this->git($this->worktreeDir.'/job-'.$id, ['log', '-1', '--format=%s']));
         $job = $this->store->job($id);
         self::assertNotNull($job);
         self::assertSame(Store::AWAITING_ACTION, $job['state'], 'The job returns to controller ownership after the fix run.');
@@ -1057,6 +1060,57 @@ final class WorkerTest extends TestCase
         self::assertSame('coder-session-1', $fixSession['session_id'], 'The fix run reuses the same session.');
         self::assertStringContainsString('regression', $fixSession['prompt'], 'The fix-run prompt is built from the stored CI evidence.');
         self::assertStringNotContainsString('Implement the fixture', $fixSession['prompt'], 'The fix run must not reuse the original prompt.');
+    }
+
+    public function testFixRunAcceptsLegacyCoderJobSubjectCommit(): void
+    {
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $id = $this->enqueueIssue();
+
+        // Simulate a job published by the pre-PR code: its branch carries the worker's legacy
+        // ``Coder job <id>`` subject instead of ``#7: ...``. Build the worktree and controller-owned
+        // state by hand so the fix run has to reconcile an already-existing legacy commit.
+        $worktree = new Worktree($this->repository, $this->worktreeDir, self::AUTHOR_NAME, self::AUTHOR_EMAIL);
+        $prepared = $worktree->prepare($id, 7);
+        file_put_contents($prepared['path'].'/coder.txt', "fixture\n");
+        $commit = $worktree->commit($prepared['path'], 'Coder job '.$id);
+        $head = $commit['head'];
+
+        $workerId = $this->store->registerWorker(now: $now);
+        $lease = $this->store->assign($workerId, 300, $now);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->updateContext(
+            $id, $workerId, $lease['lease_token'],
+            currentHead: $head, sessionId: 'coder-session-1', worktree: $prepared['path'],
+            diagnostics: [
+                'prompt' => 'Implement the fixture',
+                'base_head' => $prepared['base_head'],
+                'local_commit' => $commit,
+                'local_result' => ['kind' => 'publication_request', 'lease_generation' => $lease['lease_generation']],
+            ],
+            now: $now + 1, branch: Worktree::branch($id),
+        ));
+        self::assertTrue($this->store->transition($id, Store::AWAITING_ACTION, $workerId, $lease['lease_token'], $now + 2));
+        self::assertNotNull($this->store->controllerLease($id, $workerId));
+        $request = new PublicationRequest(
+            $id, 'run-1', Worktree::branch($id), $prepared['path'], $head, 'coder-session-1',
+            $workerId, $lease['lease_token'], $lease['lease_generation'],
+        );
+
+        // Publish and trigger a CI fix run on the branch that already carries the legacy commit.
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+        $this->setChecks('example/repo', $head, [self::checkRun(100, 'failure')], [self::workflowRun(10, 500, 'failure')]);
+        self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
+        self::assertTrue($this->store->job($id)['fix_run_requested'] ?? false);
+
+        // The fix run must accept the legacy commit subject instead of failing at prepare/reconcile.
+        $now += 400;
+        $second = $this->worker(clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
+        self::assertNotSame($head, $second->head, 'The fix run must produce a new head.');
     }
 
     public function testNewWorkerTakesOverFixRunAfterTheOwningWorkerLeaseExpires(): void
@@ -1154,7 +1208,7 @@ final class WorkerTest extends TestCase
             return (new \ReflectionMethod(Worker::class, 'resetForFixRun'))->invoke($worker, $job, $diagnostics);
         };
 
-        $job = ['id' => 1, 'fix_run_base_generation' => 5, 'fix_run_evidence' => ['kind' => 'ci']];
+        $job = ['id' => 1, 'issue_number' => 7, 'fix_run_base_generation' => 5, 'fix_run_evidence' => ['kind' => 'ci']];
 
         // A resumed activation of the same request (its reset marker already recorded) keeps the
         // completion markers of the interrupted attempt, so the engine is not re-run.
@@ -1177,7 +1231,7 @@ final class WorkerTest extends TestCase
             'local_result' => ['kind' => 'publication_request'],
             'process_groups' => ['targeted' => ['pgid' => 1]],
             'checks' => ['targeted' => [['argv' => ['composer', 'test'], 'exit' => 0]]],
-            'ci' => ['classification' => 'regression', 'head' => 'head-sha', 'check' => ['name' => 'ci', 'conclusion' => 'failure']],
+            'ci' => ['classification' => 'regression', 'head' => 'head-sha', 'check' => ['name' => 'lint/phpstan', 'conclusion' => 'failure']],
         ];
         $resetNew = $reset($worker, $job, $new);
         self::assertArrayNotHasKey('engine_complete', $resetNew);
@@ -1187,6 +1241,40 @@ final class WorkerTest extends TestCase
         self::assertArrayNotHasKey('checks', $resetNew);
         self::assertSame(5, $resetNew['fix_run_reset']);
         self::assertStringContainsString('regression', $resetNew['prompt']);
+    }
+
+    public function testJobWithoutIssueNumberFailsInsteadOfLoopingForever(): void
+    {
+        // ``Store::enqueue`` still accepts a null issue number, so such a job can exist. It must reach a
+        // terminal FAILED state through ``store->fail()``, not throw outside the execute() try and loop.
+        $id = $this->store->enqueue('example/repo', 'fixture', diagnostics: ['prompt' => 'Implement the fixture']);
+
+        $result = $this->worker()->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status, (string) ($result->details['error'] ?? ''));
+        self::assertSame(Store::FAILED, $this->store->job($id)['state'] ?? null);
+    }
+
+    public function testFallbackCommitSubjectUsesTheDeterministicRunGoal(): void
+    {
+        $subject = static function (array $job, array $diagnostics): string {
+            return (new \ReflectionMethod(Worker::class, 'fallbackSubject'))->invoke(null, $job, $diagnostics);
+        };
+
+        self::assertSame('#7: implement', $subject(['issue_number' => 7, 'fix_run_requested' => false], []));
+        self::assertSame(
+            '#7: fix lint/phpstan',
+            $subject(['issue_number' => 7, 'fix_run_requested' => true, 'fix_run_evidence' => ['kind' => 'ci']], ['ci' => ['check' => ['name' => 'lint/phpstan']]]),
+        );
+        self::assertSame(
+            '#7: fix unknown',
+            $subject(['issue_number' => 7, 'fix_run_requested' => true, 'fix_run_evidence' => ['kind' => 'ci']], []),
+        );
+        self::assertSame(
+            '#7: address findings review:42, review:43',
+            $subject(['issue_number' => 7, 'fix_run_requested' => true, 'fix_run_evidence' => ['kind' => 'finding', 'finding_ids' => ['review:42', 'review:43']]], []),
+        );
     }
 
     public function testResumedFixRunKeepsTheFirstAttemptHeadAndDoesNotReRunTheEngine(): void
@@ -1212,9 +1300,9 @@ final class WorkerTest extends TestCase
         $baseHead = $job['diagnostics']['base_head'];
         self::assertIsString($baseHead);
         $worktree = new Worktree($this->repository, $this->worktreeDir, self::AUTHOR_NAME, self::AUTHOR_EMAIL);
-        $prepared = $worktree->prepare($id, $baseHead);
+        $prepared = $worktree->prepare($id, 7, $baseHead);
         file_put_contents($prepared['path'].'/fix.txt', "fix\n");
-        $commit = $worktree->commit($prepared['path'], $id);
+        $commit = $worktree->commit($prepared['path'], '#7: fix ci');
         self::assertTrue($commit['committed']);
         $fixHead = $commit['head'];
 
@@ -1320,7 +1408,7 @@ final class WorkerTest extends TestCase
 
     private function enqueue(): int
     {
-        return $this->store->enqueue('example/repo', 'fixture', diagnostics: ['prompt' => 'Implement the fixture']);
+        return $this->store->enqueue('example/repo', 'fixture', issueNumber: 1, diagnostics: ['prompt' => 'Implement the fixture']);
     }
 
     private function enqueueIssue(): int
@@ -1362,8 +1450,10 @@ final class WorkerTest extends TestCase
     /** @return array<string, mixed> */
     private static function checkRun(int $id, ?string $conclusion): array
     {
+        // A name distinct from the evidence kind ('ci') proves the fallback subject is derived from the
+        // check name, not from ``fix_run_evidence.kind``.
         return [
-            'id' => $id, 'name' => 'ci', 'app' => ['slug' => 'github-actions'],
+            'id' => $id, 'name' => 'lint/phpstan', 'app' => ['slug' => 'github-actions'],
             'conclusion' => $conclusion, 'status' => 'completed', 'check_suite' => ['id' => 500],
             'completed_at' => '1970-01-01T00:00:00Z',
         ];

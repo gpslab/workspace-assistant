@@ -422,7 +422,7 @@ final class WorkerRunnerTest extends TestCase
 
     private function enqueue(): int
     {
-        return $this->store->enqueue('example/repo', 'fixture', diagnostics: ['prompt' => 'Implement the fixture']);
+        return $this->store->enqueue('example/repo', 'fixture', issueNumber: 1, diagnostics: ['prompt' => 'Implement the fixture']);
     }
 
     /** @param array<string, string> $extra */

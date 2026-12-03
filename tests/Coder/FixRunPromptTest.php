@@ -35,7 +35,7 @@ final class FixRunPromptTest extends TestCase
 
     public function testCiPromptIsBuiltFromStoredClassificationEvidence(): void
     {
-        $job = ['id' => 1, 'fix_run_evidence' => ['kind' => FixRunPrompt::KIND_CI]];
+        $job = ['id' => 1, 'issue_number' => 7, 'fix_run_evidence' => ['kind' => FixRunPrompt::KIND_CI]];
         $diagnostics = [
             'ci' => [
                 'classification' => 'regression',
@@ -49,6 +49,7 @@ final class FixRunPromptTest extends TestCase
         self::assertStringContainsString('regression', $prompt);
         self::assertStringContainsString(self::SHA, $prompt);
         self::assertStringContainsString('ci', $prompt);
+        self::assertStringContainsString('#7: <short description of what this commit does>', $prompt);
     }
 
     public function testFindingPromptReferencesImmutableIdsNotArbitraryText(): void
@@ -62,12 +63,14 @@ final class FixRunPromptTest extends TestCase
 
         $prompt = FixRunPrompt::build($this->store, [
             'id' => $id,
+            'issue_number' => 7,
             'fix_run_evidence' => ['kind' => FixRunPrompt::KIND_FINDING, 'finding_ids' => ['review:42']],
         ], []);
 
         self::assertStringContainsString('review:42', $prompt);
         self::assertStringContainsString('The loop condition is inverted.', $prompt);
         self::assertStringContainsString('src/loop.php:3', $prompt);
+        self::assertStringContainsString('#7: <short description of what this commit does>', $prompt);
     }
 
     public function testFindingPromptRejectsAnUnrecordedFindingId(): void

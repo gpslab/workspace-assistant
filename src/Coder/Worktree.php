@@ -51,7 +51,7 @@ SHELL;
      *
      * @return array{path:string, branch:string, base_head:string, created:bool}
      */
-    public function prepare(int $jobId, ?string $storedBaseHead = null, ?\Closure $onTick = null): array
+    public function prepare(int $jobId, int $issueNumber, ?string $storedBaseHead = null, ?\Closure $onTick = null): array
     {
         $path = $this->root.'/job-'.$jobId;
         $branch = self::branch($jobId);
@@ -90,7 +90,7 @@ SHELL;
 
         $this->configureAuthor($path, $onTick);
         $this->configureCommitTrailers($path, $onTick);
-        $this->reconcile($path, $branch, $baseHead, $onTick);
+        $this->reconcile($path, $branch, $baseHead, $issueNumber, $jobId, $onTick);
         $this->installDependencies($path, $onTick);
 
         return ['path' => $path, 'branch' => $branch, 'base_head' => $baseHead, 'created' => $created];
@@ -106,7 +106,7 @@ SHELL;
      *
      * @return array{head:string, status:string, commits:list<string>}
      */
-    public function reconcile(string $path, string $branch, string $baseHead, ?\Closure $onTick = null): array
+    public function reconcile(string $path, string $branch, string $baseHead, int $issueNumber, int $jobId, ?\Closure $onTick = null): array
     {
         if (!is_file($path.'/.git')) {
             throw new \RuntimeException('The isolated coder worktree is missing or is not a linked worktree.');
@@ -117,12 +117,19 @@ SHELL;
         $this->git($path, ['cat-file', '-e', $baseHead.'^{commit}'], $onTick);
         $this->configureAuthor($path, $onTick);
         $commits = [];
-        $log = $this->git($path, ['log', '--format=%H%x09%an%x09%ae', $baseHead.'..HEAD'], $onTick);
+        $log = $this->git($path, ['log', '--format=%H%x09%an%x09%ae%x09%s', $baseHead.'..HEAD'], $onTick);
         if ($log !== '') {
             foreach (explode("\n", $log) as $line) {
-                [$hash, $name, $email] = array_pad(explode("\t", $line), 3, '');
+                [$hash, $name, $email, $subject] = array_pad(explode("\t", $line, 4), 4, '');
                 if ($name !== $this->authorName || $email !== $this->authorEmail) {
                     throw new \RuntimeException("Coder commit {$hash} has an unexpected author; history will not be rewritten.");
+                }
+                // Jobs created before the descriptive-subject change already carry the worker's legacy
+                // ``Coder job <jobId>`` subject on their branch, and a fix run or recovery keeps that
+                // commit in ``baseHead..HEAD``. Accept it (author still gated above) so those jobs do not
+                // fail after the upgrade; new commits always use the ``#<N>: <description>`` grammar.
+                if (!str_starts_with($subject, '#'.$issueNumber.':') && $subject !== 'Coder job '.$jobId) {
+                    throw new \RuntimeException("Coder commit {$hash} has an unexpected subject; the '#{$issueNumber}:' prefix is required; history will not be rewritten.");
                 }
                 $this->assertCommitTrailers($path, $hash, $onTick);
                 $commits[] = $hash;
@@ -141,7 +148,7 @@ SHELL;
      *
      * @return array{head:string, committed:bool}
      */
-    public function commit(string $path, int $jobId, ?\Closure $onTick = null): array
+    public function commit(string $path, string $subject, ?\Closure $onTick = null): array
     {
         // This is deliberately repeated on resume and immediately before committing. No amend,
         // rebase, filter-branch or other history rewrite exists in this component.
@@ -165,7 +172,7 @@ SHELL;
         }
         $committed = Process::run(['git', 'diff', '--cached', '--quiet'], $path, 30, $this->environment, $onTick)['exit'] !== 0;
         if ($committed) {
-            $this->git($path, ['commit', '-m', 'Coder job '.$jobId], $onTick);
+            $this->git($path, ['commit', '-m', $subject], $onTick);
         }
         $head = $this->git($path, ['rev-parse', 'HEAD'], $onTick);
         if ($committed) {
@@ -209,7 +216,7 @@ SHELL;
     /**
      * Install a worktree-scoped ``prepare-commit-msg`` hook that appends the configured
      * ``Co-authored-by`` trailers to every commit made in this worktree — the worker's own
-     * ``Coder job <N>`` commit and the engine's commits alike. The hook and its trailer data file
+     * ``#<N>: <description>`` commit and the engine's commits alike. The hook and its trailer data file
      * live outside the managed repository (in the coder hooks directory under the worktree root),
      * and ``core.hooksPath`` is set worktree-scoped, so the main checkout's commits are unaffected.
      * The ``Co-authored-by:`` key is prefixed here, never typed by the operator.
@@ -285,7 +292,7 @@ SHELL;
     /**
      * Fail closed: every commit must carry each configured ``Co-authored-by`` trailer. ``reconcile()``
      * applies this to every commit in ``baseHead..HEAD`` and ``commit()`` to the worker's own freshly
-     * created ``Coder job <N>`` commit, so a commit missing one fails the job without any history
+     * created ``#<N>: <description>`` commit, so a commit missing one fails the job without any history
      * rewrite, mirroring the unexpected-author check.
      *
      * @param \Closure():void|null $onTick

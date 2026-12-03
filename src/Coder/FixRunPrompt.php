@@ -25,13 +25,25 @@ final class FixRunPrompt
         $evidence = $job['fix_run_evidence'] ?? [];
         $kind = $evidence['kind'] ?? null;
         if ($kind === self::KIND_CI) {
-            return self::ciPrompt($job, $diagnostics);
-        }
-        if ($kind === self::KIND_FINDING) {
-            return self::findingPrompt($store, $job, $evidence);
+            $prompt = self::ciPrompt($job, $diagnostics);
+        } elseif ($kind === self::KIND_FINDING) {
+            $prompt = self::findingPrompt($store, $job, $evidence);
+        } else {
+            throw new \RuntimeException('A fix run requires stored CI or finding evidence.');
         }
 
-        throw new \RuntimeException('A fix run requires stored CI or finding evidence.');
+        return $prompt."\n\n".self::commitSubjectInstruction($job);
+    }
+
+    /** @param array<string, mixed> $job */
+    private static function commitSubjectInstruction(array $job): string
+    {
+        $issue = (int) ($job['issue_number'] ?? 0);
+        if ($issue < 1) {
+            throw new \RuntimeException('A fix run requires the job issue number for its commit subject.');
+        }
+
+        return 'Commit each change with the subject "#'.$issue.': <short description of what this commit does>" (the issue number is '.$issue.').';
     }
 
     /** @param array<string, mixed> $job
