@@ -9,10 +9,11 @@ use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 /**
  * Trust decisions for standalone review feedback.
  *
- * Three distinct actors are required: the human author, the reviewer service user and the coder service
- * user. A review finding is accepted only from the reviewer service user (machine findings from the
- * configured cold reviewer, or a manual Assistant review carrying the authenticated marker). A coder
- * comment is accepted only from the repository-assigned coder login and must carry the compatibility
+ * The reviewer and coder service users must be distinct (an account cannot request changes on its own
+ * pull request); the human author may coincide with either, so full role separation is opt-in. A review
+ * finding is accepted only from the reviewer service user (machine findings from the configured cold
+ * reviewer, or a manual Assistant review carrying the authenticated marker). A coder comment is
+ * accepted only from the repository-assigned coder login and must carry the compatibility
  * `openronin:bot` marker; a global list of Openronin-compatible logins is not sufficient for standalone
  * routing. Arbitrary humans are never trusted, and a reviewer/coder identity cannot substitute for the
  * other.
@@ -29,12 +30,8 @@ final readonly class ReviewTrust
         if (trim($humanLogin) === '' || trim($reviewerLogin) === '' || trim($coderLogin) === '') {
             throw new \InvalidArgumentException('The human, reviewer and coder logins are required.');
         }
-        if (strcasecmp($humanLogin, $reviewerLogin) === 0) {
-            throw new \InvalidArgumentException('The reviewer service user must not be the human author\'s personal login.');
-        }
-        $logins = [strtolower($humanLogin), strtolower($reviewerLogin), strtolower($coderLogin)];
-        if (count(array_unique($logins)) !== 3) {
-            throw new \InvalidArgumentException('The human, reviewer and coder GitHub logins must be three different actors.');
+        if (strcasecmp($reviewerLogin, $coderLogin) === 0) {
+            throw new \InvalidArgumentException('The reviewer and coder GitHub logins must be different actors: an account cannot request changes on its own pull request.');
         }
         foreach ($trustedHumans as $login) {
             if (trim($login) === '') {
@@ -87,7 +84,7 @@ final readonly class ReviewTrust
         return false;
     }
 
-    /** True when `$author` is the human author's own login (never the reviewer or coder service user). */
+    /** True when `$author` is the human author's own login. */
     public function isHumanAuthor(string $author): bool
     {
         return strcasecmp(trim($author), $this->humanLogin) === 0;

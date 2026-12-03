@@ -43,7 +43,7 @@ final class IdentityTest extends PublicationTestCase
         self::assertSame(['self', 'self', 'probe', 'probe'], array_column($this->transport->calls, 'action'));
     }
 
-    public function testStartupRejectsSharedHumanReviewerAndCoderLogins(): void
+    public function testStartupRejectsSharedReviewerAndCoderLogins(): void
     {
         $this->transport->actors = ['one' => 'shared', 'two' => 'shared'];
         $clients = new IdentityRouter(
@@ -53,7 +53,23 @@ final class IdentityTest extends PublicationTestCase
 
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('different actors');
-        (new StartupValidation($clients))->validate('shared', []);
+        (new StartupValidation($clients))->validate('human', []);
+    }
+
+    public function testStartupAllowsHumanToCoincideWithTheReviewer(): void
+    {
+        $this->transport->actors = ['reviewer-token' => 'human', 'coder-token' => 'coder'];
+        $reviewer = new StaticCredentialProvider('human', 'reviewer-token', $this->stateDir.'/reviewer-config');
+        $coder = new StaticCredentialProvider('coder', 'coder-token', $this->stateDir.'/coder-config', ['repo'], true);
+        $clients = new IdentityRouter(
+            new NamedGithubClient($this->transport, $reviewer),
+            new NamedGithubClient($this->transport, $coder),
+        );
+
+        (new StartupValidation($clients))->validate('human', ['acme/repo']);
+
+        self::assertSame(['human', 'coder', 'human', 'coder'], array_column($this->transport->calls, 'actor'));
+        self::assertSame(['self', 'self', 'probe', 'probe'], array_column($this->transport->calls, 'action'));
     }
 
     public function testStartupRejectsFailedNonMutatingProbe(): void

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Coder\Github;
 
+use GpsLab\WorkspaceAssistant\Log;
+
 /** Fail-fast actor and read-access validation; it makes no universal future-write permission claim. */
 final readonly class StartupValidation
 {
@@ -20,10 +22,13 @@ final readonly class StartupValidation
         }
         $reviewer = $this->clients->reviewer->selfLogin();
         $coder = $this->clients->coder->selfLogin();
+        if (strcasecmp($reviewer, $coder) === 0) {
+            throw new \RuntimeException('The reviewer and coder GitHub logins must be different actors: an account cannot request changes on its own pull request.');
+        }
         $logins = [$human, $reviewer, $coder];
         $normalized = array_map(strtolower(...), $logins);
         if (count(array_unique($normalized)) !== 3) {
-            throw new \RuntimeException('The human, reviewer and coder GitHub logins must be three different actors.');
+            Log::line('The human, reviewer and coder GitHub logins are not three distinct actors; role separation is opt-in and only the reviewer and coder are required to differ.');
         }
         foreach (array_values(array_unique($repositories)) as $repository) {
             $this->clients->reviewer->probeRepository($repository);
