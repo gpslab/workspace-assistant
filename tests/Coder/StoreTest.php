@@ -52,6 +52,28 @@ final class StoreTest extends TestCase
         $other->disconnect();
     }
 
+    public function testStateDirectoryAndDatabaseAreCreatedWithRestrictivePermissions(): void
+    {
+        $dir = sys_get_temp_dir().'/coder-store-perms-'.uniqid('', true);
+        $old = umask(0022);
+        try {
+            $store = new Store($dir);
+        } finally {
+            umask($old);
+        }
+
+        try {
+            self::assertSame(0700, fileperms($dir) & 0777);
+            self::assertSame(0600, fileperms($dir.'/coder.sqlite') & 0777);
+        } finally {
+            $store->disconnect();
+            foreach (glob($dir.'/*') ?: [] as $file) {
+                @unlink($file);
+            }
+            @rmdir($dir);
+        }
+    }
+
     public function testMigrationsAreOrderedIdempotentAndResumeAnOlderVersion(): void
     {
         $this->store->enqueue('example/repo', 'coder/one');
