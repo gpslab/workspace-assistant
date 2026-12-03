@@ -12,6 +12,10 @@ final class ProcessSupervisor
 {
     public const string RUN_ID_ENV = 'WORKSPACE_ASSISTANT_CODER_RUN_ID';
 
+    /** Test seam: when non-null, replaces the group-alive probe so tests can deterministically
+     *  simulate a group that empties between reconcile()'s alive check and its identity re-probe. */
+    private static ?\Closure $groupAliveProbe = null;
+
     /**
      * @param \Closure():AgentRunner             $factory
      * @param \Closure(array<string,mixed>):void $onUpdate
@@ -328,9 +332,19 @@ final class ProcessSupervisor
         return is_string($id) ? trim($id) : '';
     }
 
+    /** @internal Replaces the group-alive probe with a test double; pass null to restore the real scan. */
+    public static function setGroupAliveProbe(?\Closure $probe): void
+    {
+        self::$groupAliveProbe = $probe;
+    }
+
     /** @phpstan-impure */
     private static function groupAlive(int $pgid): bool
     {
+        if (self::$groupAliveProbe !== null) {
+            return (self::$groupAliveProbe)($pgid) === true;
+        }
+
         return self::groupMembers($pgid) !== [];
     }
 
