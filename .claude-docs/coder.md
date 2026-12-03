@@ -204,6 +204,31 @@ that ran an older version, `prepare()` removes a coder identity left in the shar
 the pre-`extensions.worktreeConfig` `git config --local` writes, but only when the stored name or email
 exactly matches the coder identity, so an operator's own shared identity is never touched.
 
+Commit co-authorship is configured the same worktree-scoped way. `Coder\Config` reads the
+comma-separated `CODER_COMMIT_TRAILERS` list of `Name <email>` entries (default empty, disabled) and
+passes it to `Worktree`. When non-empty, `Worktree::prepare()` creates a coder hooks directory outside
+the managed repository containing a `prepare-commit-msg` hook plus a trailer data file (one full
+`Co-authored-by: <entry>` line per entry — the key is prefixed by the hook, never typed by the
+operator), and sets worktree-scoped `core.hooksPath` to that directory, so the main checkout's commits
+are unaffected. The hook appends the trailers to every commit made in the worktree — the worker's own
+`Coder job <N>` commit and the engine's commits alike — reading each data-file line verbatim and
+passing it as a single `--trailer` argument to `git interpret-trailers --if-exists addIfDifferent
+--if-missing add`, never eval'd, so shell metacharacters land verbatim and are not executed.
+Enforcement is fail-closed with no history rewrite: `Worktree::reconcile()` extends the per-commit
+author check to require every commit in `baseHead..HEAD` to carry each configured `Co-authored-by`
+trailer, and `commit()` re-installs the hook immediately before committing (the full-check phase runs
+repository scripts that can unset `core.hooksPath` or rewrite the hook directory), asserts that the
+worktree-scoped `core.hooksPath` stuck, and verifies the worker's own `Coder job <N>` commit carries
+the trailers too. A commit missing one fails the job instead of publishing an unattributed commit.
+
+A worktree-scoped `core.hooksPath` *replaces* hook lookup for that worktree, so while trailers are
+configured the coder worktree runs only this hook: repository-local hooks (`.git/hooks/*`) and a
+shared `core.hooksPath` (for example Git LFS `pre-push`) are not run for coder commits. This matches
+the controller-side neutralization of engine-controlled repository hooks (see
+"Controller-side git neutralization"). When the trailer list is empty, `prepare()` unsets the
+worktree-scoped `core.hooksPath` and removes the hook directory, so a worktree prepared while the
+feature was enabled stops appending trailers once the operator turns it off.
+
 These measures reduce but do not replace OS-user separation and file-permission boundaries, which M1
 verifies.
 

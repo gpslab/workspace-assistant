@@ -15,6 +15,7 @@ final readonly class Config
 
     /** @param list<string> $claudeExtraArgs
      * @param array<string, string> $providerEnv
+     * @param list<string>          $commitTrailers
      */
     public function __construct(
         public string $repository,
@@ -31,6 +32,7 @@ final readonly class Config
         public array $providerEnv = [],
         public string $tmpDir = '',
         public int $retentionSeconds = 604800,
+        public array $commitTrailers = [],
     ) {
         if ($runTimeout < 1 || $leaseSeconds < 1 || $checkTimeout < 1) {
             throw new \InvalidArgumentException('Coder timeouts and leases must be positive.');
@@ -65,6 +67,7 @@ final readonly class Config
             providerEnv: $env->providerEnv(),
             tmpDir: rtrim(BotConfig::resolvePath((string) $env->get('CODER_TMPDIR', dirname($repository).'/coder-tmp'), $baseDir), '/'),
             retentionSeconds: max(1, (int) $env->get('CODER_DIAGNOSTIC_RETENTION_SECONDS', '604800')),
+            commitTrailers: array_values($env->list('CODER_COMMIT_TRAILERS')),
         );
     }
 

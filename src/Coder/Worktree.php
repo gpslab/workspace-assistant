@@ -13,11 +13,35 @@ final class Worktree
     /** @var array<string, string> */
     private readonly array $environment;
 
+    /**
+     * Appends the configured Co-authored-by trailers (read from the adjacent ``trailers`` data file)
+     * to every commit made in this worktree. Each trailer line is read verbatim and passed as a
+     * single ``--trailer`` argument to ``git interpret-trailers``; values are never eval'd or
+     * interpolated into a shell command, so shell metacharacters land verbatim and are not executed.
+     */
+    private const string HOOK_SCRIPT = <<<'SHELL'
+#!/bin/sh
+set -eu
+
+data="$(dirname "$0")/trailers"
+[ -f "$data" ] || exit 0
+
+msg="$1"
+while IFS= read -r line || [ -n "$line" ]; do
+    [ -z "$line" ] && continue
+    git interpret-trailers --in-place --if-exists addIfDifferent --if-missing add --trailer "$line" "$msg"
+done < "$data"
+SHELL;
+
+    /**
+     * @param list<string> $commitTrailers
+     */
     public function __construct(
         private readonly string $repository,
         private readonly string $root,
         private readonly string $authorName,
         private readonly string $authorEmail,
+        private readonly array $commitTrailers = [],
     ) {
         $this->environment = ExecutionEnvironment::sanitize();
     }
@@ -65,6 +89,7 @@ final class Worktree
         }
 
         $this->configureAuthor($path, $onTick);
+        $this->configureCommitTrailers($path, $onTick);
         $this->reconcile($path, $branch, $baseHead, $onTick);
         $this->installDependencies($path, $onTick);
 
@@ -99,6 +124,7 @@ final class Worktree
                 if ($name !== $this->authorName || $email !== $this->authorEmail) {
                     throw new \RuntimeException("Coder commit {$hash} has an unexpected author; history will not be rewritten.");
                 }
+                $this->assertCommitTrailers($path, $hash, $onTick);
                 $commits[] = $hash;
             }
         }
@@ -124,6 +150,12 @@ final class Worktree
             || $this->git($path, ['config', '--worktree', 'user.email'], $onTick) !== $this->authorEmail) {
             throw new \RuntimeException('Coder git author configuration did not stick.');
         }
+        // The full-check phase runs repository scripts that can unset core.hooksPath or rewrite the
+        // hook directory, so re-install the trailer hook right before committing and confirm it stuck.
+        $this->configureCommitTrailers($path, $onTick);
+        if ($this->commitTrailers !== [] && $this->git($path, ['config', '--worktree', 'core.hooksPath'], $onTick) !== $this->commitTrailerHooksDir()) {
+            throw new \RuntimeException('Coder commit-trailer hook configuration did not stick.');
+        }
         $this->git($path, ['add', '-A'], $onTick);
         $patch = $this->git($path, ['diff', '--cached', '-p', '-U0', '--no-color', '--no-ext-diff', '--no-textconv'], $onTick);
         $findings = (new PatchSecrets())->scan($patch, false);
@@ -135,8 +167,12 @@ final class Worktree
         if ($committed) {
             $this->git($path, ['commit', '-m', 'Coder job '.$jobId], $onTick);
         }
+        $head = $this->git($path, ['rev-parse', 'HEAD'], $onTick);
+        if ($committed) {
+            $this->assertCommitTrailers($path, $head, $onTick);
+        }
 
-        return ['head' => $this->git($path, ['rev-parse', 'HEAD'], $onTick), 'committed' => $committed];
+        return ['head' => $head, 'committed' => $committed];
     }
 
     /** Install the locked tools before either the engine or the worker tries to run repository checks. */
@@ -168,6 +204,104 @@ final class Worktree
     {
         $this->git($path, ['config', '--worktree', 'user.name', $this->authorName], $onTick);
         $this->git($path, ['config', '--worktree', 'user.email', $this->authorEmail], $onTick);
+    }
+
+    /**
+     * Install a worktree-scoped ``prepare-commit-msg`` hook that appends the configured
+     * ``Co-authored-by`` trailers to every commit made in this worktree — the worker's own
+     * ``Coder job <N>`` commit and the engine's commits alike. The hook and its trailer data file
+     * live outside the managed repository (in the coder hooks directory under the worktree root),
+     * and ``core.hooksPath`` is set worktree-scoped, so the main checkout's commits are unaffected.
+     * The ``Co-authored-by:`` key is prefixed here, never typed by the operator.
+     *
+     * A worktree-scoped ``core.hooksPath`` *replaces* hook lookup for that worktree: while trailers
+     * are configured, the coder worktree runs only this hook, and repository-local hooks
+     * (``.git/hooks/*``) plus a shared ``core.hooksPath`` (for example Git LFS ``pre-push``) are not
+     * run for coder commits. This is consistent with the controller-side neutralization of
+     * engine-controlled repository hooks. With an empty trailer list the worktree-scoped
+     * ``core.hooksPath`` is unset and the hook directory removed, so a worktree prepared while the
+     * feature was enabled stops appending trailers once the operator turns it off.
+     *
+     * @param \Closure():void|null $onTick
+     */
+    private function configureCommitTrailers(string $path, ?\Closure $onTick = null): void
+    {
+        $hooksDir = $this->commitTrailerHooksDir();
+        if ($this->commitTrailers === []) {
+            $this->unsetCommitTrailerHooksPath($path, $onTick);
+            $this->removeCommitTrailerHooks($hooksDir);
+
+            return;
+        }
+        if (!is_dir($hooksDir) && !mkdir($hooksDir, 0700, true) && !is_dir($hooksDir)) {
+            throw new \RuntimeException('Unable to create the coder commit-trailer hooks directory.');
+        }
+        $trailers = implode("\n", array_map(
+            static fn (string $entry): string => 'Co-authored-by: '.$entry,
+            $this->commitTrailers,
+        ))."\n";
+        if (file_put_contents($hooksDir.'/prepare-commit-msg', self::HOOK_SCRIPT) === false
+            || !chmod($hooksDir.'/prepare-commit-msg', 0700)
+            || file_put_contents($hooksDir.'/trailers', $trailers) === false) {
+            throw new \RuntimeException('Unable to write the coder commit-trailer hook.');
+        }
+        $this->git($path, ['config', '--worktree', 'core.hooksPath', $hooksDir], $onTick);
+    }
+
+    /** The coder hook directory lives under the worktree root, outside the managed repository. */
+    private function commitTrailerHooksDir(): string
+    {
+        return $this->root.'/coder-hooks';
+    }
+
+    /**
+     * Remove the worktree-scoped ``core.hooksPath`` override. ``git config --unset-all`` exits 5
+     * when the key is absent, which is the expected steady state and not an error.
+     *
+     * @param \Closure():void|null $onTick
+     */
+    private function unsetCommitTrailerHooksPath(string $path, ?\Closure $onTick = null): void
+    {
+        $result = Process::run(['git', 'config', '--worktree', '--unset-all', 'core.hooksPath'], $path, 30, $this->environment, $onTick);
+        if ($result['exit'] !== 0 && $result['exit'] !== 5) {
+            throw new \RuntimeException('Local git operation failed: '.trim($result['stderr']."\n".$result['stdout']));
+        }
+    }
+
+    /** Best-effort removal of the shared trailer hook directory; an absent directory is a no-op. */
+    private function removeCommitTrailerHooks(string $hooksDir): void
+    {
+        foreach (['prepare-commit-msg', 'trailers'] as $file) {
+            $hook = $hooksDir.'/'.$file;
+            if (is_file($hook)) {
+                @unlink($hook);
+            }
+        }
+        if (is_dir($hooksDir)) {
+            @rmdir($hooksDir);
+        }
+    }
+
+    /**
+     * Fail closed: every commit must carry each configured ``Co-authored-by`` trailer. ``reconcile()``
+     * applies this to every commit in ``baseHead..HEAD`` and ``commit()`` to the worker's own freshly
+     * created ``Coder job <N>`` commit, so a commit missing one fails the job without any history
+     * rewrite, mirroring the unexpected-author check.
+     *
+     * @param \Closure():void|null $onTick
+     */
+    private function assertCommitTrailers(string $path, string $hash, ?\Closure $onTick = null): void
+    {
+        if ($this->commitTrailers === []) {
+            return;
+        }
+        $values = $this->git($path, ['log', '-1', '--format=%(trailers:key=Co-authored-by,valueonly)', $hash], $onTick);
+        $present = $values === '' ? [] : explode("\n", $values);
+        foreach ($this->commitTrailers as $entry) {
+            if (!in_array($entry, $present, true)) {
+                throw new \RuntimeException("Coder commit {$hash} is missing the configured Co-authored-by trailer for {$entry}; history will not be rewritten.");
+            }
+        }
     }
 
     /**
