@@ -159,6 +159,7 @@ final class Worker
     {
         $jobId = $job['id'];
         $diagnostics = $job['diagnostics'];
+        $issueNumber = self::issueNumber($job);
         $isFixRun = (bool) ($job['fix_run_requested'] ?? false);
         $path = $this->config->worktreeDir.'/job-'.$jobId;
         $branch = Worktree::branch($jobId);
@@ -174,9 +175,9 @@ final class Worker
             if ($isFixRun) {
                 $diagnostics = $this->resetForFixRun($job, $diagnostics);
             }
-            $prepared = $this->worktrees->prepare($jobId, self::nullableString($diagnostics['base_head'] ?? null), $tick);
+            $prepared = $this->worktrees->prepare($jobId, $issueNumber, self::nullableString($diagnostics['base_head'] ?? null), $tick);
             $path = $prepared['path'];
-            $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $tick)['head'];
+            $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $tick)['head'];
             $diagnostics = array_merge($diagnostics, $prepared, [
                 'run_id' => $runId, 'phase' => 'prepared', 'engine_pid' => null, 'pgid' => null,
                 'timeouts' => [
@@ -245,7 +246,7 @@ final class Worker
                     throw new \RuntimeException('The coder engine returned no resumable session id.');
                 }
                 // Untrusted engine work may switch branches or create commits with another identity.
-                $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $tick)['head'];
+                $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $tick)['head'];
                 // Pin the gates again after untrusted engine work and before accepting its check report.
                 $contract = CheckContract::forRepository($path, $diagnostics, $tick);
                 $diagnostics['checks']['targeted'] = $implementationChecks->results($contract['targeted']);
@@ -289,7 +290,7 @@ final class Worker
                 }
                 $tick();
                 $diagnostics['phase'] = 'commit';
-                $commit = $this->worktrees->commit($path, $jobId, $tick);
+                $commit = $this->worktrees->commit($path, self::fallbackSubject($job, $diagnostics), $tick);
                 $head = $commit['head'];
                 $diagnostics['local_commit'] = $commit;
                 $diagnostics['phase'] = 'committed';
@@ -349,9 +350,9 @@ final class Worker
                 $job = $this->store->job($jobId);
                 $diagnostics = $job['diagnostics'] ?? [];
                 $this->reconcileProcesses($diagnostics);
-                if (isset($diagnostics['base_head'], $diagnostics['branch']) && is_string($diagnostics['base_head']) && is_string($diagnostics['branch'])) {
-                    $prepared = $this->worktrees->prepare($jobId, $diagnostics['base_head']);
-                    $this->worktrees->reconcile($prepared['path'], $diagnostics['branch'], $diagnostics['base_head']);
+                if ($job !== null && isset($diagnostics['base_head'], $diagnostics['branch']) && is_string($diagnostics['base_head']) && is_string($diagnostics['branch'])) {
+                    $prepared = $this->worktrees->prepare($jobId, self::issueNumber($job), $diagnostics['base_head']);
+                    $this->worktrees->reconcile($prepared['path'], $diagnostics['branch'], $diagnostics['base_head'], self::issueNumber($job));
                 }
                 $requeue = true;
             } catch (\Throwable $e) {
@@ -580,6 +581,50 @@ final class Worker
             homeDir: '',
             providerEnv: $this->config->providerEnv,
         );
+    }
+
+    /**
+     * A standalone coder job always originates from an issue intake, so its issue number is the
+     * ``<N>`` of every commit subject it may produce. Missing it is a broken job, not a licence to
+     * skip the subject gate.
+     *
+     * @param array<string, mixed> $job
+     */
+    private static function issueNumber(array $job): int
+    {
+        $issue = (int) ($job['issue_number'] ?? 0);
+        if ($issue < 1) {
+            throw new \RuntimeException('A standalone coder job requires an issue number for its commit subject.');
+        }
+
+        return $issue;
+    }
+
+    /**
+     * The deterministic subject the worker uses when the engine left its changes uncommitted. The
+     * run goal supplies the description; the issue number is the only gated part, and this never
+     * derives a description from the diff.
+     *
+     * @param array<string, mixed> $job
+     * @param array<string, mixed> $diagnostics
+     */
+    private static function fallbackSubject(array $job, array $diagnostics): string
+    {
+        $prefix = '#'.self::issueNumber($job).': ';
+        if (!($job['fix_run_requested'] ?? false)) {
+            return $prefix.'implement';
+        }
+        $evidence = $job['fix_run_evidence'] ?? [];
+        if (($evidence['kind'] ?? null) === FixRunPrompt::KIND_FINDING) {
+            $ids = $evidence['finding_ids'] ?? [];
+
+            return $prefix.'address findings '.implode(', ', $ids);
+        }
+        $check = is_string($diagnostics['ci']['check']['name'] ?? null) && $diagnostics['ci']['check']['name'] !== ''
+            ? $diagnostics['ci']['check']['name']
+            : 'unknown';
+
+        return $prefix.'fix '.$check;
     }
 
     private static function nullableString(mixed $value): ?string

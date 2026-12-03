@@ -183,6 +183,7 @@ final class IntakeControllerTest extends TestCase
         self::assertSame('9001', $job['diagnostics']['label_event_id']);
         self::assertSame('peter', $job['diagnostics']['approved_by']);
         self::assertStringContainsString('Implement task 1', $job['diagnostics']['prompt']);
+        self::assertStringContainsString('#1: <short description of what this commit does>', $job['diagnostics']['prompt']);
         self::assertSame(['standalone-issue:1:label-event:9001'], $this->store->processedEventKeys($job['id']));
         self::assertSame(['issues', 'events', 'content', 'events', 'events', 'events'], array_column($this->api->calls, 'kind'));
         self::assertNotContains('acme/open', array_column($this->api->calls, 'repository'));

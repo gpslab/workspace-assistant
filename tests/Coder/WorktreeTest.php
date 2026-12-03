@@ -58,7 +58,7 @@ final class WorktreeTest extends TestCase
 
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('outside the managed repository');
-        $worktrees->prepare(6);
+        $worktrees->prepare(6, 60);
     }
 
     public function testManagedRepositoryMustNotBeInsideWorktreeRoot(): void
@@ -67,26 +67,26 @@ final class WorktreeTest extends TestCase
 
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('outside the managed repository');
-        $worktrees->prepare(6);
+        $worktrees->prepare(6, 60);
     }
 
     public function testFirstAndResumedCommitsKeepTheConfiguredAuthorWithoutHistoryRewrites(): void
     {
         $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
-        $prepared = $worktrees->prepare(7);
+        $prepared = $worktrees->prepare(7, 71);
         $path = $prepared['path'];
         file_put_contents($path.'/first.txt', "first\n");
-        $first = $worktrees->commit($path, 7)['head'];
+        $first = $worktrees->commit($path, '#71: implement')['head'];
         self::assertSame($this->baseHead, $this->git($path, ['rev-parse', $first.'^']));
 
         // A stale local identity must be corrected before the resumed commit, not by rewriting history.
         $this->git($path, ['config', 'user.name', 'Wrong Author']);
         $this->git($path, ['config', 'user.email', 'wrong@example.test']);
         file_put_contents($path.'/second.txt', "second\n");
-        $resumed = $worktrees->prepare(7, $prepared['base_head']);
+        $resumed = $worktrees->prepare(7, 71, $prepared['base_head']);
         self::assertFalse($resumed['created']);
         self::assertSame('Coder Author', $this->git($path, ['config', 'user.name']));
-        $second = $worktrees->commit($path, 7)['head'];
+        $second = $worktrees->commit($path, '#71: implement')['head'];
 
         self::assertSame($first, $this->git($path, ['rev-parse', $second.'^']));
         self::assertSame($first, $this->git($path, ['rev-parse', 'HEAD~1']));
@@ -105,7 +105,7 @@ final class WorktreeTest extends TestCase
     public function testCoderIdentityNeverReachesSharedRepositoryConfig(): void
     {
         $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
-        $prepared = $worktrees->prepare(9);
+        $prepared = $worktrees->prepare(9, 91);
         $path = $prepared['path'];
 
         // The coder identity lives in the worktree-scoped configuration, not the shared .git/config.
@@ -130,7 +130,7 @@ final class WorktreeTest extends TestCase
         $this->git($this->repository, ['config', '--local', 'user.email', 'coder@example.test']);
 
         $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
-        $worktrees->prepare(10);
+        $worktrees->prepare(10, 101);
 
         // The migration must have removed the coder identity from the shared config.
         self::assertSame('', $this->gitConfigOrEmpty($this->repository, ['config', '--local', 'user.name']));
@@ -140,38 +140,76 @@ final class WorktreeTest extends TestCase
     public function testUnexpectedExistingAuthorFailsCrashReconciliation(): void
     {
         $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
-        $prepared = $worktrees->prepare(8);
+        $prepared = $worktrees->prepare(8, 81);
         $path = $prepared['path'];
         file_put_contents($path.'/foreign.txt', "foreign\n");
         $this->git($path, ['add', '-A']);
-        $this->git($path, ['-c', 'user.name=Foreign Author', '-c', 'user.email=foreign@example.test', 'commit', '-q', '-m', 'Foreign commit']);
+        $this->git($path, ['-c', 'user.name=Foreign Author', '-c', 'user.email=foreign@example.test', 'commit', '-q', '-m', '#81: foreign commit']);
 
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('unexpected author');
-        $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head']);
+        $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 81);
+    }
+
+    public function testCommitSubjectMissingIssuePrefixFailsCrashReconciliation(): void
+    {
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(30, 300);
+        $path = $prepared['path'];
+        file_put_contents($path.'/unprefixed.txt', "unprefixed\n");
+        $this->git($path, ['add', '-A']);
+        $this->git($path, ['commit', '-q', '-m', 'No issue prefix']);
+        $head = $this->git($path, ['rev-parse', 'HEAD']);
+
+        try {
+            $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 300);
+            self::fail('A commit whose subject lacks the issue-number prefix must be refused.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('unexpected subject', $e->getMessage());
+        }
+        self::assertSame($head, $this->git($path, ['rev-parse', 'HEAD']), 'Refusal must not rewrite history.');
+    }
+
+    public function testCommitSubjectWithWrongIssueNumberFailsCrashReconciliation(): void
+    {
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(31, 301);
+        $path = $prepared['path'];
+        file_put_contents($path.'/wrong.txt', "wrong\n");
+        $this->git($path, ['add', '-A']);
+        $this->git($path, ['commit', '-q', '-m', '#999: wrong issue number']);
+        $head = $this->git($path, ['rev-parse', 'HEAD']);
+
+        try {
+            $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 301);
+            self::fail('A commit written against the wrong issue number must be refused.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('unexpected subject', $e->getMessage());
+        }
+        self::assertSame($head, $this->git($path, ['rev-parse', 'HEAD']), 'Refusal must not rewrite history.');
     }
 
     public function testConfiguredTrailersAreAppendedToFirstAndResumedCommits(): void
     {
         $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test', self::TRAILERS);
-        $prepared = $worktrees->prepare(21);
+        $prepared = $worktrees->prepare(21, 211);
         $path = $prepared['path'];
         file_put_contents($path.'/first.txt', "first\n");
-        $first = $worktrees->commit($path, 21)['head'];
+        $first = $worktrees->commit($path, '#211: implement')['head'];
         self::assertSame(
-            "Coder job 21\n\nCo-authored-by: Jane Doe <jane@example.test>\nCo-authored-by: John Smith <john@example.test>",
+            "#211: implement\n\nCo-authored-by: Jane Doe <jane@example.test>\nCo-authored-by: John Smith <john@example.test>",
             $this->git($path, ['log', '-1', '--format=%B']),
         );
 
         // The resumed commit re-installs the hook and carries the trailers too; author is unchanged.
         file_put_contents($path.'/second.txt', "second\n");
-        $resumed = $worktrees->prepare(21, $prepared['base_head']);
+        $resumed = $worktrees->prepare(21, 211, $prepared['base_head']);
         self::assertFalse($resumed['created']);
-        $second = $worktrees->commit($path, 21)['head'];
+        $second = $worktrees->commit($path, '#211: implement')['head'];
 
         self::assertSame($first, $this->git($path, ['rev-parse', $second.'^']));
         self::assertSame(
-            "Coder job 21\n\nCo-authored-by: Jane Doe <jane@example.test>\nCo-authored-by: John Smith <john@example.test>",
+            "#211: implement\n\nCo-authored-by: Jane Doe <jane@example.test>\nCo-authored-by: John Smith <john@example.test>",
             $this->git($path, ['log', '-1', '--format=%B']),
         );
         self::assertSame(['Coder Author', 'Coder Author'], explode("\n", $this->git($path, ['log', '-2', '--format=%an'])));
@@ -179,35 +217,35 @@ final class WorktreeTest extends TestCase
         self::assertSame($this->baseHead, $this->git($this->repository, ['rev-parse', 'HEAD']));
     }
 
-    public function testEngineCommitInWorktreeCarriesConfiguredTrailers(): void
+    public function testEngineCommitInWorktreeCarriesConfiguredTrailersAndSubject(): void
     {
         $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test', self::TRAILERS);
-        $prepared = $worktrees->prepare(22);
+        $prepared = $worktrees->prepare(22, 221);
         $path = $prepared['path'];
 
         // The engine commits directly in the worktree, not through the worker's commit().
         file_put_contents($path.'/engine.txt', "engine\n");
         $this->git($path, ['add', '-A']);
-        $this->git($path, ['commit', '-q', '-m', 'Engine change']);
+        $this->git($path, ['commit', '-q', '-m', '#221: engine change']);
 
         self::assertSame(
-            "Engine change\n\nCo-authored-by: Jane Doe <jane@example.test>\nCo-authored-by: John Smith <john@example.test>",
+            "#221: engine change\n\nCo-authored-by: Jane Doe <jane@example.test>\nCo-authored-by: John Smith <john@example.test>",
             $this->git($path, ['log', '-1', '--format=%B']),
         );
         self::assertSame(['Coder Author'], explode("\n", $this->git($path, ['log', '-1', '--format=%an'])));
-        $reconciled = $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head']);
-        self::assertCount(1, $reconciled['commits'], 'The engine commit must pass the trailer verification.');
+        $reconciled = $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 221);
+        self::assertCount(1, $reconciled['commits'], 'The engine commit must pass the trailer and subject verification.');
     }
 
-    public function testNoTrailersInstallsNoHookAndKeepsThePlainSubject(): void
+    public function testNoTrailersInstallsNoHookAndKeepsTheRunGoalSubject(): void
     {
         $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
-        $prepared = $worktrees->prepare(23);
+        $prepared = $worktrees->prepare(23, 231);
         $path = $prepared['path'];
         file_put_contents($path.'/plain.txt', "plain\n");
-        $worktrees->commit($path, 23);
+        $worktrees->commit($path, '#231: implement');
 
-        self::assertSame('Coder job 23', $this->git($path, ['log', '-1', '--format=%B']));
+        self::assertSame('#231: implement', $this->git($path, ['log', '-1', '--format=%s']));
         self::assertSame('', $this->gitConfigOrEmpty($path, ['config', '--worktree', 'core.hooksPath']));
         self::assertDirectoryDoesNotExist($this->root.'/isolated/coder-hooks');
     }
@@ -215,37 +253,37 @@ final class WorktreeTest extends TestCase
     public function testDisablingTrailersRemovesTheHookFromAnExistingWorktree(): void
     {
         $withTrailers = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test', self::TRAILERS);
-        $prepared = $withTrailers->prepare(26);
+        $prepared = $withTrailers->prepare(26, 261);
         $path = $prepared['path'];
         self::assertSame($this->root.'/isolated/coder-hooks', $this->gitConfigOrEmpty($path, ['config', '--worktree', 'core.hooksPath']));
 
         // Turning the feature off on the same worktree must unset the hooks path and drop the hook,
         // so a resumed commit no longer appends trailers.
         $withoutTrailers = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
-        $resumed = $withoutTrailers->prepare(26, $prepared['base_head']);
+        $resumed = $withoutTrailers->prepare(26, 261, $prepared['base_head']);
         self::assertFalse($resumed['created']);
         self::assertSame('', $this->gitConfigOrEmpty($path, ['config', '--worktree', 'core.hooksPath']));
         self::assertDirectoryDoesNotExist($this->root.'/isolated/coder-hooks');
 
         file_put_contents($path.'/off.txt', "off\n");
-        $withoutTrailers->commit($path, 26);
-        self::assertSame('Coder job 26', $this->git($path, ['log', '-1', '--format=%B']));
+        $withoutTrailers->commit($path, '#261: implement');
+        self::assertSame('#261: implement', $this->git($path, ['log', '-1', '--format=%s']));
     }
 
     public function testCommitMissingConfiguredCoAuthorIsRefusedWithoutHistoryRewrite(): void
     {
         $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test', self::TRAILERS);
-        $prepared = $worktrees->prepare(24);
+        $prepared = $worktrees->prepare(24, 241);
         $path = $prepared['path'];
 
         // A commit made with the hook neutralized carries no trailers and must be refused.
         file_put_contents($path.'/untrailed.txt', "untrailed\n");
         $this->git($path, ['add', '-A']);
-        $this->git($path, ['-c', 'core.hooksPath=/dev/null', 'commit', '-q', '-m', 'No trailers']);
+        $this->git($path, ['-c', 'core.hooksPath=/dev/null', 'commit', '-q', '-m', '#241: no trailers']);
         $head = $this->git($path, ['rev-parse', 'HEAD']);
 
         try {
-            $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head']);
+            $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 241);
             self::fail('A commit missing a configured co-author must be refused.');
         } catch (\RuntimeException $e) {
             self::assertStringContainsString('missing the configured Co-authored-by trailer', $e->getMessage());
@@ -256,7 +294,7 @@ final class WorktreeTest extends TestCase
     public function testTamperedHookBetweenPrepareAndCommitIsRestoredBeforeCommit(): void
     {
         $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test', self::TRAILERS);
-        $prepared = $worktrees->prepare(27);
+        $prepared = $worktrees->prepare(27, 271);
         $path = $prepared['path'];
 
         // Simulate a repository script run during the full-check phase tampering with the hook:
@@ -265,10 +303,10 @@ final class WorktreeTest extends TestCase
         file_put_contents($this->root.'/isolated/coder-hooks/trailers', '');
 
         file_put_contents($path.'/tampered.txt', "tampered\n");
-        $worktrees->commit($path, 27);
+        $worktrees->commit($path, '#271: implement');
 
         self::assertSame(
-            "Coder job 27\n\nCo-authored-by: Jane Doe <jane@example.test>\nCo-authored-by: John Smith <john@example.test>",
+            "#271: implement\n\nCo-authored-by: Jane Doe <jane@example.test>\nCo-authored-by: John Smith <john@example.test>",
             $this->git($path, ['log', '-1', '--format=%B']),
         );
     }
@@ -278,14 +316,14 @@ final class WorktreeTest extends TestCase
         $marker = $this->root.'/metachar-executed';
         $entry = 'Evil $(touch '.$marker.') ; rm -rf /tmp/nonexistent <evil@example.test>';
         $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test', [$entry]);
-        $prepared = $worktrees->prepare(25);
+        $prepared = $worktrees->prepare(25, 251);
         $path = $prepared['path'];
         file_put_contents($path.'/meta.txt', "meta\n");
-        $worktrees->commit($path, 25);
+        $worktrees->commit($path, '#251: implement');
 
-        self::assertSame("Coder job 25\n\nCo-authored-by: {$entry}", $this->git($path, ['log', '-1', '--format=%B']));
+        self::assertSame("#251: implement\n\nCo-authored-by: {$entry}", $this->git($path, ['log', '-1', '--format=%B']));
         self::assertFileDoesNotExist($marker, 'The trailer value must land verbatim, never be executed.');
-        $reconciled = $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head']);
+        $reconciled = $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 251);
         self::assertCount(1, $reconciled['commits'], 'The verbatim metacharacter trailer must pass verification.');
     }
 

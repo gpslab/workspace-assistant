@@ -143,6 +143,7 @@ final class WorkerTest extends TestCase
         self::assertSame('coder/job-'.$id, $this->git($result->worktree, ['branch', '--show-current']));
         self::assertSame(self::AUTHOR_NAME, $this->git($result->worktree, ['log', '-1', '--format=%an']));
         self::assertSame(self::AUTHOR_EMAIL, $this->git($result->worktree, ['log', '-1', '--format=%ae']));
+        self::assertSame('#1: implement', $this->git($result->worktree, ['log', '-1', '--format=%s']));
         self::assertSame($this->baseHead, $this->git($result->worktree, ['rev-parse', 'HEAD^']));
 
         $job = $this->store->job($id);
@@ -326,6 +327,7 @@ final class WorkerTest extends TestCase
         $id = $this->store->enqueue(
             'example/repo',
             'fixture',
+            issueNumber: 1,
             sessionId: 'session-before-retry',
             diagnostics: ['prompt' => 'Resume the fixture'],
         );
@@ -359,9 +361,9 @@ final class WorkerTest extends TestCase
         if ($resumed) {
             $diagnostics['base_head'] = $this->baseHead;
         }
-        $id = $this->store->enqueue('example/repo', 'fixture', diagnostics: $diagnostics);
+        $id = $this->store->enqueue('example/repo', 'fixture', issueNumber: 1, diagnostics: $diagnostics);
         if ($resumed) {
-            (new Worktree($this->repository, $this->worktreeDir, self::AUTHOR_NAME, self::AUTHOR_EMAIL))->prepare($id, $this->baseHead);
+            (new Worktree($this->repository, $this->worktreeDir, self::AUTHOR_NAME, self::AUTHOR_EMAIL))->prepare($id, 1, $this->baseHead);
         }
 
         $result = $this->worker(mode: $mode)->runNext();
@@ -469,7 +471,7 @@ final class WorkerTest extends TestCase
 
     public function testTargetedChecksCannotInjectAnArbitraryWorkerCommand(): void
     {
-        $id = $this->store->enqueue('example/repo', 'fixture', diagnostics: [
+        $id = $this->store->enqueue('example/repo', 'fixture', issueNumber: 1, diagnostics: [
             'prompt' => 'Implement the fixture',
             'targeted_checks' => [[PHP_BINARY, '-r', 'file_put_contents("escaped", "yes");']],
         ]);
@@ -1045,6 +1047,7 @@ final class WorkerTest extends TestCase
         self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
         self::assertNotSame($first->head, $second->head, 'The fix run must produce a new head.');
         self::assertNotNull($second->publicationRequest());
+        self::assertSame('#7: fix ci', $this->git($this->worktreeDir.'/job-'.$id, ['log', '-1', '--format=%s']));
         $job = $this->store->job($id);
         self::assertNotNull($job);
         self::assertSame(Store::AWAITING_ACTION, $job['state'], 'The job returns to controller ownership after the fix run.');
@@ -1154,7 +1157,7 @@ final class WorkerTest extends TestCase
             return (new \ReflectionMethod(Worker::class, 'resetForFixRun'))->invoke($worker, $job, $diagnostics);
         };
 
-        $job = ['id' => 1, 'fix_run_base_generation' => 5, 'fix_run_evidence' => ['kind' => 'ci']];
+        $job = ['id' => 1, 'issue_number' => 7, 'fix_run_base_generation' => 5, 'fix_run_evidence' => ['kind' => 'ci']];
 
         // A resumed activation of the same request (its reset marker already recorded) keeps the
         // completion markers of the interrupted attempt, so the engine is not re-run.
@@ -1189,6 +1192,23 @@ final class WorkerTest extends TestCase
         self::assertStringContainsString('regression', $resetNew['prompt']);
     }
 
+    public function testFallbackCommitSubjectUsesTheDeterministicRunGoal(): void
+    {
+        $subject = static function (array $job, array $diagnostics): string {
+            return (new \ReflectionMethod(Worker::class, 'fallbackSubject'))->invoke(null, $job, $diagnostics);
+        };
+
+        self::assertSame('#7: implement', $subject(['issue_number' => 7, 'fix_run_requested' => false], []));
+        self::assertSame(
+            '#7: fix ci',
+            $subject(['issue_number' => 7, 'fix_run_requested' => true, 'fix_run_evidence' => ['kind' => 'ci']], ['ci' => ['check' => ['name' => 'ci']]]),
+        );
+        self::assertSame(
+            '#7: address findings review:42, review:43',
+            $subject(['issue_number' => 7, 'fix_run_requested' => true, 'fix_run_evidence' => ['kind' => 'finding', 'finding_ids' => ['review:42', 'review:43']]], []),
+        );
+    }
+
     public function testResumedFixRunKeepsTheFirstAttemptHeadAndDoesNotReRunTheEngine(): void
     {
         // Original run publishes a PR and establishes controller ownership.
@@ -1212,9 +1232,9 @@ final class WorkerTest extends TestCase
         $baseHead = $job['diagnostics']['base_head'];
         self::assertIsString($baseHead);
         $worktree = new Worktree($this->repository, $this->worktreeDir, self::AUTHOR_NAME, self::AUTHOR_EMAIL);
-        $prepared = $worktree->prepare($id, $baseHead);
+        $prepared = $worktree->prepare($id, 7, $baseHead);
         file_put_contents($prepared['path'].'/fix.txt', "fix\n");
-        $commit = $worktree->commit($prepared['path'], $id);
+        $commit = $worktree->commit($prepared['path'], '#7: fix ci');
         self::assertTrue($commit['committed']);
         $fixHead = $commit['head'];
 
@@ -1320,7 +1340,7 @@ final class WorkerTest extends TestCase
 
     private function enqueue(): int
     {
-        return $this->store->enqueue('example/repo', 'fixture', diagnostics: ['prompt' => 'Implement the fixture']);
+        return $this->store->enqueue('example/repo', 'fixture', issueNumber: 1, diagnostics: ['prompt' => 'Implement the fixture']);
     }
 
     private function enqueueIssue(): int
