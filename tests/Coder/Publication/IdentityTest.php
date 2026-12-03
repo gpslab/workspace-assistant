@@ -58,18 +58,50 @@ final class IdentityTest extends PublicationTestCase
 
     public function testStartupAllowsHumanToCoincideWithTheReviewer(): void
     {
-        $this->transport->actors = ['reviewer-token' => 'human', 'coder-token' => 'coder'];
-        $reviewer = new StaticCredentialProvider('human', 'reviewer-token', $this->stateDir.'/reviewer-config');
-        $coder = new StaticCredentialProvider('coder', 'coder-token', $this->stateDir.'/coder-config', ['repo'], true);
-        $clients = new IdentityRouter(
-            new NamedGithubClient($this->transport, $reviewer),
-            new NamedGithubClient($this->transport, $coder),
-        );
-
-        (new StartupValidation($clients))->validate('human', ['acme/repo']);
+        (new StartupValidation($this->clientsWithLogins('human', 'coder')))->validate('human', ['acme/repo']);
 
         self::assertSame(['human', 'coder', 'human', 'coder'], array_column($this->transport->calls, 'actor'));
         self::assertSame(['self', 'self', 'probe', 'probe'], array_column($this->transport->calls, 'action'));
+    }
+
+    public function testStartupAllowsHumanToCoincideWithTheCoder(): void
+    {
+        (new StartupValidation($this->clientsWithLogins('reviewer', 'human')))->validate('human', ['acme/repo']);
+
+        self::assertSame(['reviewer', 'human', 'reviewer', 'human'], array_column($this->transport->calls, 'actor'));
+        self::assertSame(['self', 'self', 'probe', 'probe'], array_column($this->transport->calls, 'action'));
+    }
+
+    public function testStartupLogsTheCoincidingHumanReviewerPair(): void
+    {
+        $messages = [];
+        (new StartupValidation($this->clientsWithLogins('human', 'coder'), static function (string $message) use (&$messages): void {
+            $messages[] = $message;
+        }))->validate('human', []);
+
+        self::assertCount(1, $messages);
+        self::assertStringContainsString('human and reviewer', $messages[0]);
+    }
+
+    public function testStartupLogsTheCoincidingHumanCoderPair(): void
+    {
+        $messages = [];
+        (new StartupValidation($this->clientsWithLogins('reviewer', 'human'), static function (string $message) use (&$messages): void {
+            $messages[] = $message;
+        }))->validate('human', []);
+
+        self::assertCount(1, $messages);
+        self::assertStringContainsString('human and coder', $messages[0]);
+    }
+
+    public function testStartupLogsNothingForThreeDistinctLogins(): void
+    {
+        $messages = [];
+        (new StartupValidation($this->clientsWithLogins('reviewer', 'coder'), static function (string $message) use (&$messages): void {
+            $messages[] = $message;
+        }))->validate('human', []);
+
+        self::assertSame([], $messages);
     }
 
     public function testStartupRejectsFailedNonMutatingProbe(): void
@@ -92,5 +124,15 @@ final class IdentityTest extends PublicationTestCase
     {
         $this->expectException(\InvalidArgumentException::class);
         $this->clients->forAction('unspecified');
+    }
+
+    private function clientsWithLogins(string $reviewerLogin, string $coderLogin): IdentityRouter
+    {
+        $this->transport->actors = ['reviewer-token' => $reviewerLogin, 'coder-token' => $coderLogin];
+
+        return new IdentityRouter(
+            new NamedGithubClient($this->transport, new StaticCredentialProvider($reviewerLogin, 'reviewer-token', $this->stateDir.'/reviewer-config')),
+            new NamedGithubClient($this->transport, new StaticCredentialProvider($coderLogin, 'coder-token', $this->stateDir.'/coder-config', ['repo'], true)),
+        );
     }
 }
