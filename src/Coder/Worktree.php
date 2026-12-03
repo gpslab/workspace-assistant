@@ -150,6 +150,12 @@ SHELL;
             || $this->git($path, ['config', '--worktree', 'user.email'], $onTick) !== $this->authorEmail) {
             throw new \RuntimeException('Coder git author configuration did not stick.');
         }
+        // The full-check phase runs repository scripts that can unset core.hooksPath or rewrite the
+        // hook directory, so re-install the trailer hook right before committing and confirm it stuck.
+        $this->configureCommitTrailers($path, $onTick);
+        if ($this->commitTrailers !== [] && $this->git($path, ['config', '--worktree', 'core.hooksPath'], $onTick) !== $this->commitTrailerHooksDir()) {
+            throw new \RuntimeException('Coder commit-trailer hook configuration did not stick.');
+        }
         $this->git($path, ['add', '-A'], $onTick);
         $patch = $this->git($path, ['diff', '--cached', '-p', '-U0', '--no-color', '--no-ext-diff', '--no-textconv'], $onTick);
         $findings = (new PatchSecrets())->scan($patch, false);
@@ -161,8 +167,12 @@ SHELL;
         if ($committed) {
             $this->git($path, ['commit', '-m', 'Coder job '.$jobId], $onTick);
         }
+        $head = $this->git($path, ['rev-parse', 'HEAD'], $onTick);
+        if ($committed) {
+            $this->assertCommitTrailers($path, $head, $onTick);
+        }
 
-        return ['head' => $this->git($path, ['rev-parse', 'HEAD'], $onTick), 'committed' => $committed];
+        return ['head' => $head, 'committed' => $committed];
     }
 
     /** Install the locked tools before either the engine or the worker tries to run repository checks. */
@@ -216,7 +226,7 @@ SHELL;
      */
     private function configureCommitTrailers(string $path, ?\Closure $onTick = null): void
     {
-        $hooksDir = $this->root.'/coder-hooks';
+        $hooksDir = $this->commitTrailerHooksDir();
         if ($this->commitTrailers === []) {
             $this->unsetCommitTrailerHooksPath($path, $onTick);
             $this->removeCommitTrailerHooks($hooksDir);
@@ -236,6 +246,12 @@ SHELL;
             throw new \RuntimeException('Unable to write the coder commit-trailer hook.');
         }
         $this->git($path, ['config', '--worktree', 'core.hooksPath', $hooksDir], $onTick);
+    }
+
+    /** The coder hook directory lives under the worktree root, outside the managed repository. */
+    private function commitTrailerHooksDir(): string
+    {
+        return $this->root.'/coder-hooks';
     }
 
     /**
@@ -267,9 +283,10 @@ SHELL;
     }
 
     /**
-     * Fail closed: every commit in ``baseHead..HEAD`` must carry each configured ``Co-authored-by``
-     * trailer. A commit missing one fails the job without any history rewrite, mirroring the
-     * unexpected-author check.
+     * Fail closed: every commit must carry each configured ``Co-authored-by`` trailer. ``reconcile()``
+     * applies this to every commit in ``baseHead..HEAD`` and ``commit()`` to the worker's own freshly
+     * created ``Coder job <N>`` commit, so a commit missing one fails the job without any history
+     * rewrite, mirroring the unexpected-author check.
      *
      * @param \Closure():void|null $onTick
      */

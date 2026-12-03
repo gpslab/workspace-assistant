@@ -253,6 +253,26 @@ final class WorktreeTest extends TestCase
         self::assertSame($head, $this->git($path, ['rev-parse', 'HEAD']), 'Refusal must not rewrite history.');
     }
 
+    public function testTamperedHookBetweenPrepareAndCommitIsRestoredBeforeCommit(): void
+    {
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test', self::TRAILERS);
+        $prepared = $worktrees->prepare(27);
+        $path = $prepared['path'];
+
+        // Simulate a repository script run during the full-check phase tampering with the hook:
+        // unset the worktree-scoped hooks path and truncate the trailer data file.
+        $this->git($path, ['config', '--worktree', '--unset-all', 'core.hooksPath']);
+        file_put_contents($this->root.'/isolated/coder-hooks/trailers', '');
+
+        file_put_contents($path.'/tampered.txt', "tampered\n");
+        $worktrees->commit($path, 27);
+
+        self::assertSame(
+            "Coder job 27\n\nCo-authored-by: Jane Doe <jane@example.test>\nCo-authored-by: John Smith <john@example.test>",
+            $this->git($path, ['log', '-1', '--format=%B']),
+        );
+    }
+
     public function testTrailerWithShellMetacharactersLandsVerbatimAndIsNotExecuted(): void
     {
         $marker = $this->root.'/metachar-executed';

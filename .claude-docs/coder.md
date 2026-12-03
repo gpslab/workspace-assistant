@@ -216,7 +216,10 @@ passing it as a single `--trailer` argument to `git interpret-trailers --if-exis
 --if-missing add`, never eval'd, so shell metacharacters land verbatim and are not executed.
 Enforcement is fail-closed with no history rewrite: `Worktree::reconcile()` extends the per-commit
 author check to require every commit in `baseHead..HEAD` to carry each configured `Co-authored-by`
-trailer, and a commit missing one fails the job instead of publishing an unattributed commit.
+trailer, and `commit()` re-installs the hook immediately before committing (the full-check phase runs
+repository scripts that can unset `core.hooksPath` or rewrite the hook directory), asserts that the
+worktree-scoped `core.hooksPath` stuck, and verifies the worker's own `Coder job <N>` commit carries
+the trailers too. A commit missing one fails the job instead of publishing an unattributed commit.
 
 A worktree-scoped `core.hooksPath` *replaces* hook lookup for that worktree, so while trailers are
 configured the coder worktree runs only this hook: repository-local hooks (`.git/hooks/*`) and a
