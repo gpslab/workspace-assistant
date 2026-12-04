@@ -37,7 +37,7 @@ final class CheckContract
         if (!is_string($current) || self::definitions($current) !== $composer) {
             throw new \RuntimeException('A coder job cannot change the Composer check definitions.');
         }
-        $targeted = $jobDiagnostics['targeted_checks'] ?? [['composer', 'test']];
+        $targeted = $jobDiagnostics['targeted_checks'] ?? [['composer', 'cs:check']];
         if (!is_array($targeted) || !array_is_list($targeted) || $targeted === []) {
             throw new \RuntimeException('targeted_checks must be a non-empty list of argv arrays.');
         }
@@ -81,18 +81,95 @@ final class CheckContract
         }
         $result = [];
         foreach ($commands as $command) {
-            if (!is_array($command) || count($command) < 2 || ($command[0] ?? null) !== 'composer' || ($command[1] ?? null) !== 'test') {
-                throw new \RuntimeException('A targeted check must invoke only composer test with optional test filters.');
+            if (!is_array($command) || count($command) < 2 || ($command[0] ?? null) !== 'composer') {
+                throw new \RuntimeException('A targeted check must invoke a fixed Composer script.');
             }
+            $script = $command[1] ?? null;
             $arguments = array_slice($command, 2);
-            foreach ($arguments as $argument) {
-                if (!is_string($argument) || preg_match('/^--(?:filter|testsuite)(?:=.+)?$/', $argument) !== 1) {
-                    throw new \RuntimeException('A targeted composer test accepts only --filter or --testsuite options.');
+            if ($script === 'cs:check' || $script === 'stan') {
+                if ($arguments !== []) {
+                    throw new \RuntimeException('A targeted '.$script.' accepts no arguments.');
                 }
+            } elseif ($script === 'test') {
+                foreach ($arguments as $argument) {
+                    if (!is_string($argument) || preg_match('/^--(?:filter|testsuite)(?:=.+)?$/', $argument) !== 1) {
+                        throw new \RuntimeException('A targeted composer test accepts only --filter or --testsuite options.');
+                    }
+                }
+            } else {
+                throw new \RuntimeException('A targeted check must invoke composer cs:check, stan, or test with optional test filters.');
             }
             $result[] = array_values($command);
         }
 
         return $result;
+    }
+
+    /**
+     * The worker's final check set, scoped to the diff: nothing for a docs-only diff (no non-doc
+     * file changed), otherwise `cs:check` + `stan` plus a diff-scoped `composer test` (skipped when
+     * no changed file maps to an existing test). The full matrix stays in CI.
+     *
+     * @param list<string> $changedFiles
+     *
+     * @return list<list<string>>
+     */
+    public static function scopedFull(array $changedFiles, string $worktree): array
+    {
+        $hasCode = false;
+        $phpFiles = [];
+        foreach ($changedFiles as $file) {
+            if (!self::isDocsFile($file)) {
+                $hasCode = true;
+            }
+            if (str_ends_with($file, '.php')) {
+                $phpFiles[] = $file;
+            }
+        }
+        if (!$hasCode) {
+            return [];
+        }
+        $commands = [['composer', 'cs:check'], ['composer', 'stan']];
+        $filter = self::testFilter($phpFiles, $worktree);
+        if ($filter !== null) {
+            $commands[] = ['composer', 'test', '--filter='.$filter];
+        }
+
+        return $commands;
+    }
+
+    private static function isDocsFile(string $file): bool
+    {
+        return in_array(strtolower(pathinfo($file, PATHINFO_EXTENSION)), ['md', 'txt', 'rst', 'adoc', 'markdown'], true);
+    }
+
+    /**
+     * The PHPUnit `--filter` for the tests that cover the changed files, or null when none maps.
+     *
+     * @param list<string> $changedPhpFiles
+     */
+    private static function testFilter(array $changedPhpFiles, string $worktree): ?string
+    {
+        $names = [];
+        foreach ($changedPhpFiles as $file) {
+            $base = basename($file, '.php');
+            if (str_starts_with($file, 'tests/') && str_ends_with($file, 'Test.php')) {
+                $names[] = $base;
+            } elseif (str_starts_with($file, 'src/') && is_file($worktree.'/'.self::testPath($file))) {
+                $names[] = $base.'Test';
+            }
+        }
+        $names = array_values(array_unique($names));
+        if ($names === []) {
+            return null;
+        }
+
+        return implode('|', array_map(static fn (string $name): string => preg_quote($name, '~'), $names));
+    }
+
+    /** The mirrored test path of a source file: src/Coder/Process.php -> tests/Coder/ProcessTest.php. */
+    private static function testPath(string $file): string
+    {
+        return 'tests/'.substr($file, 4, -4).'Test.php';
     }
 }

@@ -154,9 +154,7 @@ final class WorkerTest extends TestCase
         self::assertSame(Store::AWAITING_ACTION, $job['state']);
         self::assertSame($result->head, $job['current_head']);
         self::assertCount(1, $job['diagnostics']['checks']['targeted']);
-        self::assertSame([
-            ['composer', 'cs:check'], ['composer', 'stan'], ['composer', 'test'],
-        ], array_column($job['diagnostics']['checks']['full'], 'argv'));
+        self::assertSame([], array_column($job['diagnostics']['checks']['full'] ?? [], 'argv'), 'A docs-only fixture diff runs no final check.');
         self::assertSame(30, $job['diagnostics']['timeouts']['overall_run_seconds']);
         self::assertSame(600000, $job['diagnostics']['timeouts']['bash_default_ms']);
         self::assertSame(1200000, $job['diagnostics']['timeouts']['bash_max_ms']);
@@ -234,6 +232,40 @@ final class WorkerTest extends TestCase
         self::assertStringNotContainsString('password=leaked', $result['stdout'].$result['stderr'], 'A repo-local credential helper must be reset by sanitization.');
     }
 
+    public function testScopedFullSkipsThePhpGatesForADocsOnlyDiff(): void
+    {
+        self::assertSame([], CheckContract::scopedFull(['README.md', 'INSTALL.md'], $this->repository), 'A docs-only diff must run no PHP gate.');
+    }
+
+    public function testScopedFullScopesTheTestToTheChangedSourceWhenItsTestExists(): void
+    {
+        mkdir($this->repository.'/tests/Coder', 0700, true);
+        file_put_contents($this->repository.'/tests/Coder/ProcessTest.php', "<?php\n");
+        self::assertSame(
+            [['composer', 'cs:check'], ['composer', 'stan'], ['composer', 'test', '--filter=ProcessTest']],
+            CheckContract::scopedFull(['src/Coder/Process.php'], $this->repository),
+            'A code diff must run cs:check + stan + a diff-scoped composer test.',
+        );
+    }
+
+    public function testScopedFullSkipsTheTestGateWhenNoChangedFileMapsToAnExistingTest(): void
+    {
+        self::assertSame(
+            [['composer', 'cs:check'], ['composer', 'stan']],
+            CheckContract::scopedFull(['src/Coder/NoSuchHelper.php'], $this->repository),
+            'A code change with no existing test must skip only the test gate.',
+        );
+    }
+
+    public function testScopedFullTreatsANonPhpConfigChangeAsCode(): void
+    {
+        self::assertSame(
+            [['composer', 'cs:check'], ['composer', 'stan']],
+            CheckContract::scopedFull(['composer.json'], $this->repository),
+            'A non-doc change like composer.json must still run cs:check + stan.',
+        );
+    }
+
     public function testTargetedChecksRunInsideEngineBeforeOneFinalFullSet(): void
     {
         putenv('CODER_TEST_CHECK_LOG='.$this->logDir.'/checks.log');
@@ -247,11 +279,11 @@ final class WorkerTest extends TestCase
         self::assertNotNull($result);
         self::assertSame(LocalResult::PUBLICATION_REQUESTED, $result->status, (string) ($result->details['error'] ?? ''));
         self::assertSame(
-            ['test', 'engine_done', 'cs:check', 'stan', 'test'],
+            ['cs:check', 'engine_done'],
             file($this->logDir.'/checks.log', FILE_IGNORE_NEW_LINES),
         );
         self::assertCount(1, $result->details['checks']['targeted']);
-        self::assertCount(3, $result->details['checks']['full']);
+        self::assertCount(0, $result->details['checks']['full'], 'A docs-only fixture diff runs no final check.');
     }
 
     public function testTargetedCheckBrokerStopsWithAnInheritedSigtermHandler(): void
@@ -293,7 +325,8 @@ final class WorkerTest extends TestCase
         $composer = json_decode((string) file_get_contents($this->repository.'/composer.json'), true, 512, JSON_THROW_ON_ERROR);
         $composer['repositories'] = [['type' => 'path', 'url' => 'tools/test-runner', 'options' => ['symlink' => false]]];
         $composer['require-dev']['fixture/test-runner'] = '1.0.0';
-        $composer['scripts']['test'] = 'test-runner';
+        $composer['scripts']['cs:check'] = 'test-runner';
+        $composer['scripts']['stan'] = 'test-runner';
         file_put_contents($this->repository.'/composer.json', json_encode($composer, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR)."\n");
         $this->composer($this->repository, ['update', '--no-interaction', '--no-plugins', '--no-scripts', '--no-install']);
         $this->git($this->repository, ['add', '-A']);
@@ -308,7 +341,7 @@ final class WorkerTest extends TestCase
         self::assertNotNull($result);
         self::assertSame(LocalResult::PUBLICATION_REQUESTED, $result->status, (string) ($result->details['error'] ?? ''));
         self::assertFileExists($worktree.'/vendor/bin/test-runner');
-        self::assertSame(['test-runner', 'test-runner'], file($this->logDir.'/tool.log', FILE_IGNORE_NEW_LINES));
+        self::assertSame(['test-runner'], file($this->logDir.'/tool.log', FILE_IGNORE_NEW_LINES));
     }
 
     public function testEngineCannotSkipTargetedImplementationChecks(): void
@@ -408,11 +441,11 @@ final class WorkerTest extends TestCase
         $id = $this->enqueue();
         $started = microtime(true);
 
-        $result = $this->worker(leaseSeconds: 2)->runNext();
+        $result = $this->worker(mode: 'php', leaseSeconds: 2)->runNext();
 
         self::assertNotNull($result);
         self::assertSame(LocalResult::PUBLICATION_REQUESTED, $result->status, (string) ($result->details['error'] ?? ''));
-        self::assertGreaterThan(4.0, microtime(true) - $started);
+        self::assertGreaterThan(2.0, microtime(true) - $started);
         self::assertSame(Store::AWAITING_ACTION, $this->store->job($id)['state'] ?? null);
     }
 
@@ -772,7 +805,7 @@ final class WorkerTest extends TestCase
         if ($pid === 0) {
             $this->store->disconnect();
             try {
-                $result = $this->worker(new Store($this->stateDir))->runNext();
+                $result = $this->worker(new Store($this->stateDir), 'php')->runNext();
                 file_put_contents($resultFile, json_encode(['status' => $result?->status], JSON_THROW_ON_ERROR));
                 $code = 0;
             } catch (\Throwable $e) {
@@ -870,7 +903,7 @@ final class WorkerTest extends TestCase
         $this->git($this->repository, ['add', 'composer.json', 'slow-check.php']);
         $this->git($this->repository, ['commit', '-q', '-m', 'Add full-check crash fixture']);
         $id = $this->enqueue();
-        $pid = $this->startWorker();
+        $pid = $this->startWorker('php');
         $processes = $this->waitForCheckProcesses($stateFile);
         $this->processGroups[] = $processes['pgid'];
         $identity = $this->store->job($id)['diagnostics']['process_groups']['full-0'] ?? null;
@@ -1236,13 +1269,13 @@ final class WorkerTest extends TestCase
         self::assertNotNull($second);
         self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
         self::assertSame(
-            ['test', 'engine_done', 'cs:check', 'stan', 'test', 'test', 'engine_done', 'cs:check', 'stan', 'test'],
+            ['cs:check', 'engine_done', 'cs:check', 'engine_done'],
             file($this->logDir.'/checks.log', FILE_IGNORE_NEW_LINES),
-            'The targeted and full checks must run again on the new head, not be reused from the previous run.',
+            'The targeted checks must run again on the new head, not be reused from the previous run.',
         );
         $job = $this->store->job($id);
         self::assertNotNull($job);
-        self::assertCount(3, $job['diagnostics']['checks']['full'] ?? [], 'The fix run records a fresh full check report.');
+        self::assertCount(0, $job['diagnostics']['checks']['full'] ?? [], 'The fix run records a fresh final check report.');
     }
 
     public function testFixRunDoesNotResetRetryAndDisputeCounters(): void
