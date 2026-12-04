@@ -355,6 +355,47 @@ Claude; nothing filters the injected memory. The same holds for a Kimi run and t
 | `EPIC_ANSWER_TIMEOUT_MINUTES` | `120` | Timeout of `openronin:awaiting-answer` |
 | `EPIC_MASTER_RED_HOURS` | `6` | Hours a confirmed red default branch is tolerated |
 
+### Minimal coder setup (quick start)
+
+The standalone coder's knobs split into three tiers; everything else is optional hardening.
+
+**Required to start the processes.** The Bot needs `BOT_TOKEN` and `REPO_PATH` (see the table above);
+the worker additionally needs `CODER_GIT_USER_NAME` and `CODER_GIT_USER_EMAIL`, its local git author —
+`php bin/coder-worker.php <coder-env-file>` refuses to start without them. The Bot's `gh` must have an
+authorised login, but that is a lazy dependency, not a startup check: the Bot starts without it and
+fails only on its first GitHub call.
+
+**Required to enable the coder.** Without these the coder is silently disabled — a
+`warning: coder controller pass disabled` log line, not a startup crash:
+
+- `REPOSITORY_EXECUTORS` — the allowlist; at least one `owner/repository:coder` entry. Empty (the
+  default) disables the coder.
+- `CODER_GITHUB_LOGIN` + `CODER_GITHUB_TOKEN` — the coder identity, one account that may be your own.
+- `CODER_REVIEWER_GITHUB_LOGIN` + `CODER_REVIEWER_GITHUB_TOKEN` — the reviewer identity. It may be
+  your own account: role separation is optional (since #286, merged as PR #287); only the coder and
+  reviewer logins must differ from each other.
+- `CODER_INTAKE_AUTHOR` — the trusted human login; required only when `REPOSITORY_EXECUTORS` routes a
+  repository to `:coder`.
+
+No GitHub org, no branch protection, no ruleset, no team and no separate OS user is required.
+
+**Optional.** A separate reviewer account (role separation); the blocking review gate (branch
+protection / ruleset / team); a separate coder OS user; resource limits (`CODER_RESOURCE_*`);
+`CODER_BASE_BRANCH` (default `master` — set `main` for a repository whose default branch is `main`);
+and `CODER_STATE_DIR` (default `dirname(<stateDir>)/coder-state`).
+
+GitHub gotchas, relevant only to the optional hardening above:
+
+- A fine-grained PAT cannot write to an organisation repository unless the organisation opts in to
+  fine-grained PATs, and a fine-grained PAT is bound to one owner while a classic PAT works across the
+  Bot's organisations — for organisation repositories use a classic PAT with the `repo` scope.
+- A ruleset's "Required reviewers" accepts only **teams**, not individual users, which is why
+  searching for a user finds nothing.
+- "Restrict who can dismiss" accepts users and teams and is a different control from "Required
+  reviewers".
+- A review is blocking (green) only when the reviewer is required — a team in the ruleset or a
+  CODEOWNERS entry; otherwise it is non-blocking (grey) and `Request changes` does not gate the merge.
+
 ### Standalone coder issue intake
 
 `REPOSITORY_EXECUTORS` is empty by default, so the bot creates no standalone jobs and starts no
