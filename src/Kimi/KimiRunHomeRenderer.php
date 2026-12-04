@@ -36,6 +36,8 @@ final class KimiRunHomeRenderer
      * @param string $languageLine       the chat-language line, or ''
      * @param string $repoRoot           absolute root of the managed repository
      * @param string $homeDir            home directory of the bot's user, for `~/.claude/agents`
+     * @param bool   $withAgents         render the built-in and instance sub-agents into `agents/`;
+     *                                   false renders none and drops the config's `extra_agent_dirs`
      */
     public function __construct(
         private readonly string $sourceConfig,
@@ -47,6 +49,7 @@ final class KimiRunHomeRenderer
         private readonly string $languageLine,
         private readonly string $repoRoot,
         private readonly string $homeDir,
+        private readonly bool $withAgents = true,
     ) {
     }
 
@@ -70,8 +73,8 @@ final class KimiRunHomeRenderer
         $configRenderer = new KimiConfigRenderer();
         $files = [
             self::CONFIG_FILE => $this->hookShimPath !== ''
-                ? $configRenderer->render($this->sourceConfig, $agentsDir, (new KimiHooksRenderer($this->hookShimPath))->render())
-                : $configRenderer->renderWithoutHooks($this->sourceConfig, $agentsDir),
+                ? $configRenderer->render($this->sourceConfig, $agentsDir, (new KimiHooksRenderer($this->hookShimPath))->render(), $this->withAgents)
+                : $configRenderer->renderWithoutHooks($this->sourceConfig, $agentsDir, $this->withAgents),
             self::AGENT_FILE => (new KimiMainAgentRenderer(
                 $this->systemPrompt,
                 $this->memory,
@@ -79,8 +82,10 @@ final class KimiRunHomeRenderer
                 $this->languageLine,
             ))->render(),
         ];
-        foreach ((new KimiAgentsRenderer())->render($this->repoRoot, $this->homeDir, $warnings) as $name => $markdown) {
-            $files[self::AGENTS_DIR.'/'.$name.'.md'] = $markdown;
+        if ($this->withAgents) {
+            foreach ((new KimiAgentsRenderer())->render($this->repoRoot, $this->homeDir, $warnings) as $name => $markdown) {
+                $files[self::AGENTS_DIR.'/'.$name.'.md'] = $markdown;
+            }
         }
 
         return $files;

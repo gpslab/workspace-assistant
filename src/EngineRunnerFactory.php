@@ -105,6 +105,7 @@ final class EngineRunnerFactory
             promptsDir: $p->promptsDir,
             locale: $p->locale,
             stateDir: $p->stateDir,
+            withAgents: $p->withAgents,
             homeDir: $p->homeDir,
             updateOnResume: $p->updateOnResume,
             savedPromptHash: $p->savedPromptHash,

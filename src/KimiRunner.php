@@ -156,6 +156,8 @@ final class KimiRunner implements AgentRunner, DeferredRunHome
      * @param array<string, string> $extraEnv        extra process environment variables (gate environment)
      * @param string                $stateDir        where the run files and the run home go; empty puts them
      *                                               into a temporary directory
+     * @param bool                  $withAgents      render the built-in and instance sub-agents into the run
+     *                                               home's agents directory (not for /compact)
      * @param string                $homeDir         home of the user the bot runs as, for `~/.claude/agents`
      * @param bool                  $updateOnResume  prepend the instructions-update block when the prompt
      *                                               hash differs from $savedPromptHash
@@ -183,6 +185,7 @@ final class KimiRunner implements AgentRunner, DeferredRunHome
         private readonly string $promptsDir = '',
         private readonly Locale $locale = new Locale(),
         private readonly string $stateDir = '',
+        private readonly bool $withAgents = true,
         private readonly string $homeDir = '',
         private readonly bool $updateOnResume = false,
         private readonly ?string $savedPromptHash = null,
@@ -618,6 +621,7 @@ final class KimiRunner implements AgentRunner, DeferredRunHome
             $languageLine,
             $this->repoPath,
             $this->homeDir,
+            $this->withAgents,
         );
 
         foreach ($renderer->render($this->promptWarnings) as $relative => $content) {

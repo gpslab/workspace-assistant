@@ -39,18 +39,20 @@ final class KimiConfigRenderer
      * @param string $source     the text of the user's source `config.toml`
      * @param string $agentsDir  absolute path of the rendered agents directory of the run
      * @param string $hookTables the rendered `[[hooks]]` tables ({@see KimiHooksRenderer})
+     * @param bool   $withAgents render the `extra_agent_dirs` entry of the bot's agents directory;
+     *                           false omits it (a run with no sub-agents)
      *
      * @throws \RuntimeException when the source cannot be parsed, or an argument would render an
      *                           invalid or unsafe config (empty hook tables included: a gate must
      *                           not disappear by accident)
      */
-    public function render(string $source, string $agentsDir, string $hookTables): string
+    public function render(string $source, string $agentsDir, string $hookTables, bool $withAgents = true): string
     {
         if (trim($hookTables) === '') {
             throw new \RuntimeException('The hook tables of a Kimi run must not be empty.');
         }
 
-        return $this->renderConfig($source, $agentsDir, $hookTables);
+        return $this->renderConfig($source, $agentsDir, $hookTables, $withAgents);
     }
 
     /**
@@ -62,18 +64,18 @@ final class KimiConfigRenderer
      *
      * @throws \RuntimeException when the source cannot be parsed
      */
-    public function renderWithoutHooks(string $source, string $agentsDir): string
+    public function renderWithoutHooks(string $source, string $agentsDir, bool $withAgents = true): string
     {
-        return $this->renderConfig($source, $agentsDir, '');
+        return $this->renderConfig($source, $agentsDir, '', $withAgents);
     }
 
     /**
      * @throws \RuntimeException when the source cannot be parsed, or an argument would render an
      *                           invalid or unsafe config
      */
-    private function renderConfig(string $source, string $agentsDir, string $hookTables): string
+    private function renderConfig(string $source, string $agentsDir, string $hookTables, bool $withAgents): string
     {
-        if (trim($agentsDir) === '') {
+        if ($withAgents && trim($agentsDir) === '') {
             throw new \RuntimeException('The agents directory of a Kimi run must not be empty.');
         }
 
@@ -154,10 +156,16 @@ final class KimiConfigRenderer
         self::flushToolsDisabled($out, $toolsDisabledPending, $userDisabledTools);
 
         // A top-level key must appear before the first table: once a table starts, later keys
-        // belong to it. The bot's agents directory is therefore rendered ahead of the source.
-        $rendered = "# Workspace Assistant: the user's hooks and extra agent/skill directories are removed;\n"
-            ."# the bot's agents directory wins over \$HOME/.agents/agents for the same agent name.\n"
-            .'extra_agent_dirs = ['.self::string($agentsDir).']'."\n\n";
+        // belong to it. The bot's agents directory is therefore rendered ahead of the source. A run
+        // with no sub-agents carries no `extra_agent_dirs` at all: an empty agents directory would
+        // point Kimi at a directory the run does not own.
+        $rendered = "# Workspace Assistant: the user's hooks and extra agent/skill directories are removed;\n";
+        if ($withAgents) {
+            $rendered .= "# the bot's agents directory wins over \$HOME/.agents/agents for the same agent name.\n"
+                .'extra_agent_dirs = ['.self::string($agentsDir).']'."\n\n";
+        } else {
+            $rendered .= "\n";
+        }
         $body = rtrim(implode("\n", $out), "\n");
         if ($body !== '') {
             $rendered .= $body."\n";

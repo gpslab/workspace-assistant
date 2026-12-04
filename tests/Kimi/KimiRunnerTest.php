@@ -119,6 +119,31 @@ final class KimiRunnerTest extends TestCase
     }
 
     /**
+     * With sub-agents off the run home carries no agents directory, although the rest of the home
+     * (config, agent file, links, copies) is unchanged. This is the /compact case: Kimi must honour
+     * `withAgents` exactly like Claude Code and OpenCode do.
+     */
+    public function testWithAgentsOffTheRunHomeHasNoAgentsDirectory(): void
+    {
+        $sessionDir = $this->kimiHome.'/sessions/wd_test/'.self::SESSION;
+        $bin = $this->fakeKimi($this->fixtureContent('run/01-plain.stdout.jsonl'), wire: 'wire/01-plain/main.jsonl', sessionDir: $sessionDir);
+
+        $runner = $this->runner($bin, ['withAgents' => false]);
+        $runner->start('hello', null);
+        self::assertSame(RunnerState::Done, $this->finish($runner));
+
+        $home = (string) $this->record()['home'];
+        try {
+            self::assertFileExists($home.'/config.toml');
+            self::assertFileExists($home.'/agent.md');
+            self::assertDirectoryDoesNotExist($home.'/agents');
+            self::assertStringNotContainsString('extra_agent_dirs', (string) file_get_contents($home.'/config.toml'));
+        } finally {
+            $runner->purgeRunHome();
+        }
+    }
+
+    /**
      * The finished turn is exposed as the neutral record for the Bot's post-run review status check:
      * its shell calls (a Kimi `Bash` call is the neutral `shell` call) and its final answer. The calls
      * are joined to the wire results: the hook-exit1 run's call ended without an error, so both prints
@@ -953,6 +978,7 @@ final class KimiRunnerTest extends TestCase
             mode: (string) ($options['mode'] ?? SystemPrompt::MODE_ARCH),
             locale: new Locale(),
             stateDir: $this->state,
+            withAgents: (bool) ($options['withAgents'] ?? true),
             homeDir: $this->home,
             updateOnResume: (bool) ($options['updateOnResume'] ?? false),
             savedPromptHash: is_string($options['savedPromptHash'] ?? null) ? $options['savedPromptHash'] : null,

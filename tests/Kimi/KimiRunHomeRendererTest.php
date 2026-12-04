@@ -121,7 +121,19 @@ final class KimiRunHomeRendererTest extends TestCase
         self::assertSame([], $warnings);
     }
 
-    private function renderer(string $memory = ''): KimiRunHomeRenderer
+    /** With sub-agents off the run home renders no agent files and the config has no agents dir. */
+    public function testWithAgentsOffRendersNoAgentFilesOrAgentsDir(): void
+    {
+        $files = $this->renderer(withAgents: false)->render();
+
+        self::assertArrayNotHasKey('agents/critic.md', $files);
+        self::assertArrayNotHasKey('agents/security.md', $files);
+        self::assertArrayHasKey(KimiRunHomeRenderer::CONFIG_FILE, $files);
+        self::assertArrayHasKey(KimiRunHomeRenderer::AGENT_FILE, $files);
+        self::assertStringNotContainsString('extra_agent_dirs', $files[KimiRunHomeRenderer::CONFIG_FILE]);
+    }
+
+    private function renderer(string $memory = '', bool $withAgents = true): KimiRunHomeRenderer
     {
         return new KimiRunHomeRenderer(
             (string) file_get_contents(dirname(__DIR__).'/fixtures/kimi/config.toml'),
@@ -133,6 +145,7 @@ final class KimiRunHomeRendererTest extends TestCase
             'language line',
             $this->root.'/repo',
             $this->root.'/home',
+            $withAgents,
         );
     }
 
