@@ -215,6 +215,16 @@ final class WorkerTest extends TestCase
         }
     }
 
+    public function testSanitizeEmitsNoEmptyGitConfigValue(): void
+    {
+        $environment = ExecutionEnvironment::sanitize([]);
+        foreach ($environment as $name => $value) {
+            if (preg_match('/^GIT_CONFIG_VALUE_\d+$/', $name) === 1) {
+                self::assertNotSame('', $value, 'An empty GIT_CONFIG_VALUE_* is dropped by proc_open and breaks git config parsing.');
+            }
+        }
+    }
+
     public function testTargetedChecksRunInsideEngineBeforeOneFinalFullSet(): void
     {
         putenv('CODER_TEST_CHECK_LOG='.$this->logDir.'/checks.log');
