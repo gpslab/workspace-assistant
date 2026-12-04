@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant;
 
+use GpsLab\WorkspaceAssistant\Coder\Process;
+
 /**
  * Asynchronous launch of the Claude CLI in -p mode.
  *
@@ -238,7 +240,7 @@ final class ClaudeRunner implements AgentRunner
             2 => $errFile,
         ];
 
-        $env = $this->processEnv();
+        [$argv, $env] = Process::preserveEmptyEnv($argv, $this->processEnv());
         $proc = proc_open($argv, $descriptors, $pipes, $this->repoPath, $env);
         // The child has its own copies of the descriptors.
         fclose($outFile);

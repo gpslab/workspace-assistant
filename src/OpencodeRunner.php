@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant;
 
+use GpsLab\WorkspaceAssistant\Coder\Process;
 use GpsLab\WorkspaceAssistant\FileSystem\Removal;
 use GpsLab\WorkspaceAssistant\Memory\MemoryContext;
 use GpsLab\WorkspaceAssistant\Opencode\OpencodeAgent;
@@ -178,7 +179,8 @@ final class OpencodeRunner implements AgentRunner
                 1 => $outFile,
                 2 => $errFile,
             ];
-            $proc = proc_open($this->argv($prompt, $sessionId), $descriptors, $pipes, $this->repoPath, $this->processEnv());
+            [$argv, $environment] = Process::preserveEmptyEnv($this->argv($prompt, $sessionId), $this->processEnv());
+            $proc = proc_open($argv, $descriptors, $pipes, $this->repoPath, $environment);
         } catch (\Throwable $e) {
             fclose($outFile);
             fclose($errFile);

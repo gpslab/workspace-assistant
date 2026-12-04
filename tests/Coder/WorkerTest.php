@@ -215,29 +215,23 @@ final class WorkerTest extends TestCase
         }
     }
 
-    public function testSanitizedEnvironmentDoesNotInheritACredentialHelper(): void
+    public function testSanitizedEnvironmentResetsTheInheritedCredentialHelper(): void
     {
-        // Simulate an inherited global helper that would supply a credential if consulted.
-        $home = $this->root.'/fake-home';
-        mkdir($home, 0700, true);
-        file_put_contents($home.'/.gitconfig', "[credential]\n\thelper = store\n");
-        putenv('HOME='.$home);
-        try {
-            $environment = ExecutionEnvironment::sanitize(getenv());
+        // A repo-local helper that eagerly supplies a credential if git consults it.
+        $this->git($this->repository, ['config', 'credential.helper', '!echo username=fixture; echo password=leaked']);
 
-            // No empty GIT_CONFIG_VALUE_* may remain: proc_open drops it and breaks git parsing.
-            foreach ($environment as $name => $value) {
-                if (preg_match('/^GIT_CONFIG_VALUE_\d+$/', $name) === 1) {
-                    self::assertNotSame('', $value, 'An empty GIT_CONFIG_VALUE_* is dropped by proc_open and breaks git config parsing.');
-                }
-            }
+        $environment = ExecutionEnvironment::sanitize(getenv());
 
-            // The inherited helper must not survive: git resolves only the isolated empty helper.
-            $result = Process::run(['git', 'config', '--get-all', 'credential.helper'], $this->repository, 10, $environment);
-            self::assertStringNotContainsString('store', $result['stdout'].$result['stderr'], 'An inherited credential helper must not survive sanitization.');
-        } finally {
-            putenv('HOME');
-        }
+        // The command-line empty credential.helper must reset the local helper, so git cannot
+        // obtain the leaked credential.
+        $result = Process::run(
+            ['sh', '-c', 'printf "protocol=https\nhost=github.com\n\n" | git credential fill'],
+            $this->repository,
+            10,
+            $environment,
+        );
+
+        self::assertStringNotContainsString('password=leaked', $result['stdout'].$result['stderr'], 'A repo-local credential helper must be reset by sanitization.');
     }
 
     public function testTargetedChecksRunInsideEngineBeforeOneFinalFullSet(): void

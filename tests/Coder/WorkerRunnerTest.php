@@ -266,6 +266,7 @@ final class WorkerRunnerTest extends TestCase
         // ExecutionEnvironment::sanitize() injects GIT_ASKPASS / SSH_ASKPASS / GIT_SSH_COMMAND. When
         // these process-level tests run under the sanitized check runner, cleanEnvironment() must strip
         // them so the spawned worker does not refuse on its own startup guard.
+        $original = ['GIT_ASKPASS' => getenv('GIT_ASKPASS'), 'SSH_ASKPASS' => getenv('SSH_ASKPASS'), 'GIT_SSH_COMMAND' => getenv('GIT_SSH_COMMAND')];
         putenv('GIT_ASKPASS=/bin/false');
         putenv('SSH_ASKPASS=/bin/false');
         putenv('GIT_SSH_COMMAND=ssh -o BatchMode=yes');
@@ -277,9 +278,13 @@ final class WorkerRunnerTest extends TestCase
             $this->waitForJobState($id, Store::AWAITING_ACTION);
             $this->assertWorkerExited($worker, 0);
         } finally {
-            putenv('GIT_ASKPASS');
-            putenv('SSH_ASKPASS');
-            putenv('GIT_SSH_COMMAND');
+            foreach ($original as $name => $value) {
+                if ($value === false) {
+                    putenv($name);
+                } else {
+                    putenv($name.'='.$value);
+                }
+            }
         }
     }
 

@@ -35,25 +35,18 @@ final class ExecutionEnvironment
         $environment['GH_CONFIG_DIR'] = $configDirectory.'/gh';
         $environment['GLAB_CONFIG_DIR'] = $configDirectory.'/glab';
         $environment['XDG_CONFIG_HOME'] = $configDirectory.'/xdg';
-        // An empty credential.helper is the only value that RESETS an inherited helper (a non-empty
-        // value is appended after it). It must live in a FILE, not an empty GIT_CONFIG_VALUE_*:
-        // proc_open drops empty env values, and a later GitHooks::apply() then raises GIT_CONFIG_COUNT
-        // past the surviving values, making git die with "missing config value GIT_CONFIG_VALUE_0".
-        $gitConfig = $configDirectory.'/gitconfig';
-        if (!is_file($gitConfig)) {
-            file_put_contents($gitConfig, "[credential]\n\thelper =\n");
-        }
-        $environment['GIT_CONFIG_GLOBAL'] = $gitConfig;
 
-        // ClaudeRunner may append its hooks after these entries with GitHooks::apply(); that does not
-        // restore an authorization path.
+        // Empty credential.helper disables every inherited helper. ClaudeRunner may append its hooks
+        // after these entries with GitHooks::apply(); that does not restore an authorization path.
         $environment['GIT_TERMINAL_PROMPT'] = '0';
         $environment['GIT_ASKPASS'] = '/bin/false';
         $environment['SSH_ASKPASS'] = '/bin/false';
         $environment['GIT_SSH_COMMAND'] = 'ssh -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityFile=/dev/null';
-        $environment['GIT_CONFIG_COUNT'] = '1';
-        $environment['GIT_CONFIG_KEY_0'] = 'core.askPass';
-        $environment['GIT_CONFIG_VALUE_0'] = '/bin/false';
+        $environment['GIT_CONFIG_COUNT'] = '2';
+        $environment['GIT_CONFIG_KEY_0'] = 'credential.helper';
+        $environment['GIT_CONFIG_VALUE_0'] = '';
+        $environment['GIT_CONFIG_KEY_1'] = 'core.askPass';
+        $environment['GIT_CONFIG_VALUE_1'] = '/bin/false';
 
         return $environment;
     }
