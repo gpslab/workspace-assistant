@@ -360,6 +360,32 @@ plan format, the `/epic` commands, the status card and the merge and release gat
   <em>The epic card is one message the bot keeps up to date: each task's state, what it waits for, and the last journal entry.</em>
 </p>
 
+## Standalone coder
+
+Besides epics, the Bot can implement a single GitHub issue on its own: a standalone coder lane that
+picks up issues labelled `openronin:do-it` in the repositories you allowlist, implements them in an
+isolated worktree and publishes the result as a pull request. It needs no org, branch protection,
+ruleset, team or separate OS user. The minimal setup splits the knobs into three tiers:
+
+- **Required to start the processes** — `BOT_TOKEN` and `REPO_PATH`; for the worker,
+  `CODER_GIT_USER_NAME` + `CODER_GIT_USER_EMAIL`; and `CODER_INTAKE_AUTHOR` when `REPOSITORY_EXECUTORS`
+  routes a repository to `:coder` — without it the Bot exits at startup with `fatal error:
+  CODER_INTAKE_AUTHOR is required when a repository is routed to coder.` The Bot's `gh` login is a lazy
+  dependency: the Bot starts without it and fails only on its first GitHub call.
+- **Required to enable the controller pass** — `REPOSITORY_EXECUTORS` (at least one `:coder` entry),
+  `CODER_GITHUB_LOGIN` + `CODER_GITHUB_TOKEN`, and `CODER_REVIEWER_GITHUB_LOGIN` +
+  `CODER_REVIEWER_GITHUB_TOKEN` (may be your own account; only coder and reviewer must differ). Missing
+  or invalid controller credentials log `warning: coder controller pass disabled` and keep the Bot
+  running — only the controller pass (publication, CI, review) is off; intake still starts.
+- **Optional** — a separate reviewer account, the blocking review gate (branch protection / ruleset /
+  team), a separate coder OS user, resource limits, `CODER_BASE_BRANCH` (default `master`) and
+  `CODER_STATE_DIR`.
+
+The full `.env` keys, the controller-pass disable behaviour and the GitHub gotchas of the optional
+review gate (fine-grained PAT limits, a ruleset's "Required reviewers" accepting only teams, and what
+makes a review blocking) are in [INSTALL.md](INSTALL.md#minimal-coder-setup-quick-start) and
+[.claude-docs/coder.md](.claude-docs/coder.md).
+
 ## Languages
 
 The bot interface comes in 13 languages:

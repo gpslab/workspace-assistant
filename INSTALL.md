@@ -355,6 +355,52 @@ Claude; nothing filters the injected memory. The same holds for a Kimi run and t
 | `EPIC_ANSWER_TIMEOUT_MINUTES` | `120` | Timeout of `openronin:awaiting-answer` |
 | `EPIC_MASTER_RED_HOURS` | `6` | Hours a confirmed red default branch is tolerated |
 
+### Minimal coder setup (quick start)
+
+The standalone coder's knobs split into three tiers; everything else is optional hardening.
+
+**Required to start the processes.** The Bot needs `BOT_TOKEN` and `REPO_PATH` (see the table above);
+the worker additionally needs `CODER_GIT_USER_NAME` and `CODER_GIT_USER_EMAIL`, its local git author —
+`php bin/coder-worker.php <coder-env-file>` refuses to start without them. `CODER_INTAKE_AUTHOR` is also
+required to start the Bot when `REPOSITORY_EXECUTORS` routes a repository to `:coder`: `Config::fromEnv()`
+builds `IntakeConfig`, whose constructor throws when a coder route has no author, so the Bot exits with
+`fatal error: CODER_INTAKE_AUTHOR is required when a repository is routed to coder.` The Bot's `gh` must
+have an authorised login, but that is a lazy dependency, not a startup check: the Bot starts without it
+and fails only on its first GitHub call.
+
+**Required to enable the controller pass.** These wire the publication, lifecycle, CI and trusted-review
+controllers. Missing or invalid `CODER_GITHUB_*`/`CODER_REVIEWER_GITHUB_*`, equal coder/reviewer logins or
+a failed repository probe log `warning: coder controller pass disabled` and keep the Bot running — only
+the controller pass is off; intake still starts and keeps creating jobs:
+
+- `REPOSITORY_EXECUTORS` — the allowlist; at least one `owner/repository:coder` entry. Empty (the
+  default) disables the controller pass.
+- `CODER_GITHUB_LOGIN` + `CODER_GITHUB_TOKEN` — the coder identity.
+- `CODER_REVIEWER_GITHUB_LOGIN` + `CODER_REVIEWER_GITHUB_TOKEN` — the reviewer identity. It may be
+  your own account; only the coder and reviewer logins must differ from each other. When the reviewer
+  login equals `CODER_INTAKE_AUTHOR`, the review engine keeps the Bot's identity instead of the
+  reviewer credential, so a prompt-injected review cannot approve issue intake (see "Standalone coder
+  issue intake" below).
+
+No GitHub org, no branch protection, no ruleset, no team and no separate OS user is required.
+
+**Optional.** A separate reviewer account (role separation); the blocking review gate (branch
+protection / ruleset / team); a separate coder OS user; resource limits (`CODER_RESOURCE_*`);
+`CODER_BASE_BRANCH` (default `master` — set `main` for a repository whose default branch is `main`);
+and `CODER_STATE_DIR` (default `dirname(<stateDir>)/coder-state`).
+
+GitHub gotchas, relevant only to the optional hardening above:
+
+- A fine-grained PAT cannot write to an organisation repository unless the organisation opts in to
+  fine-grained PATs, and a fine-grained PAT is bound to one owner while a classic PAT works across the
+  Bot's organisations — for organisation repositories use a classic PAT with the `repo` scope.
+- A ruleset's "Required reviewers" accepts only **teams**, not individual users, which is why
+  searching for a user finds nothing.
+- "Restrict who can dismiss" accepts users and teams and is a different control from "Required
+  reviewers".
+- A review is blocking (green) only when the reviewer is required — a team in the ruleset or a
+  CODEOWNERS entry; otherwise it is non-blocking (grey) and `Request changes` does not gate the merge.
+
 ### Standalone coder issue intake
 
 `REPOSITORY_EXECUTORS` is empty by default, so the bot creates no standalone jobs and starts no
