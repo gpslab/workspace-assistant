@@ -10,9 +10,12 @@ use GpsLab\WorkspaceAssistant\Memory\MemoryContext;
  * Builds the runner for the configured engine.
  *
  * The engine is a property of the instance (see {@see Config::$engine}), not of a
- * chat: it is set once in `.env` and never switched at runtime. `claude` builds a
+ * chat: it is set once in `.env` and never switched at runtime. The selection is delegated to
+ * {@see EngineRunnerFactory}: this factory only resolves the instance's engine-specific settings
+ * (binary, extra args, pinned model and Kimi home) into a neutral {@see EngineRunnerParams}, then
+ * hands the engine name and the params to the shared registry. `claude` builds a
  * {@see ClaudeRunner}, `opencode` an {@see OpencodeRunner} and `kimi` a {@see KimiRunner}; every
- * other value is rejected by {@see Config::fromEnv()} at startup, and the default arm fails loudly
+ * other value is rejected by {@see Config::fromEnv()} at startup, and the factory fails loudly
  * rather than falling back to an engine the instance did not ask for.
  */
 class RunnerFactory
@@ -36,12 +39,7 @@ class RunnerFactory
         ?string $savedPromptHash,
         ?string $model,
     ): AgentRunner {
-        return match ($this->config->engine) {
-            Config::DEFAULT_ENGINE_FINGERPRINT => $this->createClaudeRunner($mode, $settingsJson, $extraEnv, $localeCode, $withAgents, $updateOnResume, $savedPromptHash, $model),
-            Config::ENGINE_OPENCODE => $this->createOpencodeRunner($mode, $localeCode, $extraEnv, $withAgents),
-            Config::ENGINE_KIMI => $this->createKimiRunner($mode, $extraEnv, $localeCode, $updateOnResume, $savedPromptHash),
-            default => throw new \RuntimeException("Unsupported ENGINE={$this->config->engine}."),
-        };
+        return EngineRunnerFactory::create($this->config->engine, $this->params($this->config->engine, $mode, $settingsJson, $extraEnv, $localeCode, $withAgents, $updateOnResume, $savedPromptHash, $model));
     }
 
     /**
@@ -62,28 +60,13 @@ class RunnerFactory
         ?string $savedPromptHash,
         ?string $model,
     ): ClaudeRunner {
-        return new ClaudeRunner(
-            $this->config->claudeBin,
-            $this->config->repoPath,
-            $this->config->claudeTimeout,
-            $this->config->claudeExtraArgs,
-            $this->config->claudeStallTimeout,
-            $this->config->claudeAppendSystemPrompt,
-            $mode,
-            settingsJson: $settingsJson,
-            extraEnv: $extraEnv,
-            promptsDir: $this->config->promptsDir,
-            locale: $this->locale->with($localeCode),
-            stateDir: $this->config->stateDir,
-            withAgents: $withAgents,
-            homeDir: (string) getenv('HOME'),
-            updateOnResume: $updateOnResume,
-            savedPromptHash: $savedPromptHash,
-            forge: $this->config->forge,
-            model: $model,
-            providerEnv: $this->config->providerEnv,
-            failedRunEvidenceDays: $this->config->failedRunEvidenceDays,
+        $runner = EngineRunnerFactory::create(
+            Config::DEFAULT_ENGINE_FINGERPRINT,
+            $this->params(Config::DEFAULT_ENGINE_FINGERPRINT, $mode, $settingsJson, $extraEnv, $localeCode, $withAgents, $updateOnResume, $savedPromptHash, $model),
         );
+        \assert($runner instanceof ClaudeRunner);
+
+        return $runner;
     }
 
     /**
@@ -105,25 +88,13 @@ class RunnerFactory
      */
     protected function createOpencodeRunner(string $mode, string $localeCode, array $extraEnv, bool $withAgents): OpencodeRunner
     {
-        return new OpencodeRunner(
-            opencodeBin: $this->config->opencodeBin,
-            repoPath: $this->config->repoPath,
-            timeout: $this->config->claudeTimeout,
-            extraArgs: $this->config->opencodeExtraArgs,
-            stallTimeout: $this->config->claudeStallTimeout,
-            appendSystemPrompt: $this->config->claudeAppendSystemPrompt,
-            mode: $mode,
-            extraEnv: $extraEnv,
-            promptsDir: $this->config->promptsDir,
-            locale: $this->locale->with($localeCode),
-            stateDir: $this->config->stateDir,
-            withAgents: $withAgents,
-            homeDir: (string) getenv('HOME'),
-            forge: $this->config->forge,
-            opencodeModel: $this->config->opencodeModel,
-            failedRunEvidenceDays: $this->config->failedRunEvidenceDays,
-            memory: $this->memory(),
+        $runner = EngineRunnerFactory::create(
+            Config::ENGINE_OPENCODE,
+            $this->params(Config::ENGINE_OPENCODE, $mode, '', $extraEnv, $localeCode, $withAgents, false, null, null),
         );
+        \assert($runner instanceof OpencodeRunner);
+
+        return $runner;
     }
 
     /**
@@ -149,26 +120,84 @@ class RunnerFactory
         bool $updateOnResume,
         ?string $savedPromptHash,
     ): KimiRunner {
-        return new KimiRunner(
-            kimiBin: $this->config->kimiBin,
+        $runner = EngineRunnerFactory::create(
+            Config::ENGINE_KIMI,
+            $this->params(Config::ENGINE_KIMI, $mode, '', $extraEnv, $localeCode, false, $updateOnResume, $savedPromptHash, null),
+        );
+        \assert($runner instanceof KimiRunner);
+
+        return $runner;
+    }
+
+    /**
+     * The neutral params of a run of $engine, resolved from the instance configuration.
+     *
+     * @param array<string, string> $extraEnv
+     */
+    private function params(
+        string $engine,
+        string $mode,
+        string $settingsJson,
+        array $extraEnv,
+        string $localeCode,
+        bool $withAgents,
+        bool $updateOnResume,
+        ?string $savedPromptHash,
+        ?string $model,
+    ): EngineRunnerParams {
+        return new EngineRunnerParams(
+            bin: $this->bin($engine),
             repoPath: $this->config->repoPath,
             timeout: $this->config->claudeTimeout,
-            extraArgs: $this->config->kimiExtraArgs,
+            extraArgs: $this->extraArgs($engine),
             stallTimeout: $this->config->claudeStallTimeout,
             appendSystemPrompt: $this->config->claudeAppendSystemPrompt,
             mode: $mode,
+            settingsJson: $settingsJson,
             extraEnv: $extraEnv,
             promptsDir: $this->config->promptsDir,
             locale: $this->locale->with($localeCode),
             stateDir: $this->config->stateDir,
+            withAgents: $withAgents,
             homeDir: (string) getenv('HOME'),
             updateOnResume: $updateOnResume,
             savedPromptHash: $savedPromptHash,
             forge: $this->config->forge,
-            kimiModel: $this->config->kimiModel,
-            kimiHome: $this->config->kimiHome,
+            model: $this->model($engine),
+            providerEnv: $this->config->providerEnv,
+            failedRunEvidenceDays: $this->config->failedRunEvidenceDays,
             memory: $this->memory(),
+            home: $this->config->kimiHome,
+            claudeModel: $model,
         );
+    }
+
+    private function bin(string $engine): string
+    {
+        return match ($engine) {
+            Config::ENGINE_OPENCODE => $this->config->opencodeBin,
+            Config::ENGINE_KIMI => $this->config->kimiBin,
+            default => $this->config->claudeBin,
+        };
+    }
+
+    /** @return list<string> */
+    private function extraArgs(string $engine): array
+    {
+        return match ($engine) {
+            Config::ENGINE_OPENCODE => $this->config->opencodeExtraArgs,
+            Config::ENGINE_KIMI => $this->config->kimiExtraArgs,
+            default => array_values($this->config->claudeExtraArgs),
+        };
+    }
+
+    private function model(string $engine): string
+    {
+        return match ($engine) {
+            Config::ENGINE_OPENCODE => $this->config->opencodeModel,
+            Config::ENGINE_KIMI => $this->config->kimiModel,
+            default => '',
+        };
     }
 
     /**

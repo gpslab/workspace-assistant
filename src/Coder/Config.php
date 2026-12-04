@@ -33,6 +33,18 @@ final readonly class Config
         public string $tmpDir = '',
         public int $retentionSeconds = 604800,
         public array $commitTrailers = [],
+        /** Effective coder engine: `CODER_ENGINE` when non-empty, else `ENGINE` from the coder env, else claude. */
+        public string $engine = BotConfig::DEFAULT_ENGINE_FINGERPRINT,
+        /** Path to the `opencode` binary (`OPENCODE_BIN`). */
+        public string $opencodeBin = 'opencode',
+        /** Model of an OpenCode run (`OPENCODE_MODEL`); '' = the default model of OpenCode. */
+        public string $opencodeModel = '',
+        /** Path to the `kimi` binary (`KIMI_BIN`). */
+        public string $kimiBin = 'kimi',
+        /** Home of the logged-in Kimi CLI (`KIMI_HOME`); '' = the default home. */
+        public string $kimiHome = '',
+        /** Model alias of a Kimi run (`KIMI_MODEL`); '' = the model the engine picks. */
+        public string $kimiModel = '',
     ) {
         if ($runTimeout < 1 || $leaseSeconds < 1 || $checkTimeout < 1) {
             throw new \InvalidArgumentException('Coder timeouts and leases must be positive.');
@@ -52,6 +64,17 @@ final readonly class Config
         $stateDir = BotConfig::resolvePath((string) $env->get('CODER_STATE_DIR', dirname($stateDir).'/coder-state'), $baseDir);
         $worktreeDir = BotConfig::resolvePath((string) $env->get('CODER_WORKTREE_DIR', dirname($repository).'/coder-worktrees'), $baseDir);
 
+        // The coder engine: `CODER_ENGINE` wins, then `ENGINE` from the coder env file (kept in sync
+        // with the assistant's `.env` by the deployment), then claude. Both override keys accept only
+        // the bot's engine set; any other non-empty value fails the start, exactly like `Config::fromEnv()`.
+        $coderEngine = trim((string) $env->get('CODER_ENGINE', ''));
+        $engine = trim((string) $env->get('ENGINE', ''));
+        $engineSource = $coderEngine !== '' ? 'CODER_ENGINE' : ($engine !== '' ? 'ENGINE' : null);
+        $effectiveEngine = $coderEngine !== '' ? $coderEngine : ($engine !== '' ? $engine : BotConfig::DEFAULT_ENGINE_FINGERPRINT);
+        if ($engineSource !== null && !in_array($effectiveEngine, BotConfig::ENGINES, true)) {
+            throw new \RuntimeException("Invalid {$engineSource}={$effectiveEngine} in coder env: expected ".BotConfig::engineListText().'.');
+        }
+
         return new self(
             repository: rtrim($repository, '/'),
             stateDir: rtrim($stateDir, '/'),
@@ -68,6 +91,12 @@ final readonly class Config
             tmpDir: rtrim(BotConfig::resolvePath((string) $env->get('CODER_TMPDIR', dirname($repository).'/coder-tmp'), $baseDir), '/'),
             retentionSeconds: max(1, (int) $env->get('CODER_DIAGNOSTIC_RETENTION_SECONDS', '604800')),
             commitTrailers: array_values($env->list('CODER_COMMIT_TRAILERS')),
+            engine: $effectiveEngine,
+            opencodeBin: trim((string) $env->get('OPENCODE_BIN', 'opencode')) ?: 'opencode',
+            opencodeModel: trim((string) $env->get('OPENCODE_MODEL', '')),
+            kimiBin: trim((string) $env->get('KIMI_BIN', 'kimi')) ?: 'kimi',
+            kimiHome: trim((string) $env->get('KIMI_HOME', '')),
+            kimiModel: trim((string) $env->get('KIMI_MODEL', '')),
         );
     }
 

@@ -26,6 +26,9 @@ use GpsLab\WorkspaceAssistant\Coder\PublicationRequest;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Coder\Worker;
 use GpsLab\WorkspaceAssistant\Coder\Worktree;
+use GpsLab\WorkspaceAssistant\GitHooks;
+use GpsLab\WorkspaceAssistant\KimiRunner;
+use GpsLab\WorkspaceAssistant\OpencodeRunner;
 use GpsLab\WorkspaceAssistant\Tests\Coder\Publication\FakeGithubTransport;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -416,7 +419,7 @@ final class WorkerTest extends TestCase
     public function testDefaultEngineAttachesSecretGuardPreToolUseHook(): void
     {
         $worker = new Worker($this->config(), $this->store);
-        $runner = (new \ReflectionMethod(Worker::class, 'claudeRunner'))->invoke($worker, $this->repository);
+        $runner = (new \ReflectionMethod(Worker::class, 'runner'))->invoke($worker, $this->repository);
         self::assertInstanceOf(ClaudeRunner::class, $runner);
         $json = (new \ReflectionProperty(ClaudeRunner::class, 'settingsJson'))->getValue($runner);
         self::assertIsString($json);
@@ -427,6 +430,31 @@ final class WorkerTest extends TestCase
             'type' => 'command',
             'command' => PHP_BINARY.' '.escapeshellarg(dirname(__DIR__, 2).'/bin/secret-guard-hook.php'),
         ]], $settings['hooks']['PreToolUse'][0]['hooks']);
+    }
+
+    public function testRunnerBuildsTheConfiguredEngine(): void
+    {
+        $engines = [
+            'claude' => ClaudeRunner::class,
+            'opencode' => OpencodeRunner::class,
+            'kimi' => KimiRunner::class,
+        ];
+        foreach ($engines as $engine => $class) {
+            $worker = new Worker($this->config(engine: $engine), $this->store);
+            $runner = (new \ReflectionMethod(Worker::class, 'runner'))->invoke($worker, $this->repository);
+            self::assertInstanceOf($class, $runner, $engine.' must resolve to its runner');
+        }
+    }
+
+    public function testRunnerPassesTheCoderEnvFileToEveryEngineGuard(): void
+    {
+        foreach (['claude', 'opencode', 'kimi'] as $engine) {
+            $worker = new Worker($this->config(engine: $engine, envFile: '/etc/coder.env'), $this->store);
+            $runner = (new \ReflectionMethod(Worker::class, 'runner'))->invoke($worker, $this->repository);
+            /** @var array<string, string> $extraEnv */
+            $extraEnv = (new \ReflectionProperty($runner::class, 'extraEnv'))->getValue($runner);
+            self::assertSame('/etc/coder.env', $extraEnv[GitHooks::ENV_FILE_ENV] ?? null, $engine.' must pass the coder env file to the guard');
+        }
     }
 
     public function testSecretGuardBlocksTheLocalCommit(): void
@@ -1566,7 +1594,7 @@ final class WorkerTest extends TestCase
         );
     }
 
-    private function config(int $leaseSeconds = 300, ?string $worktreeDir = null): Config
+    private function config(int $leaseSeconds = 300, ?string $worktreeDir = null, string $engine = 'claude', string $envFile = ''): Config
     {
         return new Config(
             repository: $this->repository,
@@ -1577,6 +1605,8 @@ final class WorkerTest extends TestCase
             runTimeout: 30,
             leaseSeconds: $leaseSeconds,
             checkTimeout: 30,
+            engine: $engine,
+            envFile: $envFile,
         );
     }
 
