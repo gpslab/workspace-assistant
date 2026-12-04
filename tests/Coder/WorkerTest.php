@@ -215,13 +215,28 @@ final class WorkerTest extends TestCase
         }
     }
 
-    public function testSanitizeEmitsNoEmptyGitConfigValue(): void
+    public function testSanitizedEnvironmentDoesNotInheritACredentialHelper(): void
     {
-        $environment = ExecutionEnvironment::sanitize([]);
-        foreach ($environment as $name => $value) {
-            if (preg_match('/^GIT_CONFIG_VALUE_\d+$/', $name) === 1) {
-                self::assertNotSame('', $value, 'An empty GIT_CONFIG_VALUE_* is dropped by proc_open and breaks git config parsing.');
+        // Simulate an inherited global helper that would supply a credential if consulted.
+        $home = $this->root.'/fake-home';
+        mkdir($home, 0700, true);
+        file_put_contents($home.'/.gitconfig', "[credential]\n\thelper = store\n");
+        putenv('HOME='.$home);
+        try {
+            $environment = ExecutionEnvironment::sanitize(getenv());
+
+            // No empty GIT_CONFIG_VALUE_* may remain: proc_open drops it and breaks git parsing.
+            foreach ($environment as $name => $value) {
+                if (preg_match('/^GIT_CONFIG_VALUE_\d+$/', $name) === 1) {
+                    self::assertNotSame('', $value, 'An empty GIT_CONFIG_VALUE_* is dropped by proc_open and breaks git config parsing.');
+                }
             }
+
+            // The inherited helper must not survive: git resolves only the isolated empty helper.
+            $result = Process::run(['git', 'config', '--get-all', 'credential.helper'], $this->repository, 10, $environment);
+            self::assertStringNotContainsString('store', $result['stdout'].$result['stderr'], 'An inherited credential helper must not survive sanitization.');
+        } finally {
+            putenv('HOME');
         }
     }
 
