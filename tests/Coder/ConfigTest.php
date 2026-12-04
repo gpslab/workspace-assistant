@@ -90,6 +90,21 @@ final class ConfigTest extends TestCase
         self::assertSame('k2', $config->kimiModel);
     }
 
+    public function testRelativeKimiHomeIsRejectedOnTheKimiEngine(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('KIMI_HOME=.kimi-code in coder env must be an absolute path');
+
+        $this->config("CODER_ENGINE=kimi\nKIMI_HOME=.kimi-code");
+    }
+
+    public function testRelativeKimiHomeIsIgnoredOnOtherEngines(): void
+    {
+        $config = $this->config("CODER_ENGINE=opencode\nKIMI_HOME=.kimi-code");
+
+        self::assertSame('.kimi-code', $config->kimiHome);
+    }
+
     private function config(string $extra): Config
     {
         $file = $this->root.'/coder.env';

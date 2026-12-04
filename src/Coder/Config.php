@@ -75,6 +75,11 @@ final readonly class Config
             throw new \RuntimeException("Invalid {$engineSource}={$effectiveEngine} in coder env: expected ".BotConfig::engineListText().'.');
         }
 
+        // The same absolute-path rule as the bot's Config::fromEnv(): on Kimi a relative KIMI_HOME
+        // makes the credential/session symlinks dangle, so the job fails later with an auth error.
+        $kimiHome = trim((string) $env->get('KIMI_HOME', ''));
+        BotConfig::assertAbsoluteKimiHome($effectiveEngine, $kimiHome, 'coder env');
+
         return new self(
             repository: rtrim($repository, '/'),
             stateDir: rtrim($stateDir, '/'),
@@ -95,7 +100,7 @@ final readonly class Config
             opencodeBin: trim((string) $env->get('OPENCODE_BIN', 'opencode')) ?: 'opencode',
             opencodeModel: trim((string) $env->get('OPENCODE_MODEL', '')),
             kimiBin: trim((string) $env->get('KIMI_BIN', 'kimi')) ?: 'kimi',
-            kimiHome: trim((string) $env->get('KIMI_HOME', '')),
+            kimiHome: $kimiHome,
             kimiModel: trim((string) $env->get('KIMI_MODEL', '')),
         );
     }
