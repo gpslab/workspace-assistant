@@ -15,18 +15,23 @@ The standalone coder's knobs split into three tiers; everything else is optional
 **Required to start the processes.** The Bot needs `BOT_TOKEN` and `REPO_PATH`; the worker needs
 `CODER_GIT_USER_NAME` + `CODER_GIT_USER_EMAIL` (`Coder\Config::fromEnv()` requires both). The Bot's
 `gh` authorised login is a lazy dependency, not a startup check: the Bot starts without it and fails
-only on its first GitHub call.
+only on its first GitHub call. `CODER_INTAKE_AUTHOR` is also a startup requirement when
+`REPOSITORY_EXECUTORS` routes a repository to `:coder`: `Config::fromEnv()` builds `IntakeConfig`, whose
+constructor throws when a coder route has no author, so the Bot exits with `fatal error:
+CODER_INTAKE_AUTHOR is required when a repository is routed to coder.`
 
-**Required to enable the coder.** Without these the coder is silently disabled — a
-`warning: coder controller pass disabled` log line, not a startup crash:
+**Required to enable the controller pass.** These wire the publication, lifecycle, CI and trusted-review
+controllers. Missing or invalid `CODER_GITHUB_*`/`CODER_REVIEWER_GITHUB_*`, equal coder/reviewer logins or
+a failed repository probe log `warning: coder controller pass disabled` and keep the Bot running — only
+the controller pass is off; intake still starts and keeps creating jobs:
 
 - `REPOSITORY_EXECUTORS` — at least one `owner/repository:coder` entry; empty (the default) disables
-  the coder (`Coder\ControllerDriver::fromEnv()` returns `null`).
-- `CODER_GITHUB_LOGIN` + `CODER_GITHUB_TOKEN` — the coder identity, one account that may be your own.
-- `CODER_REVIEWER_GITHUB_LOGIN` + `CODER_REVIEWER_GITHUB_TOKEN` — the reviewer identity, which may be
-  your own account: role separation is optional (since #286, merged as PR #287); only the coder and
-  reviewer logins must differ from each other.
-- `CODER_INTAKE_AUTHOR` — required only when `REPOSITORY_EXECUTORS` routes a repository to `:coder`.
+  the controller pass (`Coder\ControllerDriver::fromEnv()` returns `null`).
+- `CODER_GITHUB_LOGIN` + `CODER_GITHUB_TOKEN` — the coder identity.
+- `CODER_REVIEWER_GITHUB_LOGIN` + `CODER_REVIEWER_GITHUB_TOKEN` — the reviewer identity. It may be your
+  own account; only the coder and reviewer logins must differ from each other. When the reviewer login
+  equals `CODER_INTAKE_AUTHOR`, the review engine keeps the Bot's identity instead of the reviewer
+  credential, so a prompt-injected review cannot approve issue intake (see Explicit intake).
 
 No GitHub org, no branch protection, no ruleset, no team and no separate OS user is required.
 
