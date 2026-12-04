@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace GpsLab\WorkspaceAssistant\Tests\Coder;
 
 use GpsLab\WorkspaceAssistant\Coder\Config;
+use GpsLab\WorkspaceAssistant\Coder\ExecutionEnvironment;
 use GpsLab\WorkspaceAssistant\Coder\InstanceLock;
 use GpsLab\WorkspaceAssistant\Coder\Process;
 use GpsLab\WorkspaceAssistant\Coder\ResourceAdmission;
@@ -258,6 +259,33 @@ final class WorkerRunnerTest extends TestCase
         $exit = $this->waitForExit($worker, 10);
         self::assertSame(1, $exit);
         self::assertStringContainsString('SSH_AUTH_SOCK', (string) file_get_contents($this->logDir.'/worker-err.log'));
+    }
+
+    public function testWorkerStartsDespiteInheritedSanitizedCredentialKeys(): void
+    {
+        // ExecutionEnvironment::sanitize() injects GIT_ASKPASS / SSH_ASKPASS / GIT_SSH_COMMAND. When
+        // these process-level tests run under the sanitized check runner, cleanEnvironment() must strip
+        // them so the spawned worker does not refuse on its own startup guard.
+        $original = ['GIT_ASKPASS' => getenv('GIT_ASKPASS'), 'SSH_ASKPASS' => getenv('SSH_ASKPASS'), 'GIT_SSH_COMMAND' => getenv('GIT_SSH_COMMAND')];
+        putenv('GIT_ASKPASS=/bin/false');
+        putenv('SSH_ASKPASS=/bin/false');
+        putenv('GIT_SSH_COMMAND=ssh -o BatchMode=yes');
+        try {
+            $id = $this->enqueue();
+            $this->writeEnv(self::PERMISSIVE_BUDGET);
+            $worker = $this->startWorker();
+
+            $this->waitForJobState($id, Store::AWAITING_ACTION);
+            $this->assertWorkerExited($worker, 0);
+        } finally {
+            foreach ($original as $name => $value) {
+                if ($value === false) {
+                    putenv($name);
+                } else {
+                    putenv($name.'='.$value);
+                }
+            }
+        }
     }
 
     public function testSignalTerminatesTheEngineGroupWithoutFailureOrCancellationAndRestartReconciles(): void
@@ -521,8 +549,12 @@ final class WorkerRunnerTest extends TestCase
         foreach (array_keys($environment) as $name) {
             // Do not pass any GitHub Actions context or credential variable through to the worker:
             // CI injects GITHUB_* / GH_* into the runner environment, and the worker's startup guard
-            // must not be tripped (or a real GITHUB_TOKEN leaked) by whatever the host injects.
-            if (str_starts_with($name, 'GITHUB_') || str_starts_with($name, 'GH_') || $name === 'SSH_AUTH_SOCK') {
+            // must not be tripped (or a real GITHUB_TOKEN leaked) by whatever the host injects. The
+            // same holds for every key ExecutionEnvironment::sanitize() itself injects (GIT_ASKPASS,
+            // SSH_ASKPASS, GIT_SSH_COMMAND, GIT_CONFIG_*): when these tests run under the sanitized
+            // check runner, the spawned worker must start clean instead of refusing on its own guard.
+            if (str_starts_with($name, 'GITHUB_') || str_starts_with($name, 'GH_')
+                || ExecutionEnvironment::isForgeCredential($name)) {
                 unset($environment[$name]);
             }
         }

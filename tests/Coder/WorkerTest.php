@@ -215,6 +215,25 @@ final class WorkerTest extends TestCase
         }
     }
 
+    public function testSanitizedEnvironmentResetsTheInheritedCredentialHelper(): void
+    {
+        // A repo-local helper that eagerly supplies a credential if git consults it.
+        $this->git($this->repository, ['config', 'credential.helper', '!echo username=fixture; echo password=leaked']);
+
+        $environment = ExecutionEnvironment::sanitize(getenv());
+
+        // The command-line empty credential.helper must reset the local helper, so git cannot
+        // obtain the leaked credential.
+        $result = Process::run(
+            ['sh', '-c', 'printf "protocol=https\nhost=github.com\n\n" | git credential fill'],
+            $this->repository,
+            10,
+            $environment,
+        );
+
+        self::assertStringNotContainsString('password=leaked', $result['stdout'].$result['stderr'], 'A repo-local credential helper must be reset by sanitization.');
+    }
+
     public function testTargetedChecksRunInsideEngineBeforeOneFinalFullSet(): void
     {
         putenv('CODER_TEST_CHECK_LOG='.$this->logDir.'/checks.log');

@@ -112,4 +112,28 @@ final class Process
 
         return ['exit' => $timedOut ? 124 : $exit, 'stdout' => $stdout, 'stderr' => $stderr, 'timed_out' => $timedOut];
     }
+
+    /**
+     * Wrap a command in `env -i` when the environment contains empty values, so proc_open does not
+     * drop them (it drops empty values from an environment array on some PHP builds). An empty
+     * credential.helper is a meaningful git value. Returns the wrapped argv and the (now empty)
+     * environment to pass to proc_open.
+     *
+     * @param list<string>          $argv
+     * @param array<string, string> $environment
+     *
+     * @return array{0: list<string>, 1: array<string, string>}
+     */
+    public static function preserveEmptyEnv(array $argv, array $environment): array
+    {
+        if (!in_array('', $environment, true)) {
+            return [$argv, $environment];
+        }
+        $command = ['env', '-i'];
+        foreach ($environment as $name => $value) {
+            $command[] = $name.'='.$value;
+        }
+
+        return [[...$command, ...$argv], []];
+    }
 }

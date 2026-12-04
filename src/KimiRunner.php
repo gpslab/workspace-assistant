@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant;
 
+use GpsLab\WorkspaceAssistant\Coder\Process;
 use GpsLab\WorkspaceAssistant\FileSystem\Removal;
 use GpsLab\WorkspaceAssistant\Kimi\DeferredRunHome;
 use GpsLab\WorkspaceAssistant\Kimi\KimiErrorClassifier;
@@ -284,7 +285,8 @@ final class KimiRunner implements AgentRunner, DeferredRunHome
                 1 => $outFile,
                 2 => $errFile,
             ];
-            $proc = proc_open($this->argv($prompt, $sessionId, $runHome), $descriptors, $pipes, $this->repoPath, $this->processEnv());
+            [$argv, $environment] = Process::preserveEmptyEnv($this->argv($prompt, $sessionId, $runHome), $this->processEnv());
+            $proc = proc_open($argv, $descriptors, $pipes, $this->repoPath, $environment);
         } catch (\Throwable $e) {
             fclose($outFile);
             fclose($errFile);
