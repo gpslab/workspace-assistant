@@ -42,6 +42,69 @@ final class ConfigTest extends TestCase
         self::assertSame([], $this->config("CODER_COMMIT_TRAILERS= ,\t,  ")->commitTrailers);
     }
 
+    public function testEngineDefaultsToClaude(): void
+    {
+        self::assertSame('claude', $this->config('')->engine);
+    }
+
+    public function testCoderEngineOverridesEngine(): void
+    {
+        self::assertSame('opencode', $this->config("ENGINE=claude\nCODER_ENGINE=opencode")->engine);
+    }
+
+    public function testEngineFallsBackToTheEngineKey(): void
+    {
+        self::assertSame('kimi', $this->config('ENGINE=kimi')->engine);
+    }
+
+    public function testInvalidCoderEngineIsRejected(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Invalid CODER_ENGINE=foo');
+
+        $this->config('CODER_ENGINE=foo');
+    }
+
+    public function testInvalidEngineIsRejected(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Invalid ENGINE=foo');
+
+        $this->config('ENGINE=foo');
+    }
+
+    public function testOpencodeKeysAreReadFromTheCoderEnv(): void
+    {
+        $config = $this->config("CODER_ENGINE=opencode\nOPENCODE_BIN=/usr/bin/opencode\nOPENCODE_MODEL=anthropic/sonnet");
+
+        self::assertSame('/usr/bin/opencode', $config->opencodeBin);
+        self::assertSame('anthropic/sonnet', $config->opencodeModel);
+    }
+
+    public function testKimiKeysAreReadFromTheCoderEnv(): void
+    {
+        $config = $this->config("CODER_ENGINE=kimi\nKIMI_BIN=/opt/kimi\nKIMI_HOME=/home/kimi\nKIMI_MODEL=k2");
+
+        self::assertSame('/opt/kimi', $config->kimiBin);
+        self::assertSame('/home/kimi', $config->kimiHome);
+        self::assertSame('k2', $config->kimiModel);
+    }
+
+    public function testRelativeKimiHomeIsRejectedOnTheKimiEngine(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('KIMI_HOME=.kimi-code in coder env must be an absolute path');
+
+        $this->config("CODER_ENGINE=kimi\nKIMI_HOME=.kimi-code");
+    }
+
+    public function testRelativeKimiHomeIsIgnoredOnOtherEngines(): void
+    {
+        $config = $this->config("CODER_ENGINE=opencode\nKIMI_HOME=.kimi-code");
+
+        self::assertSame('.kimi-code', $config->kimiHome);
+    }
+
     private function config(string $extra): Config
     {
         $file = $this->root.'/coder.env';

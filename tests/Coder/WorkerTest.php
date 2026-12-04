@@ -26,6 +26,9 @@ use GpsLab\WorkspaceAssistant\Coder\PublicationRequest;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Coder\Worker;
 use GpsLab\WorkspaceAssistant\Coder\Worktree;
+use GpsLab\WorkspaceAssistant\GitHooks;
+use GpsLab\WorkspaceAssistant\KimiRunner;
+use GpsLab\WorkspaceAssistant\OpencodeRunner;
 use GpsLab\WorkspaceAssistant\Tests\Coder\Publication\FakeGithubTransport;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -416,7 +419,7 @@ final class WorkerTest extends TestCase
     public function testDefaultEngineAttachesSecretGuardPreToolUseHook(): void
     {
         $worker = new Worker($this->config(), $this->store);
-        $runner = (new \ReflectionMethod(Worker::class, 'claudeRunner'))->invoke($worker, $this->repository);
+        $runner = (new \ReflectionMethod(Worker::class, 'runner'))->invoke($worker, $this->repository);
         self::assertInstanceOf(ClaudeRunner::class, $runner);
         $json = (new \ReflectionProperty(ClaudeRunner::class, 'settingsJson'))->getValue($runner);
         self::assertIsString($json);
@@ -427,6 +430,53 @@ final class WorkerTest extends TestCase
             'type' => 'command',
             'command' => PHP_BINARY.' '.escapeshellarg(dirname(__DIR__, 2).'/bin/secret-guard-hook.php'),
         ]], $settings['hooks']['PreToolUse'][0]['hooks']);
+    }
+
+    public function testRunnerBuildsTheConfiguredEngine(): void
+    {
+        $engines = [
+            'claude' => ClaudeRunner::class,
+            'opencode' => OpencodeRunner::class,
+            'kimi' => KimiRunner::class,
+        ];
+        foreach ($engines as $engine => $class) {
+            $worker = new Worker($this->config(engine: $engine), $this->store);
+            $runner = (new \ReflectionMethod(Worker::class, 'runner'))->invoke($worker, $this->repository);
+            self::assertInstanceOf($class, $runner, $engine.' must resolve to its runner');
+        }
+    }
+
+    public function testRunnerPassesTheCoderEnvFileToEveryEngineGuard(): void
+    {
+        foreach (['claude', 'opencode', 'kimi'] as $engine) {
+            $worker = new Worker($this->config(engine: $engine, envFile: '/etc/coder.env'), $this->store);
+            $runner = (new \ReflectionMethod(Worker::class, 'runner'))->invoke($worker, $this->repository);
+            /** @var array<string, string> $extraEnv */
+            $extraEnv = (new \ReflectionProperty($runner::class, 'extraEnv'))->getValue($runner);
+            self::assertSame('/etc/coder.env', $extraEnv[GitHooks::ENV_FILE_ENV] ?? null, $engine.' must pass the coder env file to the guard');
+        }
+    }
+
+    public function testRunnerWiresTheEngineSpecificSettingsIntoTheRunner(): void
+    {
+        $opencode = (new \ReflectionMethod(Worker::class, 'runner'))->invoke(
+            new Worker($this->config(engine: 'opencode', opencodeBin: '/x/opencode', opencodeModel: 'm-oc'), $this->store),
+            $this->repository,
+        );
+        self::assertInstanceOf(OpencodeRunner::class, $opencode);
+        self::assertSame('/x/opencode', (new \ReflectionProperty(OpencodeRunner::class, 'opencodeBin'))->getValue($opencode));
+        self::assertSame('m-oc', (new \ReflectionProperty(OpencodeRunner::class, 'opencodeModel'))->getValue($opencode));
+        self::assertFalse((new \ReflectionProperty(OpencodeRunner::class, 'withAgents'))->getValue($opencode));
+
+        $kimi = (new \ReflectionMethod(Worker::class, 'runner'))->invoke(
+            new Worker($this->config(engine: 'kimi', kimiBin: '/x/kimi', kimiHome: '/x/kh', kimiModel: 'm-k'), $this->store),
+            $this->repository,
+        );
+        self::assertInstanceOf(KimiRunner::class, $kimi);
+        self::assertSame('/x/kimi', (new \ReflectionProperty(KimiRunner::class, 'kimiBin'))->getValue($kimi));
+        self::assertSame('/x/kh', (new \ReflectionProperty(KimiRunner::class, 'kimiHome'))->getValue($kimi));
+        self::assertSame('m-k', (new \ReflectionProperty(KimiRunner::class, 'kimiModel'))->getValue($kimi));
+        self::assertFalse((new \ReflectionProperty(KimiRunner::class, 'withAgents'))->getValue($kimi));
     }
 
     public function testSecretGuardBlocksTheLocalCommit(): void
@@ -1566,8 +1616,17 @@ final class WorkerTest extends TestCase
         );
     }
 
-    private function config(int $leaseSeconds = 300, ?string $worktreeDir = null): Config
-    {
+    private function config(
+        int $leaseSeconds = 300,
+        ?string $worktreeDir = null,
+        string $engine = 'claude',
+        string $envFile = '',
+        string $opencodeBin = 'opencode',
+        string $opencodeModel = '',
+        string $kimiBin = 'kimi',
+        string $kimiHome = '',
+        string $kimiModel = '',
+    ): Config {
         return new Config(
             repository: $this->repository,
             stateDir: $this->stateDir,
@@ -1577,6 +1636,13 @@ final class WorkerTest extends TestCase
             runTimeout: 30,
             leaseSeconds: $leaseSeconds,
             checkTimeout: 30,
+            engine: $engine,
+            envFile: $envFile,
+            opencodeBin: $opencodeBin,
+            opencodeModel: $opencodeModel,
+            kimiBin: $kimiBin,
+            kimiHome: $kimiHome,
+            kimiModel: $kimiModel,
         );
     }
 

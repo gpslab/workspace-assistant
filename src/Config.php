@@ -282,11 +282,10 @@ final class Config
         // Home of the logged-in Kimi CLI, which the run links its credentials, sessions and oauth to.
         // Unlike KIMI_BIN (a bare `kimi` can still resolve on PATH) a relative home never works: a
         // relative symlink target resolves against the link's own directory, so the links dangle and
-        // the session cleanup globs a different directory. Reject it outright on Kimi.
+        // the session cleanup globs a different directory. Reject it outright on Kimi, through the
+        // shared check so the coder cannot drift from it.
         $kimiHome = trim((string) $env->get('KIMI_HOME', ''));
-        if ($engine === self::ENGINE_KIMI && $kimiHome !== '' && !str_starts_with($kimiHome, '/')) {
-            throw new \RuntimeException("KIMI_HOME={$kimiHome} in .env must be an absolute path: a relative home never works.");
-        }
+        self::assertAbsoluteKimiHome($engine, $kimiHome, '.env');
 
         $claudeExtraArgs = $env->list('CLAUDE_EXTRA_ARGS', '--dangerously-skip-permissions');
         $claudeModels = array_values(array_unique($env->list('CLAUDE_MODELS', implode(',', self::DEFAULT_CLAUDE_MODELS))));
@@ -403,6 +402,19 @@ final class Config
         $last = (string) array_pop($values);
 
         return implode(', ', $values).' or '.$last;
+    }
+
+    /**
+     * Reject a relative `KIMI_HOME` when the engine is Kimi: a relative symlink target resolves
+     * against the link's own directory, so the credential/session links dangle and the session
+     * cleanup globs a different directory. Shared with the coder ({@see Coder\Config::fromEnv()}) so
+     * the two checks cannot drift apart. `$source` names where the value came from in the error.
+     */
+    public static function assertAbsoluteKimiHome(string $engine, string $kimiHome, string $source): void
+    {
+        if ($engine === self::ENGINE_KIMI && $kimiHome !== '' && !str_starts_with($kimiHome, '/')) {
+            throw new \RuntimeException("KIMI_HOME={$kimiHome} in {$source} must be an absolute path: a relative home never works.");
+        }
     }
 
     /**

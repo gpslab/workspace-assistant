@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace GpsLab\WorkspaceAssistant\Coder;
 
 use GpsLab\WorkspaceAssistant\AgentRunner;
-use GpsLab\WorkspaceAssistant\ClaudeRunner;
 use GpsLab\WorkspaceAssistant\Coder\Publication\CleanupScheduler;
+use GpsLab\WorkspaceAssistant\Config as BotConfig;
+use GpsLab\WorkspaceAssistant\EngineRunnerFactory;
+use GpsLab\WorkspaceAssistant\EngineRunnerParams;
 use GpsLab\WorkspaceAssistant\GitHooks;
 use GpsLab\WorkspaceAssistant\Log;
 use GpsLab\WorkspaceAssistant\SystemPrompt;
@@ -54,7 +56,7 @@ final class Worker
         $this->prepareTmpDir();
         ExecutionEnvironment::apply();
         $this->clock = $clock ?? time(...);
-        $this->runnerFactory = $runnerFactory ?? fn (string $worktree): AgentRunner => $this->claudeRunner($worktree);
+        $this->runnerFactory = $runnerFactory ?? fn (string $worktree): AgentRunner => $this->runner($worktree);
         $this->worktrees = new Worktree($config->repository, $config->worktreeDir, $config->authorName, $config->authorEmail, $config->commitTrailers);
         $this->supervisor = $supervisor ?? new ProcessSupervisor();
         $this->checks = $checks ?? new CheckRunner($config->checkTimeout);
@@ -562,27 +564,66 @@ final class Worker
         }
     }
 
-    private function claudeRunner(string $worktree): ClaudeRunner
+    /**
+     * The runner of the effective coder engine (see {@see Config::$engine}), built by the shared
+     * {@see EngineRunnerFactory}. Isolation holds for every engine: the secret guard runs through
+     * Claude's PreToolUse hook, OpenCode's always-on plugin or Kimi's `bin/kimi-hook.php`, and
+     * `GitHooks::ENV_FILE_ENV` is passed on every engine so the guard reads the coder env, never the
+     * bot's secret-bearing `.env`. The PM gate stays off because no gate-kind variable is set.
+     */
+    private function runner(string $worktree): AgentRunner
+    {
+        $extraEnv = [...$this->config->engineEnvironment(), GitHooks::ENV_FILE_ENV => $this->config->envFile];
+        $params = match ($this->config->engine) {
+            BotConfig::ENGINE_OPENCODE => new EngineRunnerParams(
+                bin: $this->config->opencodeBin,
+                repoPath: $worktree,
+                timeout: 0,
+                extraEnv: $extraEnv,
+                mode: SystemPrompt::MODE_ARCH,
+                stateDir: $this->config->stateDir,
+                withAgents: false,
+                homeDir: '',
+                model: $this->config->opencodeModel,
+            ),
+            BotConfig::ENGINE_KIMI => new EngineRunnerParams(
+                bin: $this->config->kimiBin,
+                repoPath: $worktree,
+                timeout: 0,
+                extraEnv: $extraEnv,
+                mode: SystemPrompt::MODE_ARCH,
+                stateDir: $this->config->stateDir,
+                withAgents: false,
+                homeDir: '',
+                model: $this->config->kimiModel,
+                home: $this->config->kimiHome,
+            ),
+            default => new EngineRunnerParams(
+                bin: $this->config->claudeBin,
+                repoPath: $worktree,
+                timeout: 0,
+                extraArgs: $this->config->claudeExtraArgs,
+                mode: SystemPrompt::MODE_ARCH,
+                settingsJson: $this->secretGuardSettings(),
+                extraEnv: $extraEnv,
+                stateDir: $this->config->stateDir,
+                withAgents: false,
+                homeDir: '',
+                providerEnv: $this->config->providerEnv,
+            ),
+        };
+
+        return EngineRunnerFactory::create($this->config->engine, $params);
+    }
+
+    /** The Claude PreToolUse hook that runs the secret guard on every Bash command. */
+    private function secretGuardSettings(): string
     {
         $hook = PHP_BINARY.' '.escapeshellarg(dirname(__DIR__, 2).'/bin/secret-guard-hook.php');
-        $settings = (string) json_encode(['hooks' => ['PreToolUse' => [[
+
+        return (string) json_encode(['hooks' => ['PreToolUse' => [[
             'matcher' => 'Bash', 'hooks' => [['type' => 'command', 'command' => $hook]],
         ]]]], JSON_THROW_ON_ERROR);
-
-        return new ClaudeRunner(
-            $this->config->claudeBin,
-            $worktree,
-            0, // The supervisor owns the independent overall run timeout.
-            $this->config->claudeExtraArgs,
-            0,
-            mode: SystemPrompt::MODE_ARCH,
-            settingsJson: $settings,
-            extraEnv: [...$this->config->engineEnvironment(), GitHooks::ENV_FILE_ENV => $this->config->envFile],
-            stateDir: $this->config->stateDir,
-            withAgents: false,
-            homeDir: '',
-            providerEnv: $this->config->providerEnv,
-        );
     }
 
     /**
