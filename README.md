@@ -381,6 +381,11 @@ ruleset, team or separate OS user. The minimal setup splits the knobs into three
   team), a separate coder OS user, resource limits, `CODER_BASE_BRANCH` (default `master`) and
   `CODER_STATE_DIR`.
 
+**Restarting.** `/restart` (and `bin/ctl.sh restart`) restarts the Bot only. The coder runs as a
+separate systemd unit `workspace-assistant-coder.service`; the worker reads `coder.env` (and the
+unit's `Environment=`) once at startup, so any change to `coder.env` requires
+`systemctl restart workspace-assistant-coder.service`.
+
 The full `.env` keys, the controller-pass disable behaviour and the GitHub gotchas of the optional
 review gate (fine-grained PAT limits, a ruleset's "Required reviewers" accepting only teams, and what
 makes a review blocking) are in [INSTALL.md](INSTALL.md#minimal-coder-setup-quick-start) and
