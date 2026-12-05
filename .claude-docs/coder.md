@@ -41,11 +41,11 @@ protection / ruleset / team); a separate coder OS user; resource limits (`CODER_
 `CODER_STATE_DIR` (default `dirname(<stateDir>)/coder-state`).
 
 **Restarting.** `/restart` (and `bin/ctl.sh restart`) restarts the Bot only. The coder worker
-(`bin/coder-worker.php`, e.g. the `workspace-assistant-coder.service` unit from the
-disabled-by-default template) reads its settings once at startup, so restart it to pick up new code
-or a change to `coder.env` (or the unit's `Environment=`). The secret-guard and pre-push hooks
-re-read `coder.env` on every engine run, so `SECRET_ENV_FILES` and `SECRET_SCAN_EXCLUDE` take effect
-without a restart.
+(`bin/coder-worker.php`) runs as a separate unit, copied from the disabled-by-default
+`workspace-assistant-coder.service.dist` template. The worker process reads its settings once at
+startup, so restart it to pick up new code or a change to `coder.env` (or the unit's `Environment=`).
+The secret-guard and pre-push hooks re-read `coder.env` on every engine run, so `SECRET_ENV_FILES`
+and `SECRET_SCAN_EXCLUDE` take effect without a restart.
 
 GitHub gotchas, relevant only to the optional hardening above:
 
