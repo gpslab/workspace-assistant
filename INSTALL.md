@@ -391,7 +391,7 @@ and `CODER_STATE_DIR` (default `dirname(<stateDir>)/coder-state`).
 
 **Restarting.** `/restart` (and `bin/ctl.sh restart`) restarts the Bot only. The coder runs as a
 separate systemd unit `workspace-assistant-coder.service`; the worker reads `coder.env` (and the
-unit's `Environment=`) once at startup, so any change to `coder.env` requires
+unit's `Environment=`) once at startup, so any `coder.env` change requires
 `systemctl restart workspace-assistant-coder.service`.
 
 GitHub gotchas, relevant only to the optional hardening above:
@@ -426,7 +426,7 @@ a later scheduled pass.
 Changing `REPOSITORY_EXECUTORS` or the intake settings requires a bot restart. `/restart` (and
 `bin/ctl.sh restart`) restarts the Bot only: the coder runs as a separate systemd unit
 `workspace-assistant-coder.service`, whose worker reads `coder.env` (and the unit's `Environment=`)
-once at startup, so any change to `coder.env` requires
+once at startup, so any `coder.env` change requires
 `systemctl restart workspace-assistant-coder.service`. On that bot restart the store automatically
 applies the pending `CODER_STATE_DIR/coder.sqlite` migration for stable polling cursors; no manual
 SQL is needed. Intake transactions enforce one active job per repository and issue.

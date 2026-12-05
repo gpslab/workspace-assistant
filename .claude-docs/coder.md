@@ -42,7 +42,7 @@ protection / ruleset / team); a separate coder OS user; resource limits (`CODER_
 
 **Restarting.** `/restart` (and `bin/ctl.sh restart`) restarts the Bot only. The coder runs as a
 separate systemd unit `workspace-assistant-coder.service`; the worker reads `coder.env` (and the
-unit's `Environment=`) once at startup, so any change to `coder.env` requires
+unit's `Environment=`) once at startup, so any `coder.env` change requires
 `systemctl restart workspace-assistant-coder.service`.
 
 GitHub gotchas, relevant only to the optional hardening above:
