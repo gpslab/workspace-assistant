@@ -381,6 +381,13 @@ ruleset, team or separate OS user. The minimal setup splits the knobs into three
   team), a separate coder OS user, resource limits, `CODER_BASE_BRANCH` (default `master`) and
   `CODER_STATE_DIR`.
 
+**Restarting.** `/restart` (and `bin/ctl.sh restart`) restarts the Bot only. The coder worker
+(`bin/coder-worker.php`) runs as a separate unit, copied from the disabled-by-default
+`workspace-assistant-coder.service.dist` template. The worker process reads its settings once at
+startup, so restart it to pick up new code or a change to `coder.env` (or the unit's `Environment=`).
+The secret-guard and pre-push hooks re-read `coder.env` on every engine run, so `SECRET_ENV_FILES`
+and `SECRET_SCAN_EXCLUDE` take effect without a restart.
+
 The full `.env` keys, the controller-pass disable behaviour and the GitHub gotchas of the optional
 review gate (fine-grained PAT limits, a ruleset's "Required reviewers" accepting only teams, and what
 makes a review blocking) are in [INSTALL.md](INSTALL.md#minimal-coder-setup-quick-start) and

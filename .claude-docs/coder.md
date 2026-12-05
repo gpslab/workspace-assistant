@@ -40,6 +40,13 @@ protection / ruleset / team); a separate coder OS user; resource limits (`CODER_
 `CODER_BASE_BRANCH` (default `master` — override for a `main`-default repository); and
 `CODER_STATE_DIR` (default `dirname(<stateDir>)/coder-state`).
 
+**Restarting.** `/restart` (and `bin/ctl.sh restart`) restarts the Bot only. The coder worker
+(`bin/coder-worker.php`) runs as a separate unit, copied from the disabled-by-default
+`workspace-assistant-coder.service.dist` template. The worker process reads its settings once at
+startup, so restart it to pick up new code or a change to `coder.env` (or the unit's `Environment=`).
+The secret-guard and pre-push hooks re-read `coder.env` on every engine run, so `SECRET_ENV_FILES`
+and `SECRET_SCAN_EXCLUDE` take effect without a restart.
+
 GitHub gotchas, relevant only to the optional hardening above:
 
 - A fine-grained PAT cannot write to an organisation repository unless the organisation opts in, and a

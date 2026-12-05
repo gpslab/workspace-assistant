@@ -389,6 +389,13 @@ protection / ruleset / team); a separate coder OS user; resource limits (`CODER_
 `CODER_BASE_BRANCH` (default `master` — set `main` for a repository whose default branch is `main`);
 and `CODER_STATE_DIR` (default `dirname(<stateDir>)/coder-state`).
 
+**Restarting.** `/restart` (and `bin/ctl.sh restart`) restarts the Bot only. The coder worker
+(`bin/coder-worker.php`) runs as a separate unit, copied from the disabled-by-default
+`workspace-assistant-coder.service.dist` template. The worker process reads its settings once at
+startup, so restart it to pick up new code or a change to `coder.env` (or the unit's `Environment=`).
+The secret-guard and pre-push hooks re-read `coder.env` on every engine run, so `SECRET_ENV_FILES`
+and `SECRET_SCAN_EXCLUDE` take effect without a restart.
+
 GitHub gotchas, relevant only to the optional hardening above:
 
 - A fine-grained PAT cannot write to an organisation repository unless the organisation opts in to
@@ -418,9 +425,10 @@ Polling does not push, create pull requests, mutate labels, comment, or perform 
 Request and repository failures retain the durable cursor, are logged as warnings, and are retried on
 a later scheduled pass.
 
-Changing `REPOSITORY_EXECUTORS` or the intake settings requires a bot restart. On that restart the
-store automatically applies the pending `CODER_STATE_DIR/coder.sqlite` migration for stable polling
-cursors; no manual SQL is needed. Intake transactions enforce one active job per repository and issue.
+Changing `REPOSITORY_EXECUTORS` or the intake settings requires a bot restart (see "Restarting"
+above). On that restart the store automatically applies the pending `CODER_STATE_DIR/coder.sqlite`
+migration for stable polling cursors; no manual SQL is needed. Intake transactions enforce one
+active job per repository and issue.
 
 Each repository can have only one executor assignment. Routing a repository to `coder` is rejected
 at startup while an epic containing it is `running`; pause or complete that epic first. A blocked
