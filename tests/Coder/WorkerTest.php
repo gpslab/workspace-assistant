@@ -794,7 +794,7 @@ final class WorkerTest extends TestCase
             PHP);
         $this->writeComposerScripts();
         $composer = json_decode((string) file_get_contents($this->repository.'/composer.json'), true, 512, JSON_THROW_ON_ERROR);
-        $composer['scripts']['cs:check'] = '@php slow-check.php '.escapeshellarg($stateFile).' cancelled-full-check-survived';
+        $composer['scripts']['stan'] = '@php slow-check.php '.escapeshellarg($stateFile).' cancelled-full-check-survived';
         file_put_contents($this->repository.'/composer.json', json_encode($composer, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR)."\n");
         $this->git($this->repository, ['add', 'composer.json', 'slow-check.php']);
         $this->git($this->repository, ['commit', '-q', '-m', 'Add cancellable full check fixture']);
@@ -898,7 +898,7 @@ final class WorkerTest extends TestCase
         $this->installSlowCheck();
         $this->writeComposerScripts();
         $composer = json_decode((string) file_get_contents($this->repository.'/composer.json'), true, 512, JSON_THROW_ON_ERROR);
-        $composer['scripts']['cs:check'] = '@php slow-check.php '.escapeshellarg($stateFile).' crashed-full-survived';
+        $composer['scripts']['stan'] = '@php slow-check.php '.escapeshellarg($stateFile).' crashed-full-survived';
         file_put_contents($this->repository.'/composer.json', json_encode($composer, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR)."\n");
         $this->git($this->repository, ['add', 'composer.json', 'slow-check.php']);
         $this->git($this->repository, ['commit', '-q', '-m', 'Add full-check crash fixture']);
