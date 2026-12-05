@@ -40,6 +40,11 @@ protection / ruleset / team); a separate coder OS user; resource limits (`CODER_
 `CODER_BASE_BRANCH` (default `master` — override for a `main`-default repository); and
 `CODER_STATE_DIR` (default `dirname(<stateDir>)/coder-state`).
 
+**Restarting.** `/restart` (and `bin/ctl.sh restart`) restarts the Bot only. The coder runs as a
+separate systemd unit `workspace-assistant-coder.service`; the worker reads `coder.env` (and the
+unit's `Environment=`) once at startup, so any change to `coder.env` requires
+`systemctl restart workspace-assistant-coder.service`.
+
 GitHub gotchas, relevant only to the optional hardening above:
 
 - A fine-grained PAT cannot write to an organisation repository unless the organisation opts in, and a
