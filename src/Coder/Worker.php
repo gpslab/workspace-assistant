@@ -270,8 +270,9 @@ final class Worker
                     $diagnostics['phase'] = 'full_checks';
                     $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Running full final checks');
                     $fullGroup = 0;
+                    $full = CheckContract::scopedFull($this->changedFiles($path, $prepared['base_head']), $path);
                     $diagnostics['checks']['full'] = $this->checks->run(
-                        $contract['full'],
+                        $full,
                         $path,
                         $tick,
                         true,
@@ -485,6 +486,40 @@ final class Worker
                 throw new \RuntimeException('Local check failed: '.implode(' ', $record['argv']).' (exit '.$record['exit'].').');
             }
         }
+    }
+
+    /**
+     * The files the engine changed relative to the base head, used to scope the final checks.
+     *
+     * @return list<string>
+     */
+    private function changedFiles(string $worktree, string $baseHead): array
+    {
+        $environment = ExecutionEnvironment::sanitize();
+        $diff = Process::run(
+            ['git', 'diff', '--name-only', '--no-renames', '-z', $baseHead],
+            $worktree,
+            30,
+            $environment,
+        );
+        if ($diff['exit'] !== 0) {
+            throw new \RuntimeException('The coder diff could not be read: '.trim($diff['stderr']));
+        }
+        $others = Process::run(
+            ['git', 'ls-files', '--others', '--exclude-standard', '-z'],
+            $worktree,
+            30,
+            $environment,
+        );
+        if ($others['exit'] !== 0) {
+            throw new \RuntimeException('The coder untracked files could not be read: '.trim($others['stderr']));
+        }
+        $files = array_filter(
+            [...explode("\0", $diff['stdout']), ...explode("\0", $others['stdout'])],
+            static fn (string $file): bool => $file !== '',
+        );
+
+        return array_values(array_unique($files));
     }
 
     /** @param array<string, mixed> $diagnostics */

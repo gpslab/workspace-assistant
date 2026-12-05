@@ -69,6 +69,9 @@ final class FakeCoderRunner implements AgentRunner
             file_put_contents($this->worktree.'/composer.json', json_encode($composer, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR)."\n");
         } elseif ($this->mode === 'secret') {
             file_put_contents($this->worktree.'/secret.txt', 'token = ghp_'.str_repeat('Ab3', 13)."\n");
+        } elseif ($this->mode === 'php') {
+            mkdir($this->worktree.'/src', 0700, true);
+            file_put_contents($this->worktree.'/src/Fixture.php', "<?php\nfinal class Fixture {}\n");
         } elseif (!in_array($this->mode, ['block', 'crash'], true)) {
             file_put_contents($this->worktree.'/coder.txt', $prompt."\n");
         }
@@ -145,13 +148,13 @@ final class FakeCoderRunner implements AgentRunner
     {
         $argv = $this->targetedCheckArgv($prompt);
         $report = dirname($argv[2]).'/targeted-results.json';
-        $commands = [['composer', 'test']];
+        $commands = [['composer', 'cs:check']];
         $payload = json_encode([
             'commands' => $commands,
             'check_definitions' => CheckContract::definitions((string) file_get_contents($this->worktree.'/composer.json')),
             'worktree' => $this->worktree,
             'checks' => [[
-                'argv' => ['composer', 'test'], 'exit' => 0, 'seconds' => 0.0, 'timed_out' => false,
+                'argv' => ['composer', 'cs:check'], 'exit' => 0, 'seconds' => 0.0, 'timed_out' => false,
             ]],
         ], JSON_THROW_ON_ERROR);
         file_put_contents($report, json_encode([
