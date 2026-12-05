@@ -906,7 +906,7 @@ final class WorkerTest extends TestCase
         $pid = $this->startWorker('php');
         $processes = $this->waitForCheckProcesses($stateFile);
         $this->processGroups[] = $processes['pgid'];
-        $identity = $this->store->job($id)['diagnostics']['process_groups']['full-0'] ?? null;
+        $identity = $this->store->job($id)['diagnostics']['process_groups']['full-1'] ?? null;
         self::assertSame($processes['pgid'], $identity['pgid'] ?? null);
         self::assertSame($this->store->job($id)['diagnostics']['run_id'] ?? null, $identity['run_id'] ?? null);
         foreach (['composer', 'check', 'descendant'] as $name) {
