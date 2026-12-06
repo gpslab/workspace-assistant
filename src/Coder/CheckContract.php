@@ -91,10 +91,19 @@ final class CheckContract
                     throw new \RuntimeException('A targeted '.$script.' accepts no arguments.');
                 }
             } elseif ($script === 'test') {
+                // Idempotent: the check broker re-validates commands already transformed here, which
+                // carry the inserted leading `--`. Strip it before validating and re-insert it below,
+                // so the second pass accepts the transformed form.
+                if (($arguments[0] ?? null) === '--') {
+                    $arguments = array_slice($arguments, 1);
+                }
                 foreach ($arguments as $argument) {
                     if (!is_string($argument) || preg_match('/^--(?:filter|testsuite)(?:=.+)?$/', $argument) !== 1) {
                         throw new \RuntimeException('A targeted composer test accepts only --filter or --testsuite options.');
                     }
+                }
+                if ($arguments !== []) {
+                    $command = [$command[0], $command[1], '--', ...$arguments];
                 }
             } else {
                 throw new \RuntimeException('A targeted check must invoke composer cs:check, stan, or test with optional test filters.');
@@ -132,7 +141,7 @@ final class CheckContract
         $commands = [['composer', 'cs:check'], ['composer', 'stan']];
         $filter = self::testFilter($phpFiles, $worktree);
         if ($filter !== null) {
-            $commands[] = ['composer', 'test', '--filter='.$filter];
+            $commands[] = ['composer', 'test', '--', '--filter='.$filter];
         }
 
         return $commands;

@@ -242,7 +242,7 @@ final class WorkerTest extends TestCase
         mkdir($this->repository.'/tests/Coder', 0700, true);
         file_put_contents($this->repository.'/tests/Coder/ProcessTest.php', "<?php\n");
         self::assertSame(
-            [['composer', 'cs:check'], ['composer', 'stan'], ['composer', 'test', '--filter=ProcessTest']],
+            [['composer', 'cs:check'], ['composer', 'stan'], ['composer', 'test', '--', '--filter=ProcessTest']],
             CheckContract::scopedFull(['src/Coder/Process.php'], $this->repository),
             'A code diff must run cs:check + stan + a diff-scoped composer test.',
         );
@@ -264,6 +264,27 @@ final class WorkerTest extends TestCase
             CheckContract::scopedFull(['composer.json'], $this->repository),
             'A non-doc change like composer.json must still run cs:check + stan.',
         );
+    }
+
+    public function testTargetedCommandsForwardATestFilterThroughTheSeparator(): void
+    {
+        self::assertSame(
+            [['composer', 'test', '--', '--filter=ProcessTest']],
+            CheckContract::targetedCommands([['composer', 'test', '--filter=ProcessTest']]),
+            'A targeted composer test filter must be forwarded to phpunit through the -- separator.',
+        );
+    }
+
+    public function testTargetedCommandsFilterForwardingIsIdempotent(): void
+    {
+        $once = CheckContract::targetedCommands([['composer', 'test', '--filter=ProcessTest']]);
+        self::assertSame($once, CheckContract::targetedCommands($once), 'Re-validating an already-transformed command must not change it.');
+    }
+
+    public function testTargetedCommandsRejectABareSeparatorOutsideTheLeadingPosition(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        CheckContract::targetedCommands([['composer', 'test', '--filter=ProcessTest', '--']]);
     }
 
     public function testTargetedChecksRunInsideEngineBeforeOneFinalFullSet(): void
