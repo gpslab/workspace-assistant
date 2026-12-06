@@ -1366,6 +1366,45 @@ final class WorkerTest extends TestCase
         self::assertStringContainsString('regression', $resetNew['prompt']);
     }
 
+    public function testResetForFixRunPreservesTheFirstRunAnswer(): void
+    {
+        $worker = $this->worker();
+        $reset = static function (Worker $worker, array $job, array $diagnostics): array {
+            return (new \ReflectionMethod(Worker::class, 'resetForFixRun'))->invoke($worker, $job, $diagnostics);
+        };
+
+        $job = ['id' => 1, 'issue_number' => 7, 'fix_run_base_generation' => 5, 'fix_run_evidence' => ['kind' => 'ci']];
+
+        // A new request captures the current run's answer as the immutable first-run summary.
+        $new = [
+            'answer' => 'Full original summary.',
+            'engine_complete' => true,
+            'local_commit' => ['head' => 'old-head'],
+            'local_result' => ['kind' => 'publication_request'],
+            'checks' => ['targeted' => [['argv' => ['composer', 'test'], 'exit' => 0]]],
+        ];
+        $resetNew = $reset($worker, $job, $new);
+        self::assertSame('Full original summary.', $resetNew['first_run_answer']);
+        self::assertSame('Full original summary.', $resetNew['answer'], 'The current answer is left for the fix run to overwrite.');
+
+        // A resumed activation of the same request keeps the already-captured summary even after a later
+        // run's scanty answer has replaced `answer`.
+        $resumed = [
+            'fix_run_reset' => 5,
+            'first_run_answer' => 'Full original summary.',
+            'answer' => 'Scanty fix.',
+            'engine_complete' => true,
+        ];
+        $resetResumed = $reset($worker, $job, $resumed);
+        self::assertSame('Full original summary.', $resetResumed['first_run_answer']);
+        self::assertSame('Scanty fix.', $resetResumed['answer']);
+
+        // An empty first-run answer is preserved too, so a fix run cannot replace the boilerplate body
+        // with its own scanty summary.
+        $resetEmpty = $reset($worker, $job, ['answer' => '', 'engine_complete' => true]);
+        self::assertSame('', $resetEmpty['first_run_answer']);
+    }
+
     public function testJobWithoutIssueNumberFailsInsteadOfLoopingForever(): void
     {
         // ``Store::enqueue`` still accepts a null issue number, so such a job can exist. It must reach a
