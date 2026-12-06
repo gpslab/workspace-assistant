@@ -104,7 +104,7 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertSame(Store::WAITING_CI_REVIEW, $job['state']);
         $body = (string) $this->transport->pullRequests['acme/repo#'.$job['pull_request_number']]['body'];
         self::assertStringContainsString('…[truncated]', $body);
-        self::assertLessThanOrEqual(65536 + strlen("\n\nCloses #7"), strlen($body));
+        self::assertLessThanOrEqual(65536, strlen($body));
         self::assertStringEndsWith("…[truncated]\n\nCloses #7", $body, 'The summary is capped alone, so the trailer is never truncated away.');
     }
 

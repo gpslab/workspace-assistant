@@ -34,9 +34,9 @@ final class ControllerDriver
 {
     private const string REFUSAL_RETRY_CEILING = 'retry ceiling exhausted';
 
-    /** Upper bound of the PR body, in bytes, before the truncation sentinel is appended. */
+    /** Upper bound of the whole PR body, in bytes (summary plus the `Closes #N` trailer). */
     private const int PR_BODY_MAX_BYTES = 65536;
-    /** Sentinel appended when a PR body is truncated to {@see self::PR_BODY_MAX_BYTES}. */
+    /** Sentinel appended when the summary is truncated to fit within {@see self::PR_BODY_MAX_BYTES}. */
     private const string PR_BODY_TRUNCATED = '…[truncated]';
 
     private float $lastPollAt = 0.0;
@@ -224,8 +224,11 @@ final class ControllerDriver
         } else {
             $summary = "Implements {$repository}#{$number}.";
         }
+        // Cap the summary to the ceiling that leaves room for the trailer, so the whole PR body stays
+        // at or under {@see self::PR_BODY_MAX_BYTES} and can never reach GitHub oversized.
+        $trailer = "\n\nCloses #{$number}";
 
-        return self::capBody(SecretScanner::shared()->mask($summary))."\n\nCloses #{$number}";
+        return self::capBody(SecretScanner::shared()->mask($summary), self::PR_BODY_MAX_BYTES - strlen($trailer)).$trailer;
     }
 
     /**
@@ -263,14 +266,17 @@ final class ControllerDriver
         return rtrim($stripped ?? $summary);
     }
 
-    /** Truncate an oversized body to a fixed byte ceiling so GitHub never receives an oversized body. */
-    private static function capBody(string $body): string
+    /**
+     * Truncate an oversized body to a fixed byte ceiling so GitHub never receives an oversized body. The
+     * caller reserves room for the trailing `Closes #N` trailer, so the whole PR body stays within the ceiling.
+     */
+    private static function capBody(string $body, int $maxBytes): string
     {
-        if (strlen($body) <= self::PR_BODY_MAX_BYTES) {
+        if (strlen($body) <= $maxBytes) {
             return $body;
         }
 
-        return mb_strcut($body, 0, self::PR_BODY_MAX_BYTES - strlen(self::PR_BODY_TRUNCATED)).self::PR_BODY_TRUNCATED;
+        return mb_strcut($body, 0, $maxBytes - strlen(self::PR_BODY_TRUNCATED)).self::PR_BODY_TRUNCATED;
     }
 
     /** @param array<string, mixed> $job */
