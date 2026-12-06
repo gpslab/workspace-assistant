@@ -103,8 +103,9 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertNotNull($job);
         self::assertSame(Store::WAITING_CI_REVIEW, $job['state']);
         $body = (string) $this->transport->pullRequests['acme/repo#'.$job['pull_request_number']]['body'];
-        self::assertLessThanOrEqual(65536, strlen($body));
-        self::assertStringEndsWith('…[truncated]', $body);
+        self::assertStringContainsString('…[truncated]', $body);
+        self::assertLessThanOrEqual(65536 + strlen("\n\nCloses #7"), strlen($body));
+        self::assertStringEndsWith("…[truncated]\n\nCloses #7", $body, 'The summary is capped alone, so the trailer is never truncated away.');
     }
 
     public function testSecretInAnswerIsMaskedBeforePublication(): void
@@ -130,6 +131,24 @@ final class ControllerDriverTest extends PublicationTestCase
         $body = (string) $this->transport->pullRequests['acme/repo#'.$job['pull_request_number']]['body'];
         self::assertSame("Implemented the fixture.\n\nCloses #7", $body);
         self::assertSame(1, substr_count($body, 'Closes #7'));
+    }
+
+    public function testEngineClosingKeywordsAndMentionsAreNeutralised(): void
+    {
+        $request = $this->job(extraDiagnostics: ['answer' => "Resolves #12 and fixes gpslab/other#45. @johndoe please review.\n"]);
+        self::assertSame(1, $this->driver()->poll());
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        $body = (string) $this->transport->pullRequests['acme/repo#'.$job['pull_request_number']]['body'];
+        self::assertStringNotContainsString('Resolves #12', $body);
+        self::assertStringNotContainsString('fixes gpslab/other#45', $body);
+        self::assertStringNotContainsString('@johndoe', $body);
+        self::assertStringContainsString("Resolves #\u{200B}12", $body);
+        self::assertStringContainsString("fixes gpslab/other#\u{200B}45", $body);
+        self::assertStringContainsString("@\u{200B}johndoe", $body);
+        self::assertSame(1, substr_count($body, 'Closes #7'));
+        self::assertStringEndsWith('Closes #7', $body);
     }
 
     public function testFixRunUsesTheFirstRunSummaryNotTheFixRunAnswer(): void

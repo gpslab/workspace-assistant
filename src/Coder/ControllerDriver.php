@@ -210,31 +210,55 @@ final class ControllerDriver
      *
      * The source is the FIRST run's engine summary (`first_run_answer`, preserved across fix runs so a
      * scanty fix-run answer cannot overwrite the full one), falling back to the current run's `answer`,
-     * then to the boilerplate. A trailing `Closes #N`/`Fixes #N` the engine may have written is stripped
-     * so the controller's single trailer is not duplicated; the result is masked against known secrets
-     * and capped to a fixed ceiling before it ever reaches GitHub.
+     * then to the boilerplate. The engine summary is untrusted: its closing keywords and @mentions are
+     * neutralised before the summary is masked and capped alone, and the controller's own single
+     * `Closes #N` trailer is appended last, so an oversized summary can never truncate it away.
      *
      * @param array<string, mixed> $job
      */
     private function prBody(array $job, string $repository, int $number): string
     {
         $summary = $job['diagnostics']['first_run_answer'] ?? $job['diagnostics']['answer'] ?? null;
-        if (!is_string($summary) || trim($summary) === '') {
+        if (is_string($summary) && trim($summary) !== '') {
+            $summary = self::neutralise(trim($summary));
+        } else {
             $summary = "Implements {$repository}#{$number}.";
         }
-        $summary = self::stripClosingTrailer($summary);
 
-        return self::capBody(SecretScanner::shared()->mask(trim($summary)."\n\nCloses #{$number}"));
+        return self::capBody(SecretScanner::shared()->mask($summary))."\n\nCloses #{$number}";
     }
 
     /**
-     * Remove a trailing issue-closing trailer (`Closes #N`/`Fixes #N`, any case, one or more) the engine
-     * may have appended to its summary, so the controller's own single `Closes #N` trailer is not duplicated.
+     * Neutralise the GitHub side effects an untrusted engine summary could otherwise trigger at merge.
+     *
+     * A closing keyword (`close`/`closes`/`closed`/`fix`/`fixes`/`fixed`/`resolve`/`resolves`/
+     * `resolved`, any case) followed by an issue reference (`#N` or `owner/repo#N`) closes that issue,
+     * and an `@username` mention notifies and can auto-assign a user. The trailing closing trailer is
+     * dropped (so the controller's own trailer is not duplicated) and every remaining issue reference
+     * and mention is broken with a zero-width space, which GitHub does not parse but a human does not see.
+     */
+    private static function neutralise(string $summary): string
+    {
+        $summary = self::stripClosingTrailer($summary);
+        // Break an `@mention`, but not the `@` inside an email address (`foo@bar.com`).
+        $summary = preg_replace('/(?<![\w])@(?=[A-Za-z0-9])/', "@\u{200B}", $summary) ?? $summary;
+        // Break every `#N` reference (also the `owner/repo#N` form) so no closing keyword can close it.
+        $summary = preg_replace('/#(?=\d)/', "#\u{200B}", $summary) ?? $summary;
+
+        return $summary;
+    }
+
+    /**
+     * Remove a trailing issue-closing trailer the engine may have appended — any closing keyword, any
+     * case, same-repo (`#N`) or cross-repo (`owner/repo#N`) — so the controller's own single `Closes #N`
+     * trailer is not duplicated.
      */
     private static function stripClosingTrailer(string $summary): string
     {
+        $keyword = '(?:close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)';
+        $reference = '(?:#\d+|[\w.-]+/[\w.-]+#\d+)';
         $summary = rtrim($summary);
-        $stripped = preg_replace('/(?:(?:\r?\n|^)[ \t]*(?:closes|fixes)\s*#?\s*\d+[ \t]*)+$/i', '', $summary);
+        $stripped = preg_replace('~(?:(?:\r?\n|^)[ \t]*'.$keyword.'[ \t]+'.$reference.'[ \t]*)+$~i', '', $summary);
 
         return rtrim($stripped ?? $summary);
     }

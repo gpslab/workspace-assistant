@@ -1387,17 +1387,17 @@ final class WorkerTest extends TestCase
         self::assertSame('Full original summary.', $resetNew['first_run_answer']);
         self::assertSame('Full original summary.', $resetNew['answer'], 'The current answer is left for the fix run to overwrite.');
 
-        // A resumed activation of the same request keeps the already-captured summary even after a later
-        // run's scanty answer has replaced `answer`.
-        $resumed = [
-            'fix_run_reset' => 5,
+        // A later fix run carries a stale reset generation, so the reset runs again, but it must not
+        // overwrite the already-captured summary with the current, scanty answer.
+        $second = [
+            'fix_run_reset' => 4,
             'first_run_answer' => 'Full original summary.',
             'answer' => 'Scanty fix.',
             'engine_complete' => true,
         ];
-        $resetResumed = $reset($worker, $job, $resumed);
-        self::assertSame('Full original summary.', $resetResumed['first_run_answer']);
-        self::assertSame('Scanty fix.', $resetResumed['answer']);
+        $resetSecond = $reset($worker, $job, $second);
+        self::assertSame('Full original summary.', $resetSecond['first_run_answer']);
+        self::assertSame('Scanty fix.', $resetSecond['answer']);
 
         // An empty first-run answer is preserved too, so a fix run cannot replace the boilerplate body
         // with its own scanty summary.
