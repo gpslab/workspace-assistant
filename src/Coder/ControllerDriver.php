@@ -12,6 +12,7 @@ use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationRefused;
 use GpsLab\WorkspaceAssistant\Coder\Review\ReviewController;
 use GpsLab\WorkspaceAssistant\Env;
 use GpsLab\WorkspaceAssistant\Log;
+use GpsLab\WorkspaceAssistant\SecretScanner;
 
 /**
  * Bounded standalone controller pass, driven by the Bot loop.
@@ -32,6 +33,11 @@ use GpsLab\WorkspaceAssistant\Log;
 final class ControllerDriver
 {
     private const string REFUSAL_RETRY_CEILING = 'retry ceiling exhausted';
+
+    /** Upper bound of the PR body, in bytes, before the truncation sentinel is appended. */
+    private const int PR_BODY_MAX_BYTES = 65536;
+    /** Sentinel appended when a PR body is truncated to {@see self::PR_BODY_MAX_BYTES}. */
+    private const string PR_BODY_TRUNCATED = '…[truncated]';
 
     private float $lastPollAt = 0.0;
     /** @var \Closure():int */
@@ -184,10 +190,11 @@ final class ControllerDriver
         if (!is_int($number)) {
             throw new \RuntimeException('A standalone controller publication requires an issue.');
         }
-        // The PR title comes from the current issue title; the body closes the issue.
+        // The PR title comes from the current issue title; the body carries the engine's change summary
+        // (masked and capped) and closes the issue.
         $issue = $this->clients->polling()->issue($repository, $number);
         $title = (string) ($issue['title'] ?? "Implement {$repository}#{$number}");
-        $body = "Implements {$repository}#{$number}.\n\nCloses #{$number}";
+        $body = $this->prBody($job, $repository, $number);
         try {
             $this->publication->publish($request, $title, $body);
             unset($this->publishFailures[$job['id']]);
@@ -196,6 +203,50 @@ final class ControllerDriver
 
             return;
         }
+    }
+
+    /**
+     * Build the draft PR body from the engine's change summary.
+     *
+     * The source is the FIRST run's engine summary (`first_run_answer`, preserved across fix runs so a
+     * scanty fix-run answer cannot overwrite the full one), falling back to the current run's `answer`,
+     * then to the boilerplate. A trailing `Closes #N`/`Fixes #N` the engine may have written is stripped
+     * so the controller's single trailer is not duplicated; the result is masked against known secrets
+     * and capped to a fixed ceiling before it ever reaches GitHub.
+     *
+     * @param array<string, mixed> $job
+     */
+    private function prBody(array $job, string $repository, int $number): string
+    {
+        $summary = $job['diagnostics']['first_run_answer'] ?? $job['diagnostics']['answer'] ?? null;
+        if (!is_string($summary) || trim($summary) === '') {
+            $summary = "Implements {$repository}#{$number}.";
+        }
+        $summary = self::stripClosingTrailer($summary);
+
+        return self::capBody(SecretScanner::shared()->mask(trim($summary)."\n\nCloses #{$number}"));
+    }
+
+    /**
+     * Remove a trailing issue-closing trailer (`Closes #N`/`Fixes #N`, any case, one or more) the engine
+     * may have appended to its summary, so the controller's own single `Closes #N` trailer is not duplicated.
+     */
+    private static function stripClosingTrailer(string $summary): string
+    {
+        $summary = rtrim($summary);
+        $stripped = preg_replace('/(?:(?:\r?\n|^)[ \t]*(?:closes|fixes)\s*#?\s*\d+[ \t]*)+$/i', '', $summary);
+
+        return rtrim($stripped ?? $summary);
+    }
+
+    /** Truncate an oversized body to a fixed byte ceiling so GitHub never receives an oversized body. */
+    private static function capBody(string $body): string
+    {
+        if (strlen($body) <= self::PR_BODY_MAX_BYTES) {
+            return $body;
+        }
+
+        return mb_strcut($body, 0, self::PR_BODY_MAX_BYTES - strlen(self::PR_BODY_TRUNCATED)).self::PR_BODY_TRUNCATED;
     }
 
     /** @param array<string, mixed> $job */
