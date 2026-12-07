@@ -409,7 +409,10 @@ cannot request changes on its own pull request); the human author may coincide w
 human author coincides with the reviewer, the review engine is not handed the reviewer token (see
 [manual Assistant review](#trusted-review-findings-fixes-and-bounded-rebuttals)), so a review run cannot
 act as the trusted intake author. A
-machine finding is accepted only from the configured cold reviewer (the reviewer service user). A manual
+machine finding is accepted from the cold reviewer `claude[bot]` (the `claude-review.yml` workflow
+posting machine findings) or the reviewer service user; the cold reviewer login is the public
+`ReviewTrust::COLD_REVIEWER` constant, cross-referenced from the epic flow's private
+`GhClient::COLD_REVIEWER`. A manual
 Assistant review is accepted only when published by the reviewer service user with the authenticated
 marker `Coder\Review\ReviewMarker` (`<!-- openronin:review run=<run-id> sha=<sha> -->`), validated
 against the actual reviewer login and bound to the actual review run id and reviewed SHA; a copied or
@@ -455,12 +458,19 @@ them.
 `ReviewController::poll()` is the trusted review loop. It reads the pull request's head and, once the
 pull request is no longer draft, reads every page of reviews (`repos/{owner}/{repo}/pulls/{n}/reviews`)
 and inline review comments (`repos/{owner}/{repo}/pulls/{n}/comments`) through the coder client. Only
-trusted authors — the configured cold reviewer (machine findings) or an explicitly allowlisted trusted
-human — are mapped into immutable `Finding`s; the human author, the coder and arbitrary humans are
-ignored, never rejected as an error. A top-level review body is a finding only when the review requests
-changes (`state = changes_requested`); an approval or a generic commented review carries no fix demand,
-and its specifics arrive through the inline review comments. The findings are persisted through
-`collect()`, which binds them to the collected head and marks older findings outdated. The active,
+trusted authors — the cold reviewer `claude[bot]`, the reviewer service user, or an explicitly
+allowlisted trusted human — are mapped into immutable `Finding`s; the human author, the coder and
+arbitrary humans are ignored, never rejected as an error. A top-level review body is a finding only
+when the review requests changes (`state = changes_requested`); an approval or a generic commented review
+carries no fix demand, and its specifics arrive through the inline review comments. Each trusted finding
+is then classified by its own severity wording at collection: a finding whose body carries a non-blocking
+marker (`should-fix`, `should fix`, `minor`, `nit`, `non-blocking`, `not a blocker`, `optional`,
+`nice to have`, and the Russian equivalents `некрупно`, `мелочь`, `не блокирующее`, `на усмотрение`) is
+skipped — not recorded and never fixed — while everything else (an explicit `must-fix` / `must fix` /
+`blocker`, or no marker at all) is blocking and drives a fix run, so the filter fails closed to blocking.
+Marker matching is case-insensitive and word-bounded: `nit` does not fire on "initialization". The
+findings are persisted through `collect()`, which binds them to the collected head and marks older
+findings outdated. The active,
 not-yet-processed findings of that head then drive a single bounded coder fix run
 (`Store::requestFixRun()` with `kind = finding` and the finding ids), exactly like the CI regression
 path; a processed-event key per finding (`review:finding:<job>:<head>:<id>`) survives restarts so a
