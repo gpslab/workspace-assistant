@@ -458,6 +458,12 @@ controller lease, so a controller-owned job cannot hold the single worker slot p
 `CODER_LEASE_SECONDS`. A configuration or startup-validation failure disables only this pass with a
 warning and leaves the rest of the Bot running.
 
+The coder identity also places a 👀 acknowledgement reaction on two surfaces: `reactToIssue` (intake)
+and `reactToReviewComment` (a reviewer's inline comment). The reaction is best-effort and
+fire-and-forget — a failure is logged as a warning and never fails intake or review, and it is not
+retried, so a transient failure loses that one 👀 permanently. It is placed only by `CODER_GITHUB_LOGIN`,
+never by the reviewer or the Bot's `gh` login.
+
 ### Standalone coder worker
 
 The coder worker is one explicitly invoked long-running command: `php bin/coder-worker.php <coder-env-file>`.

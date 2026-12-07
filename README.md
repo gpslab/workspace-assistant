@@ -381,6 +381,10 @@ ruleset, team or separate OS user. The minimal setup splits the knobs into three
   team), a separate coder OS user, resource limits, `CODER_BASE_BRANCH` (default `master`) and
   `CODER_STATE_DIR`.
 
+The coder also places a best-effort 👀 acknowledgement reaction on issues and reviewer inline comments
+(`reactToIssue` / `reactToReviewComment`); a reaction failure is logged and never fails intake or review,
+and it is not retried.
+
 **Restarting.** `/restart` (and `bin/ctl.sh restart`) restarts the Bot only. The coder worker
 (`bin/coder-worker.php`) runs as a separate unit, copied from the disabled-by-default
 `workspace-assistant-coder.service.dist` template. The worker process reads its settings once at
