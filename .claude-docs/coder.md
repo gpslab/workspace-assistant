@@ -182,14 +182,13 @@ probes. These probes establish current read access only; they do not claim
 to prove every future write permission. Read-only polling explicitly selects the coder client.
 
 `Coder\Github\IdentityRouter` also names a `REACT` action that, like every other coder write, always
-selects the coder client and can never select the reviewer. It backs the coder's 👀 acknowledgement on
-two surfaces: `reactToIssue` (intake) and `reactToReviewComment` (review — a reviewer's inline comment,
-never the `changes_requested` review object and never a plain issue comment). The reaction is always
-placed by the coder identity (`CODER_GITHUB_LOGIN`), never by the reviewer or the Bot's `gh` login. It
-is best-effort and fire-and-forget: a reaction failure is logged as a warning and never fails intake or
-review, and it is not retried, so a transient failure loses that one 👀 permanently. GitHub stores at
-most one `eyes` reaction per actor per item, so a repeated or raced post returns the existing reaction
-instead of duplicating or erroring; no dedup table is needed.
+selects the coder client and can never select the reviewer. It backs two coder-only reaction methods on
+the coder client: `reactToIssue`, which POSTs `content=eyes` to
+`repos/{owner}/{repo}/issues/{n}/reactions`, and `reactToReviewComment`, which POSTs `content=eyes` to
+`repos/{owner}/{repo}/pulls/comments/{id}/reactions`. The coder client is built in exactly one place —
+`CredentialProviders::coderClient()` — which `ControllerFactory::fromEnv()` reuses; it never builds the
+reviewer pair. Nothing here calls the two methods yet: their intake and review wiring, and the error
+handling around them, land in the follow-up tasks.
 
 Immediately before every push, pull-request operation, readiness change, label operation and coder
 comment, the controller rechecks the exact controller lease token and worker, cancellation state, stored and

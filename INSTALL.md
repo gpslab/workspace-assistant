@@ -458,11 +458,11 @@ controller lease, so a controller-owned job cannot hold the single worker slot p
 `CODER_LEASE_SECONDS`. A configuration or startup-validation failure disables only this pass with a
 warning and leaves the rest of the Bot running.
 
-The coder identity also places a 👀 acknowledgement reaction on two surfaces: `reactToIssue` (intake)
-and `reactToReviewComment` (a reviewer's inline comment). The reaction is best-effort and
-fire-and-forget — a failure is logged as a warning and never fails intake or review, and it is not
-retried, so a transient failure loses that one 👀 permanently. It is placed only by `CODER_GITHUB_LOGIN`,
-never by the reviewer or the Bot's `gh` login.
+The coder client exposes two `eyes` reaction methods, `reactToIssue` (an issue) and
+`reactToReviewComment` (an inline review comment), which POST `content=eyes` to the issue- and
+pull-request-comment reaction endpoints. The `REACT` action that selects them always routes to the coder
+client, never the reviewer, and the coder client is built in exactly one place —
+`CredentialProviders::coderClient()` — reused by `ControllerFactory::fromEnv()`.
 
 ### Standalone coder worker
 

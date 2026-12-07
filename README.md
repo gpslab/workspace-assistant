@@ -381,9 +381,8 @@ ruleset, team or separate OS user. The minimal setup splits the knobs into three
   team), a separate coder OS user, resource limits, `CODER_BASE_BRANCH` (default `master`) and
   `CODER_STATE_DIR`.
 
-The coder also places a best-effort 👀 acknowledgement reaction on issues and reviewer inline comments
-(`reactToIssue` / `reactToReviewComment`); a reaction failure is logged and never fails intake or review,
-and it is not retried.
+The coder client also exposes two `eyes` reaction methods — `reactToIssue` (an issue) and
+`reactToReviewComment` (an inline review comment) — routed to the coder identity only.
 
 **Restarting.** `/restart` (and `bin/ctl.sh restart`) restarts the Bot only. The coder worker
 (`bin/coder-worker.php`) runs as a separate unit, copied from the disabled-by-default
