@@ -15,6 +15,9 @@ interface GithubClient
     /** @return array<string, mixed> */
     public function issue(string $repository, int $number): array;
 
+    /** @return list<array<string, mixed>> */
+    public function issueEvents(string $repository, int $issueNumber): array;
+
     public function branchHead(string $repository, string $branch): ?string;
 
     /** @return array<string, mixed>|null */

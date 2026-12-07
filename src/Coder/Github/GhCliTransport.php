@@ -30,6 +30,7 @@ final readonly class GhCliTransport implements GithubTransport
             'self' => ['gh', 'api', 'user'],
             'probe' => ['gh', 'api', "repos/{$repo}"],
             'issue' => ['gh', 'api', "repos/{$repo}/issues/{$number}"],
+            'issue_events' => ['gh', 'api', '--paginate', '--slurp', "repos/{$repo}/issues/{$number}/events?per_page=100"],
             'branch' => ['gh', 'api', "repos/{$repo}/git/ref/heads/{$path}"],
             'find_pr' => ['gh', 'api', "repos/{$repo}/pulls?state=all&head=".rawurlencode(explode('/', $repo)[0].':'.$branch).'&per_page=100'],
             'pr' => ['gh', 'api', "repos/{$repo}/pulls/{$number}"],
@@ -98,7 +99,7 @@ final readonly class GhCliTransport implements GithubTransport
             throw new \RuntimeException('GitHub '.$action.' returned an invalid JSON response.');
         }
 
-        if (in_array($action, ['comments', 'reviews', 'review_comments', 'check_runs', 'workflow_runs', 'check_annotations'], true)) {
+        if (in_array($action, ['comments', 'reviews', 'review_comments', 'check_runs', 'workflow_runs', 'check_annotations', 'issue_events'], true)) {
             return $this->flattenPages($decoded, $action);
         }
 
