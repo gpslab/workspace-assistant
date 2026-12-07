@@ -280,26 +280,27 @@ final class StatusTest extends TestCase
         $rw = $this->rwStore($dir);
         $worker = $rw->registerWorker();
 
-        // The higher-id job completes first; the lower-id job finishes last, so ordering by id would
-        // put the wrong job first.
-        $first = $rw->enqueue('example/one', 'branch', 312);
+        // The lower-id job (enqueued first) completes last; the higher-id job completes first.
+        // Ordering by id would list the higher id first, so only ordering by completed_at desc puts
+        // the later-completing lower id first.
+        $lowId = $rw->enqueue('example/one', 'branch', 311);
         $lease = $rw->assign($worker, 3600, 1_700_000_000);
         self::assertNotNull($lease);
-        $rw->complete($first, $worker, $lease['lease_token'], null, 1_700_000_100);
+        $rw->complete($lowId, $worker, $lease['lease_token'], null, 1_700_001_100);
 
-        $last = $rw->enqueue('example/one', 'branch', 311);
+        $highId = $rw->enqueue('example/one', 'branch', 312);
         $lease = $rw->assign($worker, 3600, 1_700_000_000);
         self::assertNotNull($lease);
-        $rw->complete($last, $worker, $lease['lease_token'], null, 1_700_001_100);
+        $rw->complete($highId, $worker, $lease['lease_token'], null, 1_700_000_100);
         $rw->disconnect();
 
         $report = $this->report($dir);
 
-        $lastPos = strpos($report, '#'.$last.' ');
-        $firstPos = strpos($report, '#'.$first.' ');
-        self::assertIsInt($lastPos);
-        self::assertIsInt($firstPos);
-        self::assertLessThan($firstPos, $lastPos, $report);
+        $lowIdPos = strpos($report, '#'.$lowId.' ');
+        $highIdPos = strpos($report, '#'.$highId.' ');
+        self::assertIsInt($lowIdPos);
+        self::assertIsInt($highIdPos);
+        self::assertLessThan($highIdPos, $lowIdPos, $report);
     }
 
     public function testWorkerOwnedLivenessIsAliveThenStale(): void
