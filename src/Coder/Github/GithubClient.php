@@ -64,4 +64,10 @@ interface GithubClient
 
     /** @return array<string, mixed> */
     public function comment(string $repository, int $issueNumber, string $body): array;
+
+    /** @return array<string, mixed> */
+    public function reactToIssue(string $repository, int $number): array;
+
+    /** @return array<string, mixed> */
+    public function reactToReviewComment(string $repository, int $commentId): array;
 }
