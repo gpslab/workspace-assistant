@@ -25,7 +25,10 @@ use GpsLab\WorkspaceAssistant\Coder\Review\Finding;
  * explicit requeue() after reconciliation makes it assignable with a new lease generation. Recording a
  * local publication request establishes durable controller ownership — a distinct controller token and
  * expiry the worker never sees — and controller-owned jobs (awaiting_action holding a publication
- * request, and waiting_ci_review) are exempt from worker recovery, keeping their token stable.
+ * request, and waiting_ci_review) are exempt from worker recovery, keeping their token stable. That
+ * same boundary releases the worker slot (worker_id and the worker lease are cleared), so the worker
+ * is free to lease the next queued job while the controller drives the review/merge wait to its
+ * terminal state.
  */
 final class Store
 {
@@ -454,7 +457,9 @@ final class Store
      * durable `fix_run_requested` flag that makes a `running` job leasable. The worktree and session are
      * reused, so the worker whose slot the job already holds re-leases it first, and after a worker
      * crash the lease expires and any free worker takes the run over: the job's `worker_id` and the
-     * `coder_workers.active_job_id` slot move to the new worker.
+     * `coder_workers.active_job_id` slot move to the new worker. A fix run whose slot was released when
+     * the job became controller-owned (`worker_id IS NULL`) is likewise re-acquired by a free worker,
+     * which captures the slot itself.
      *
      * A live fix-run lease is never re-leased, so a second activation cannot kill a running engine. The
      * first activation right after `requestFixRun()` is told apart from a live lease by the lease
@@ -484,9 +489,10 @@ final class Store
 
         return $this->transaction(function (\PDO $pdo) use ($workerId, $leaseSeconds, $now): ?array {
             // Prefer this worker's own slot, then any expired fix-run lease left behind by a crashed
-            // worker. Lease expiry is the fence that makes a take-over safe. A live fix-run lease is
-            // never matched: the owning worker re-leases only while the request is still un-activated
-            // (its lease generation is unchanged) or once its lease has expired.
+            // worker, then a fix run whose slot was released when the job became controller-owned
+            // (`worker_id IS NULL`). Lease expiry is the fence that makes a take-over safe. A live
+            // fix-run lease is never matched: the owning worker re-leases only while the request is
+            // still un-activated (its lease generation is unchanged) or once its lease has expired.
             $stmt = $pdo->prepare(
                 <<<'SQL'
                 SELECT id, fix_run_head, fix_run_base_head, worker_id FROM coder_jobs
@@ -494,6 +500,7 @@ final class Store
                    AND cancellation_requested = 0
                    AND (
                        (worker_id = :worker AND (lease_token IS NULL OR lease_expires_at <= :now OR lease_generation = fix_run_base_generation))
+                       OR (worker_id IS NULL)
                        OR (worker_id <> :worker AND lease_expires_at IS NOT NULL AND lease_expires_at <= :now)
                    )
                  ORDER BY (worker_id = :worker) DESC, id LIMIT 1
@@ -521,8 +528,10 @@ final class Store
 
                 return null;
             }
-            // A take-over from a crashed worker needs a free slot on this worker.
-            if ($previousWorker !== null && $previousWorker !== $workerId && $this->freeWorker($pdo, $workerId) === null) {
+            // A take-over from a crashed worker needs a free slot on this worker; a released fix-run
+            // (worker_id IS NULL) likewise must win a free slot for itself, since the take-over branch
+            // below skips rows whose previous worker is null.
+            if ($previousWorker !== $workerId && $this->freeWorker($pdo, $workerId) === null) {
                 return null;
             }
             $token = bin2hex(random_bytes(16));
@@ -545,6 +554,8 @@ final class Store
             if ($previousWorker !== null && $previousWorker !== $workerId) {
                 $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE id = :worker AND active_job_id = :job')
                     ->execute(['now' => $now, 'worker' => $previousWorker, 'job' => $jobId]);
+            }
+            if ($previousWorker !== $workerId) {
                 $pdo->prepare('UPDATE coder_workers SET active_job_id = :job, updated_at = :now WHERE id = :worker AND active_job_id IS NULL')
                     ->execute(['now' => $now, 'job' => $jobId, 'worker' => $workerId]);
             }
@@ -663,6 +674,11 @@ final class Store
      * Entering `awaiting_action` with a recorded local publication request also establishes durable
      * controller ownership: a fresh controller token and expiry, distinct from the worker lease. The
      * worker never receives that token.
+     *
+     * The same establish boundary releases the worker slot: `worker_id`, the worker lease and its
+     * timestamps are cleared and the worker's `active_job_id` is dropped, so the worker becomes free to
+     * lease the next queued job while the controller keeps driving publication, CI, review and the
+     * terminal transition through the preserved controller identity.
      */
     public function transition(int $jobId, string $state, int $workerId, string $leaseToken, ?int $now = null, int $controllerLeaseSeconds = 300): bool
     {
@@ -687,9 +703,14 @@ final class Store
                 <<<'SQL'
                 UPDATE coder_jobs
                    SET state = :state, updated_at = :now,
-                       controller_worker_id = CASE WHEN :establish THEN worker_id ELSE controller_worker_id END,
+                       controller_worker_id = CASE WHEN :establish THEN :worker ELSE controller_worker_id END,
                        controller_lease_token = CASE WHEN :establish THEN :controller_token ELSE controller_lease_token END,
                        controller_lease_expires_at = CASE WHEN :establish THEN :controller_expires ELSE controller_lease_expires_at END,
+                       worker_id = CASE WHEN :establish THEN NULL ELSE worker_id END,
+                       lease_token = CASE WHEN :establish THEN NULL ELSE lease_token END,
+                       leased_at = CASE WHEN :establish THEN NULL ELSE leased_at END,
+                       heartbeat_at = CASE WHEN :establish THEN NULL ELSE heartbeat_at END,
+                       lease_expires_at = CASE WHEN :establish THEN NULL ELSE lease_expires_at END,
                        fix_run_requested = CASE WHEN :establish THEN 0 ELSE fix_run_requested END,
                        fix_run_head = CASE WHEN :establish THEN NULL ELSE fix_run_head END,
                        fix_run_base_head = CASE WHEN :establish THEN NULL ELSE fix_run_base_head END,
@@ -706,8 +727,17 @@ final class Store
                 'controller_token' => $controllerToken,
                 'controller_expires' => $controllerExpires,
             ]);
+            if ($stmt->rowCount() !== 1) {
+                return false;
+            }
+            if ($establish) {
+                // The worker slot is released by the job id, never by re-reading `worker_id` (already
+                // NULL after the UPDATE above), so a released job and its freed slot stay consistent.
+                $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE active_job_id = :job')
+                    ->execute(['now' => $now, 'job' => $jobId]);
+            }
 
-            return $stmt->rowCount() === 1;
+            return true;
         });
     }
 

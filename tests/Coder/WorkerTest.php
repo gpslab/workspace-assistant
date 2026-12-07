@@ -1067,9 +1067,9 @@ final class WorkerTest extends TestCase
 
         $job = $this->store->job($id);
         self::assertSame(Store::WAITING_CI_REVIEW, $job['state'] ?? null, 'A published job must not be requeued.');
-        self::assertSame($workerId, $job['worker_id'] ?? null);
+        self::assertNull($job['worker_id'] ?? null, 'A published job releases its worker slot.');
         self::assertSame($controller['token'], $this->store->controllerLease($id, $workerId)['token'] ?? null, 'The controller token stays stable.');
-        self::assertSame($id, $this->store->worker($workerId)['active_job_id'] ?? null, 'The controller-owned job keeps its worker slot.');
+        self::assertNull($this->store->worker($workerId)['active_job_id'] ?? null, 'The worker slot is released once the job is controller-owned.');
 
         // After the controller driver renews its lease, CI polling still advances the published PR.
         self::assertTrue($this->store->renewControllerLease($id, $workerId, $controller['token'], 300, $advanced));

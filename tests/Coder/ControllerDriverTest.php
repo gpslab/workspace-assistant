@@ -87,6 +87,27 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertSame("Refactored the controller pass.\n\nCloses #7", (string) $pr['body']);
     }
 
+    public function testReleasedJobIsPublishedThroughTheControllerWorkerId(): void
+    {
+        $request = $this->job();
+        $released = $this->store->job($request->jobId);
+        self::assertNotNull($released);
+        self::assertNull($released['worker_id'], 'A controller-owned job holds no worker slot.');
+        self::assertSame(1, $released['controller_worker_id']);
+
+        // The freed worker leases a second queued job; the controller must still resolve the first
+        // job's identity through controller_worker_id (not its now-null worker_id) to publish it.
+        $this->store->enqueue('acme/repo', 'coder/job-2', 8, diagnostics: ['prompt' => 'Second'], now: 104);
+        self::assertNotNull($this->store->assign(1, 300, 104));
+
+        self::assertSame(1, $this->driver()->poll());
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state'], 'The controller publishes a released job through its controller identity.');
+        self::assertIsInt($job['pull_request_number']);
+    }
+
     public function testKeepsTheBoilerplateWhenThereIsNoAnswer(): void
     {
         $request = $this->job();

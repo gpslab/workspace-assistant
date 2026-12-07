@@ -169,7 +169,7 @@ final class LifecycleControllerTest extends PublicationTestCase
         self::assertNotNull($pending);
         self::assertNotNull($leasedWorker);
         self::assertSame(Store::WAITING_CI_REVIEW, $pending['state']);
-        self::assertSame($request->jobId, $leasedWorker['active_job_id']);
+        self::assertNull($leasedWorker['active_job_id'], 'The worker slot is released once the job is controller-owned.');
 
         self::assertSame(Store::CANCELLED, $lifecycle->cancel($request));
         $removals = array_filter($this->transport->writes('remove_label'), static fn (array $call): bool => $call['parameters']['label'] === PublicationController::IN_PROGRESS);

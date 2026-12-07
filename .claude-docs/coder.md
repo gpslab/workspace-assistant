@@ -45,7 +45,13 @@ protection / ruleset / team); a separate coder OS user; resource limits (`CODER_
 `workspace-assistant-coder.service.dist` template. The worker process reads its settings once at
 startup, so restart it to pick up new code or a change to `coder.env` (or the unit's `Environment=`).
 The secret-guard and pre-push hooks re-read `coder.env` on every engine run, so `SECRET_ENV_FILES`
-and `SECRET_SCAN_EXCLUDE` take effect without a restart.
+and `SECRET_SCAN_EXCLUDE` take effect without a restart. Because the controller pass (`ControllerDriver`)
+runs in the Bot while the worker-slot release runs in `Store::transition()` inside the worker, an
+upgrade must restart both processes with the Bot first (or together with the worker): an older Bot
+still reads the worker slot (`worker_id`) and, once the new worker has released it to `NULL`, resolves
+the controller lease against id `0`, so the publish gate fails and the job is refused after the retry
+ceiling. The new Bot reads `controller_worker_id` and is safe against an older worker that still holds
+the slot.
 
 GitHub gotchas, relevant only to the optional hardening above:
 
@@ -140,7 +146,11 @@ a fresh controller token and expiry, distinct from the worker lease, that the wo
 The controller reads its own token through a dedicated storage path; the general `job()`/`jobs()` read
 model never exposes it. Worker recovery never releases or requeues a controller-owned job —
 `waiting_ci_review` and `awaiting_action` holding a local publication request keep their controller
-token and worker slot, so the token does not rotate. The controller can renew its lease, and after
+token, so the token does not rotate. The same establish boundary releases the worker slot: `worker_id`
+and the worker lease are cleared and the worker's `active_job_id` is dropped, so the worker is free to
+lease the next queued job while the controller drives publication, CI, review and the terminal
+transition through the preserved controller identity. A released job has `worker_id = NULL` and
+`lease_expires_at = NULL`, so worker recovery cannot pick it up. The controller can renew its lease, and after
 expiry reclaim it; only the controller can do so, never worker recovery. Renewing the controller
 lease is the responsibility of the controller driver, which calls `Store::renewControllerLease()`
 before a gated write once the lease has expired; the publication controller reads the token but does
@@ -359,10 +369,11 @@ is executable by the worker. `Store::requestFixRun()` records the request in one
 durable `fix_run_requested` flag (no new job state), the target head (`fix_run_head`), the head the job
 had when the run was requested (`fix_run_base_head`), the lease generation the job had then
 (`fix_run_base_generation`) and the immutable evidence ids (the CI event key or the finding ids), and
-moves the job to `running`. The worker whose slot the job already holds re-leases it through
-`Store::assignFixRun()`, which issues a fresh lease generation and moves it to `starting`; after a crash
-the lease expires and any free worker takes the run over, moving the worker slot with it. A live fix-run
-lease is never re-leased, so a second activation cannot kill a running engine: the first activation is
+moves the job to `running`. The job's worker slot was released when it became controller-owned
+(`worker_id IS NULL`), so a free worker re-acquires it through `Store::assignFixRun()`, which calls
+`freeWorker()`, captures the worker slot itself, issues a fresh lease generation and moves it to
+`starting`; after a crash the lease expires and any free worker takes the run over, moving the worker
+slot with it. A live fix-run lease is never re-leased, so a second activation cannot kill a running engine: the first activation is
 told apart from a live lease by `fix_run_base_generation` — while `lease_generation` still equals that
 value no fix-run lease has been issued, and afterwards only an expired lease (`lease_expires_at <= now`)
 permits re-lease. Worker recovery never reconciles a `fix_run_requested` job, so a crash resumes the fix

@@ -112,6 +112,30 @@ abstract class PublicationTestCase extends TestCase
         return new PublicationRequest($id, 'run-1', $branch, $worktree, $head, 'session-1', 1, $lease['lease_token'], 1);
     }
 
+    /**
+     * Move a released (controller-owned) job's stored head to `$head`, the way a worker would after a
+     * fix run commits a new head: request a fix run, re-acquire the released slot, then update the
+     * context. The controller identity is preserved, so controller-side operations keep working.
+     */
+    protected function reacquireAndSetHead(PublicationRequest $request, string $head): void
+    {
+        $token = $this->store->controllerLease($request->jobId, $request->workerId)['token']
+            ?? throw new \RuntimeException('The coder job is not owned by the controller.');
+        self::assertTrue($this->store->transitionToWaitingCiReview($request->jobId, $request->workerId, $token, $this->now));
+        $diagnostics = $this->store->job($request->jobId)['diagnostics'] ?? [];
+        $diagnostics['ci'] = ['classification' => 'regression', 'head' => $head];
+        self::assertTrue($this->store->requestFixRun(
+            $request->jobId, $request->workerId, $token, $request->head,
+            ['kind' => 'ci', 'event_key' => 'ci:test:'.$request->jobId.':'.$request->head.':'.$this->now],
+            $diagnostics, null, $this->now,
+        ));
+        $lease = $this->store->assignFixRun($request->workerId, 300, $this->now);
+        self::assertNotNull($lease, 'The released job must be re-acquired by its worker.');
+        self::assertTrue($this->store->updateContext(
+            $request->jobId, $request->workerId, $lease['lease_token'], $head, null, null, null, null, null, now: $this->now, branch: $request->branch,
+        ));
+    }
+
     /** @param list<string> $args */
     protected function git(string $cwd, array $args): string
     {

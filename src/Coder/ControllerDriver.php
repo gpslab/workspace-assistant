@@ -25,11 +25,19 @@ use GpsLab\WorkspaceAssistant\SecretScanner;
  * GitHub calls block it; leftover work resumes on the next pass through the existing idempotency keys.
  *
  * Before every gated write the driver reclaims or extends the controller lease through
- * {@see Store::renewControllerLease()}, so a controller-owned job cannot hold the single worker slot
- * past `CODER_LEASE_SECONDS`. One job's failure is isolated and logged; a deterministic publication
- * refusal terminates the job immediately, a transient publish failure is bounded by a consecutive
- * retry ceiling, and a polling failure on an already-published job is only logged and retried on the
- * next pass.
+ * {@see Store::renewControllerLease()}. A controller-owned job no longer holds the worker slot: the
+ * slot is released when the publication request is recorded, so the controller lease only guards the
+ * publication/CI/review flow itself, never the worker capacity. One job's failure is isolated and
+ * logged; a deterministic publication refusal terminates the job immediately, a transient publish
+ * failure is bounded by a consecutive retry ceiling, and a polling failure on an already-published job
+ * is only logged and retried on the next pass.
+ *
+ * Deploy note: this pass runs in `bin/bot.php` while the slot release runs in the coder worker
+ * (`bin/coder-worker.php`), so an upgrade must restart both processes with the bot first (or together
+ * with the worker). An older bot still reads the worker slot (`worker_id`) and, once the new worker
+ * has released it to `NULL`, resolves the controller lease against id `0`: the publish gate fails and
+ * the job is refused after the retry ceiling. The new bot reads `controller_worker_id`, so it is safe
+ * against an older worker that still holds the slot.
  */
 final class ControllerDriver
 {
@@ -376,7 +384,7 @@ final class ControllerDriver
             (string) $job['worktree'],
             (string) $job['current_head'],
             (string) $job['session_id'],
-            (int) $job['worker_id'],
+            (int) $job['controller_worker_id'],
             '', // The worker lease token is never handed to the controller; it uses its own token.
             (int) ($local['lease_generation'] ?? 0),
         );
