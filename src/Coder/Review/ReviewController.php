@@ -9,6 +9,7 @@ use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 use GpsLab\WorkspaceAssistant\Coder\PublicationRequest;
 use GpsLab\WorkspaceAssistant\Coder\Store;
+use GpsLab\WorkspaceAssistant\Log;
 
 /**
  * Trusted review feedback for one standalone coder pull request.
@@ -29,7 +30,11 @@ final readonly class ReviewController
     /** @var \Closure():int */
     private \Closure $clock;
 
-    /** @param \Closure():int|null $clock */
+    /** @var \Closure(string):void */
+    private \Closure $logger;
+
+    /** @param \Closure():int|null $clock
+     *  @param \Closure(string):void|null $logger */
     public function __construct(
         private Store $store,
         private IdentityRouter $clients,
@@ -37,8 +42,12 @@ final readonly class ReviewController
         private ReviewTrust $trust,
         private Config $config,
         ?\Closure $clock = null,
+        ?\Closure $logger = null,
     ) {
         $this->clock = $clock ?? time(...);
+        $this->logger = $logger ?? static function (string $message): void {
+            Log::line($message);
+        };
     }
 
     /**
@@ -195,15 +204,16 @@ final readonly class ReviewController
     private function requestFixes(PublicationRequest $request, string $repository, string $head): ?string
     {
         $processed = array_fill_keys($this->store->processedEventKeys($request->jobId), true);
-        $ids = [];
+        $findings = [];
         foreach ($this->store->activeFindings($request->jobId, $head) as $finding) {
             if (!isset($processed[self::eventKey($request, $head, $finding->id)])) {
-                $ids[] = $finding->id;
+                $findings[] = $finding;
             }
         }
-        if ($ids === []) {
+        if ($findings === []) {
             return null;
         }
+        $ids = array_map(static fn (Finding $finding): string => $finding->id, $findings);
         // Request first: when the row does not change (lease mismatch or cancellation) the findings
         // must not be consumed, so a later poll on this head can still start the fix run.
         if (!$this->store->requestFixRun(
@@ -221,8 +231,24 @@ final readonly class ReviewController
         foreach ($ids as $id) {
             $this->store->recordProcessedEvent($repository, self::eventKey($request, $head, $id), $request->jobId, ($this->clock)());
         }
+        // Acknowledge each accepted inline review comment only after the fix run really started.
+        foreach ($findings as $finding) {
+            if ($finding->sourceType === Finding::SOURCE_REVIEW_COMMENT) {
+                $this->reactToFinding($repository, $finding);
+            }
+        }
 
         return Store::RUNNING;
+    }
+
+    /** Best-effort 👀 on one accepted inline review comment; a failure is logged, never thrown. */
+    private function reactToFinding(string $repository, Finding $finding): void
+    {
+        try {
+            $this->clients->forAction(IdentityRouter::REACT)->reactToReviewComment($repository, (int) $finding->sourceId);
+        } catch (\Throwable $e) {
+            ($this->logger)("warning: coder review could not react 👀 on the inline review comment '{$finding->id}': ".$e->getMessage());
+        }
     }
 
     /** The controller's own lease token, read directly from storage; the worker never receives it. */
