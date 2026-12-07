@@ -61,9 +61,7 @@ final class ReviewControllerTest extends PublicationTestCase
         $this->git($request->worktree, ['add', '-A']);
         $this->git($request->worktree, ['commit', '-q', '-m', 'Second change']);
         $head = $this->git($request->worktree, ['rev-parse', 'HEAD']);
-        self::assertTrue($this->store->updateContext(
-            $request->jobId, $request->workerId, $request->leaseToken, $head, null, null, null, null, null, now: $this->now, branch: $request->branch,
-        ));
+        $this->reacquireAndSetHead($request, $head);
 
         return new PublicationRequest(
             $request->jobId, $request->runId, $request->branch, $request->worktree, $head,

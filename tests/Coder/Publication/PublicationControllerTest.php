@@ -176,9 +176,7 @@ final class PublicationControllerTest extends PublicationTestCase
     public function testStaleStoredHeadRejectsAllWrites(): void
     {
         $request = $this->job();
-        self::assertTrue($this->store->updateContext(
-            $request->jobId, 1, $request->leaseToken, currentHead: str_repeat('a', 40), now: 104,
-        ));
+        $this->reacquireAndSetHead($request, str_repeat('a', 40));
 
         $this->expectException(\RuntimeException::class);
         try {
