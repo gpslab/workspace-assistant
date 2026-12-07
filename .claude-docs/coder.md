@@ -538,10 +538,13 @@ older than the retention period, so required recent diagnostics are preserved.
 ## Read-only status report
 
 `Coder\Status` and the `bin/coder-status.php` CLI are the read-only surface over the durable coder
-store. `Store::readOnly()` opens `coder.sqlite` with `SQLITE_OPEN_READONLY` and skips
-`mkdir`/`chmod`/WAL/`migrate`, so a status peek never creates a missing store and never applies a
-pending migration. An absent store reports `no coder state`; an unreadable one (permission, locked or
-not-a-database) reports `coder state unreadable: <reason>` and exits non-zero. The report shows
+store. `Store::readOnly()` opens `coder.sqlite` through a read-only URI and skips `mkdir`/`chmod`/
+WAL/`migrate`, so a status peek never creates a missing store and never applies a pending migration.
+It also leaves no `-wal`/`-shm` side file behind and never changes ownership or permissions: when no
+`-wal` exists the main database is fully checkpointed and is opened with `immutable=1`, and when a
+`-wal` does exist it is opened `mode=ro` so its committed transactions remain visible. An absent store
+reports `no coder state`; an unreadable one (permission, locked or not-a-database) reports
+`coder state unreadable: <reason>` and exits non-zero. The report shows
 workers (each `active_job_id`, or `idle`), per non-terminal job the repository, issue/PR number,
 `state`, `progress`, `diagnostics.phase`, `diagnostics.engine_pid`/`pgid`, the shortened `current_head`,
 `last_error` and a liveness verdict keyed on `controller_worker_id IS NOT NULL` (worker lease for
