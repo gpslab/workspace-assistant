@@ -55,6 +55,13 @@ final class NamedGithubClient implements GithubClient
         return $issue;
     }
 
+    public function issueEvents(string $repository, int $issueNumber): array
+    {
+        $response = $this->call('issue_events', $repository, ['number' => $issueNumber]);
+
+        return array_values(array_filter($response, is_array(...)));
+    }
+
     public function branchHead(string $repository, string $branch): ?string
     {
         $response = $this->call('branch', $repository, ['branch' => $branch]);

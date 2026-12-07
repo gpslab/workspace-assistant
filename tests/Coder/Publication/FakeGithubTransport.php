@@ -14,6 +14,8 @@ final class FakeGithubTransport implements GithubTransport
     public array $actors = [];
     /** @var array<string, array<string, mixed>> */
     public array $issues = [];
+    /** @var array<string, list<array<string, mixed>>> repository#issue => issue events */
+    public array $issueEvents = [];
     /** @var array<string, string> repository:branch => SHA */
     public array $branches = [];
     /** @var array<string, array<string, mixed>> */
@@ -98,6 +100,8 @@ final class FakeGithubTransport implements GithubTransport
                 return ['full_name' => $repository];
             case 'issue':
                 return $this->issues[$issueKey] ?? throw new \RuntimeException('Issue not found.');
+            case 'issue_events':
+                return $this->issueEvents[$issueKey] ?? [];
             case 'branch':
                 $sha = $this->branches[$repository.':'.$branch] ?? null;
 
@@ -211,7 +215,7 @@ final class FakeGithubTransport implements GithubTransport
     /** @return list<array{actor:string,action:string,repository:string,parameters:array<string, mixed>,push:bool}> */
     public function writes(?string $action = null): array
     {
-        $reads = ['self', 'probe', 'issue', 'branch', 'find_pr', 'pr', 'comments', 'reviews', 'review_comments', 'check_runs', 'workflow_runs', 'workflow_run', 'check_annotations'];
+        $reads = ['self', 'probe', 'issue', 'issue_events', 'branch', 'find_pr', 'pr', 'comments', 'reviews', 'review_comments', 'check_runs', 'workflow_runs', 'workflow_run', 'check_annotations'];
 
         return array_values(array_filter($this->calls, static fn (array $call): bool => !in_array($call['action'], $reads, true) && ($action === null || $call['action'] === $action)));
     }

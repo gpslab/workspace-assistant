@@ -11,8 +11,8 @@ use GpsLab\WorkspaceAssistant\Coder\Process;
 /** argv-only gh/git transport. Identity is supplied to each child, never through putenv(). */
 final readonly class GhCliTransport implements GithubTransport
 {
-    /** The CI actions whose HTTP refusals carry a typed {@see GithubHttpException}. */
-    private const array CI_ACTIONS = ['check_runs', 'workflow_runs', 'workflow_run', 'check_annotations', 'rerun_failed_jobs'];
+    /** Actions whose HTTP refusals carry a typed {@see GithubHttpException}. */
+    private const array TYPED_HTTP_ACTIONS = ['check_runs', 'workflow_runs', 'workflow_run', 'check_annotations', 'rerun_failed_jobs', 'issue', 'issue_events', 'remove_label'];
 
     public function __construct(private string $workingDirectory = '.')
     {
@@ -30,6 +30,7 @@ final readonly class GhCliTransport implements GithubTransport
             'self' => ['gh', 'api', 'user'],
             'probe' => ['gh', 'api', "repos/{$repo}"],
             'issue' => ['gh', 'api', "repos/{$repo}/issues/{$number}"],
+            'issue_events' => ['gh', 'api', '--paginate', '--slurp', "repos/{$repo}/issues/{$number}/events?per_page=100"],
             'branch' => ['gh', 'api', "repos/{$repo}/git/ref/heads/{$path}"],
             'find_pr' => ['gh', 'api', "repos/{$repo}/pulls?state=all&head=".rawurlencode(explode('/', $repo)[0].':'.$branch).'&per_page=100'],
             'pr' => ['gh', 'api', "repos/{$repo}/pulls/{$number}"],
@@ -80,9 +81,9 @@ final readonly class GhCliTransport implements GithubTransport
             if (in_array($action, ['branch', 'pr'], true) && str_contains($combined, 'HTTP 404')) {
                 return [];
             }
-            if (in_array($action, self::CI_ACTIONS, true)) {
-                // Only the CI reads/writes carry a typed HTTP refusal; match the status on stderr
-                // only, so an unrelated stdout token never turns a generic failure into a 403.
+            if (in_array($action, self::TYPED_HTTP_ACTIONS, true)) {
+                // A typed HTTP refusal is matched on stderr only, so an unrelated stdout token never
+                // turns a generic failure into a 403. Label reconciliation classifies the status.
                 $status = self::httpStatus($result['stderr']);
                 if ($status !== null) {
                     throw new GithubHttpException($status, self::endpoint($action, $repository, $parameters), self::runId($parameters), 'GitHub '.$action.' failed with HTTP '.$status.'.');
@@ -98,7 +99,7 @@ final readonly class GhCliTransport implements GithubTransport
             throw new \RuntimeException('GitHub '.$action.' returned an invalid JSON response.');
         }
 
-        if (in_array($action, ['comments', 'reviews', 'review_comments', 'check_runs', 'workflow_runs', 'check_annotations'], true)) {
+        if (in_array($action, ['comments', 'reviews', 'review_comments', 'check_runs', 'workflow_runs', 'check_annotations', 'issue_events'], true)) {
             return $this->flattenPages($decoded, $action);
         }
 
@@ -170,6 +171,9 @@ final readonly class GhCliTransport implements GithubTransport
             'workflow_run' => "repos/{$repo}/actions/runs/".(int) ($parameters['run_id'] ?? 0),
             'check_annotations' => "repos/{$repo}/check-runs/".(int) ($parameters['check_run_id'] ?? 0).'/annotations',
             'rerun_failed_jobs' => "repos/{$repo}/actions/runs/".(int) ($parameters['run_id'] ?? 0).'/rerun-failed-jobs',
+            'issue' => "repos/{$repo}/issues/".(int) ($parameters['number'] ?? 0),
+            'issue_events' => "repos/{$repo}/issues/".(int) ($parameters['number'] ?? 0).'/events',
+            'remove_label' => "repos/{$repo}/issues/".(int) ($parameters['number'] ?? 0).'/labels/'.rawurlencode((string) ($parameters['label'] ?? '')),
             default => $action,
         };
     }

@@ -222,6 +222,9 @@ final class Store
             ALTER TABLE coder_jobs ADD COLUMN fix_run_evidence TEXT NOT NULL DEFAULT '{}';
             ALTER TABLE coder_jobs ADD COLUMN fix_run_base_generation INTEGER NOT NULL DEFAULT 0;
             SQL,
+        11 => <<<'SQL'
+            ALTER TABLE coder_jobs ADD COLUMN do_it_label_resolved_at INTEGER;
+            SQL,
     ];
 
     private ?\PDO $pdo = null;
@@ -1009,6 +1012,23 @@ final class Store
             'now' => $now,
             'job' => $jobId,
         ]);
+
+        return $stmt->rowCount() === 1;
+    }
+
+    /**
+     * Mark a terminal job's `openronin:do-it` label reconciliation as complete, exactly once. The
+     * marker is the durable once-per-job idempotency boundary: a repeated controller pass, or a crash
+     * after the label was removed, never removes the label again.
+     */
+    public function markDoItLabelResolved(int $jobId, ?int $now = null): bool
+    {
+        $now ??= time();
+        $stmt = $this->connection()->prepare(
+            "UPDATE coder_jobs SET do_it_label_resolved_at = :now, updated_at = :now
+             WHERE id = :job AND do_it_label_resolved_at IS NULL AND state IN ('failed', 'cancelled')"
+        );
+        $stmt->execute(['now' => $now, 'job' => $jobId]);
 
         return $stmt->rowCount() === 1;
     }
@@ -1819,7 +1839,7 @@ final class Store
      */
     private static function jobRow(array $row): array
     {
-        foreach (['id', 'issue_number', 'pull_request_number', 'worker_id', 'controller_worker_id', 'leased_at', 'heartbeat_at', 'lease_expires_at', 'controller_lease_expires_at', 'cancellation_requested_at', 'cancelled_at', 'completed_at', 'cursor_closed_at', 'cleanup_scheduled_at', 'cleanup_completed_at'] as $key) {
+        foreach (['id', 'issue_number', 'pull_request_number', 'worker_id', 'controller_worker_id', 'leased_at', 'heartbeat_at', 'lease_expires_at', 'controller_lease_expires_at', 'cancellation_requested_at', 'cancelled_at', 'completed_at', 'cursor_closed_at', 'cleanup_scheduled_at', 'cleanup_completed_at', 'do_it_label_resolved_at'] as $key) {
             $row[$key] = $row[$key] === null ? null : (int) $row[$key];
         }
         foreach (['lease_generation', 'retry_count', 'dispute_count', 'created_at', 'updated_at', 'fix_run_base_generation'] as $key) {
