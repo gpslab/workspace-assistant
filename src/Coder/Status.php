@@ -200,7 +200,8 @@ final class Status
                 $terminal[] = $job;
             }
         }
-        $terminal = array_slice(array_reverse($terminal), 0, self::TERMINAL_LIMIT);
+        usort($terminal, static fn (array $a, array $b): int => self::completionTime($b) <=> self::completionTime($a));
+        $terminal = array_slice($terminal, 0, self::TERMINAL_LIMIT);
 
         $lines = ['Recent terminal jobs:'];
         if ($terminal === []) {
@@ -238,6 +239,24 @@ final class Status
         }
 
         return $line;
+    }
+
+    /**
+     * The ordering key of a terminal job: `completed_at` when set, falling back to `updated_at` and
+     * then the job id. Ordering by id alone would drop a long-running low-id job that finished last.
+     *
+     * @param array<string, mixed> $job
+     */
+    private static function completionTime(array $job): int
+    {
+        foreach (['completed_at', 'updated_at', 'id'] as $key) {
+            $value = $job[$key] ?? null;
+            if (is_int($value)) {
+                return $value;
+            }
+        }
+
+        return 0;
     }
 
     private static function duration(int $seconds): string
