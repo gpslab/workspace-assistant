@@ -535,6 +535,25 @@ and controller-cancelled jobs. `Store::scheduleCleanup()` accepts the three term
 one without touching the job's diagnostics. `removeExpiredDiagnostics()` removes only run directories
 older than the retention period, so required recent diagnostics are preserved.
 
+## Read-only status report
+
+`Coder\Status` and the `bin/coder-status.php` CLI are the read-only surface over the durable coder
+store. `Store::readOnly()` opens `coder.sqlite` with `SQLITE_OPEN_READONLY` and skips
+`mkdir`/`chmod`/WAL/`migrate`, so a status peek never creates a missing store and never applies a
+pending migration. An absent store reports `no coder state`; an unreadable one (permission, locked or
+not-a-database) reports `coder state unreadable: <reason>` and exits non-zero. The report shows
+workers (each `active_job_id`, or `idle`), per non-terminal job the repository, issue/PR number,
+`state`, `progress`, `diagnostics.phase`, `diagnostics.engine_pid`/`pgid`, the shortened `current_head`,
+`last_error` and a liveness verdict keyed on `controller_worker_id IS NOT NULL` (worker lease for
+worker-owned, controller lease for controller-owned, never on the state name), the counts across all
+nine states, and the last few terminal jobs. It never renders a lease token. The CLI reads only
+`coder.sqlite` — no GitHub credential, no `.env`, no engine — and takes the state directory from
+`--state-dir` or `CODER_STATE_DIR`.
+
+Liveness is decidable from the store only for a job that holds a lease. An idle worker has no lease,
+so the store cannot prove its process is alive: the report marks it `idle` with an explicit
+"liveness unknown" note and points at `systemctl status workspace-assistant-coder.service`.
+
 ## Deployment templates
 
 `resources/deploy/` holds secret-free, disabled-by-default templates for the standalone coder lane.

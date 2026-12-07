@@ -389,7 +389,10 @@ The coder client also exposes two `eyes` reaction methods — `reactToIssue` (an
 `workspace-assistant-coder.service.dist` template. The worker process reads its settings once at
 startup, so restart it to pick up new code or a change to `coder.env` (or the unit's `Environment=`).
 The secret-guard and pre-push hooks re-read `coder.env` on every engine run, so `SECRET_ENV_FILES`
-and `SECRET_SCAN_EXCLUDE` take effect without a restart.
+and `SECRET_SCAN_EXCLUDE` take effect without a restart. `php bin/coder-status.php [--state-dir=<dir>]`
+prints a read-only report of the coder store (workers, per-job state/progress/lease, counts, terminal
+jobs) without touching it — it never creates a missing store or applies a pending migration, and an
+idle worker's process liveness is not decidable from the store.
 
 The full `.env` keys, the controller-pass disable behaviour and the GitHub gotchas of the optional
 review gate (fine-grained PAT limits, a ruleset's "Required reviewers" accepting only teams, and what
