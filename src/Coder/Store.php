@@ -248,12 +248,13 @@ final class Store
 
     /**
      * A read-only open of `coder.sqlite` for status inspection. It never creates a missing state
-     * directory or database, never chmods, never enables WAL and never runs migrations, so a status
-     * peek cannot apply a pending migration. The read model it serves (`jobs()`, `workers()`,
-     * `job()`) is pure reads; a write on a read-only connection fails closed ("attempt to write a
-     * readonly database"). Failure states are reported distinctly and never created: an absent
-     * store throws "no coder state", an unreadable one (permission denied, locked, not a database)
-     * throws "coder state unreadable: <reason>".
+     * directory or database, never chmods, never enables WAL, never runs migrations and never leaves
+     * a `-wal`/`-shm` side file behind, so a status peek cannot apply a pending migration and cannot
+     * change what the worker or controller will write next. The read model it serves (`jobs()`,
+     * `workers()`, `job()`) is pure reads; a write on a read-only connection fails closed ("attempt
+     * to write a readonly database"). Failure states are reported distinctly and never created: an
+     * absent store throws "no coder state", an unreadable one (permission denied, locked, not a
+     * database) throws "coder state unreadable: <reason>".
      */
     public static function readOnly(string $stateDir): self
     {
@@ -1722,13 +1723,16 @@ final class Store
 
     private function openReadOnly(): \PDO
     {
+        $path = $this->path();
+        // A read-only peek must leave no side files behind and never change ownership/permissions:
+        // opening a WAL store with SQLITE_OPEN_READONLY would otherwise (re)create the -wal/-shm
+        // side files under the caller's umask, leaving files the service user cannot write. When no
+        // -wal exists the main database is fully checkpointed, so the immutable flag reads it without
+        // touching any side file; when a -wal does exist its committed transactions are read through
+        // the read-only URI, which needs no -shm.
+        $query = is_file($path.'-wal') ? 'mode=ro' : 'immutable=1';
         try {
-            $pdo = new \PDO(
-                'sqlite:'.$this->path(),
-                null,
-                null,
-                [\Pdo\Sqlite::ATTR_OPEN_FLAGS => \Pdo\Sqlite::OPEN_READONLY],
-            );
+            $pdo = new \PDO('sqlite:file:'.$path.'?'.$query);
             $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
             $pdo->setAttribute(\PDO::ATTR_DEFAULT_FETCH_MODE, \PDO::FETCH_ASSOC);
             $pdo->exec('PRAGMA busy_timeout = '.$this->busyTimeoutMs);
