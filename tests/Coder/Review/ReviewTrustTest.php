@@ -76,13 +76,33 @@ final class ReviewTrustTest extends TestCase
         self::assertNotNull($trust->reviewerMarkerError('reviewer', 'no marker', 'run-1', self::SHA));
     }
 
-    public function testMachineFindingsOnlyFromTheConfiguredColdReviewer(): void
+    public function testMachineFindingsFromTheColdReviewerOrTheReviewerServiceUser(): void
     {
         $trust = $this->trust();
 
+        self::assertNull($trust->machineFindingError(ReviewTrust::COLD_REVIEWER));
+        self::assertNull($trust->machineFindingError('CLAUDE[BOT]'));
         self::assertNull($trust->machineFindingError('reviewer'));
         self::assertNotNull($trust->machineFindingError('human'));
         self::assertNotNull($trust->machineFindingError('coder'));
+    }
+
+    public function testMachineFindingsRejectTheGraphQLColdReviewerForm(): void
+    {
+        $trust = $this->trust();
+
+        // The standalone loop reads only the REST form `claude[bot]`, never the GraphQL `claude`.
+        self::assertNotNull($trust->machineFindingError('claude'));
+    }
+
+    public function testMachineFindingErrorMessageNamesTheColdReviewerAndTheServiceUser(): void
+    {
+        $trust = $this->trust();
+
+        $error = (string) $trust->machineFindingError('human');
+        self::assertStringContainsString("cold reviewer 'claude[bot]'", $error);
+        self::assertStringContainsString("reviewer service user 'reviewer'", $error);
+        self::assertStringNotContainsString('the configured cold reviewer', $error);
     }
 
     public function testCoderCommentsRequireTheCoderLoginAndCompatibilityMarker(): void

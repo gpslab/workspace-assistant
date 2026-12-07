@@ -394,6 +394,114 @@ final class ReviewControllerTest extends PublicationTestCase
         ));
     }
 
+    public function testPollCollectsAMustFixColdReviewerFinding(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviewComments['acme/repo#70'] = [
+            self::reviewComment(43, ReviewTrust::COLD_REVIEWER, $request->head, 'must-fix: this leaks the token.'),
+        ];
+
+        self::assertSame(Store::RUNNING, $this->reviewController()->poll($request));
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::RUNNING, $job['state']);
+        self::assertSame(['review_comment:43'], $job['fix_run_evidence']['finding_ids'] ?? null);
+        self::assertSame(['review_comment:43'], array_map(
+            static fn (Finding $finding): string => $finding->id,
+            $this->store->findings($request->jobId),
+        ));
+    }
+
+    public function testPollTreatsAnUnmarkedColdReviewerFindingAsBlocking(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviewComments['acme/repo#70'] = [
+            self::reviewComment(43, 'claude[bot]', $request->head, 'Fix this.'),
+        ];
+
+        self::assertSame(Store::RUNNING, $this->reviewController()->poll($request));
+        self::assertSame(['review_comment:43'], array_map(
+            static fn (Finding $finding): string => $finding->id,
+            $this->store->findings($request->jobId),
+        ));
+    }
+
+    public function testPollTreatsAnExplicitBlockerAsBlocking(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviewComments['acme/repo#70'] = [
+            self::reviewComment(43, 'claude[bot]', $request->head, 'blocker: this must be fixed.'),
+        ];
+
+        self::assertSame(Store::RUNNING, $this->reviewController()->poll($request));
+        self::assertSame(['review_comment:43'], array_map(
+            static fn (Finding $finding): string => $finding->id,
+            $this->store->findings($request->jobId),
+        ));
+    }
+
+    public function testPollSkipsANonBlockingColdReviewerFinding(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviewComments['acme/repo#70'] = [
+            self::reviewComment(43, 'claude[bot]', $request->head, 'Minor: consider renaming this.'),
+        ];
+
+        // A non-blocking finding is skipped at collection: not recorded and never reaches requestFixes.
+        self::assertNull($this->reviewController()->poll($request));
+
+        self::assertSame([], $this->store->findings($request->jobId));
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state']);
+        self::assertFalse($job['fix_run_requested']);
+    }
+
+    public function testPollSkipsACaseInsensitiveNonBlockingMarker(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviewComments['acme/repo#70'] = [
+            self::reviewComment(43, 'claude[bot]', $request->head, 'NIT: whitespace only.'),
+        ];
+
+        self::assertNull($this->reviewController()->poll($request));
+        self::assertSame([], $this->store->findings($request->jobId));
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertFalse($job['fix_run_requested']);
+    }
+
+    public function testNitMarkerDoesNotMatchInitialization(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviewComments['acme/repo#70'] = [
+            self::reviewComment(43, 'claude[bot]', $request->head, 'This initialization is wrong.'),
+        ];
+
+        // "initialization" contains "nit" but not as a word: the body has no non-blocking marker, so it
+        // is blocking and drives a fix run.
+        self::assertSame(Store::RUNNING, $this->reviewController()->poll($request));
+        self::assertSame(['review_comment:43'], array_map(
+            static fn (Finding $finding): string => $finding->id,
+            $this->store->findings($request->jobId),
+        ));
+    }
+
+    public function testPollSkipsARussianNonBlockingMarker(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviewComments['acme/repo#70'] = [
+            self::reviewComment(43, 'claude[bot]', $request->head, 'мелочь: поправь отступы.'),
+        ];
+
+        self::assertNull($this->reviewController()->poll($request));
+        self::assertSame([], $this->store->findings($request->jobId));
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertFalse($job['fix_run_requested']);
+    }
+
     public function testPollSkipsUntrustedAuthors(): void
     {
         $request = $this->publishedReadyJob();
