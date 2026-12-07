@@ -196,9 +196,10 @@ selects the coder client and can never select the reviewer. It backs two coder-o
 the coder client: `reactToIssue`, which POSTs `content=eyes` to
 `repos/{owner}/{repo}/issues/{n}/reactions`, and `reactToReviewComment`, which POSTs `content=eyes` to
 `repos/{owner}/{repo}/pulls/comments/{id}/reactions`. The coder client is built in exactly one place —
-`CredentialProviders::coderClient()` — which `ControllerFactory::fromEnv()` reuses; it never builds the
-reviewer pair. Nothing here calls the two methods yet: their intake and review wiring, and the error
-handling around them, land in the follow-up tasks.
+`CredentialProviders::coderClient()` — which `ControllerFactory::fromEnv()` and the intake reactor in
+`bin/bot.php` reuse; it never builds the reviewer pair. Standalone intake calls `reactToIssue` exactly
+when it creates a job, fire-and-forget (a failure is logged, never thrown, and intake proceeds); the
+review-side `reactToReviewComment` wiring lands in a later task.
 
 Immediately before every push, pull-request operation, readiness change, label operation and coder
 comment, the controller rechecks the exact controller lease token and worker, cancellation state, stored and
