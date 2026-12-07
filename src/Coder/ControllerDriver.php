@@ -6,6 +6,7 @@ namespace GpsLab\WorkspaceAssistant\Coder;
 
 use GpsLab\WorkspaceAssistant\Coder\Ci\CiController;
 use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
+use GpsLab\WorkspaceAssistant\Coder\Publication\LabelReconciler;
 use GpsLab\WorkspaceAssistant\Coder\Publication\LifecycleController;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationRefused;
@@ -61,6 +62,7 @@ final class ControllerDriver
         private readonly LifecycleController $lifecycle,
         private readonly CiController $ci,
         private readonly ReviewController $review,
+        private readonly LabelReconciler $labels,
         ?\Closure $clock = null,
     ) {
         $this->clock = $clock ?? time(...);
@@ -97,6 +99,7 @@ final class ControllerDriver
             $controllers['lifecycle'],
             $controllers['ci'],
             $controllers['review'],
+            $controllers['labels'],
         );
     }
 
@@ -138,6 +141,20 @@ final class ControllerDriver
                 if ($this->isPublishCandidate($job)) {
                     $this->publishFailure($job, $e);
                 }
+            }
+        }
+        // Terminal label reconciliation: worker-terminal jobs (`failed`/`cancelled`) without a PR hold
+        // no controller lease, so they are never visited by controllerJobs(). This lease-free pass removes
+        // the stale `openronin:do-it` label once the job's own label event is still the latest.
+        foreach ($this->labels->candidates() as $job) {
+            if ($processed >= $this->config->maxJobs || ($this->clock)() >= $deadline) {
+                break;
+            }
+            ++$processed;
+            try {
+                $this->labels->reconcile($job);
+            } catch (\Throwable $e) {
+                Log::line("warning: coder label reconciliation job {$job['id']} failed: ".$e->getMessage());
             }
         }
 

@@ -22,7 +22,7 @@ use GpsLab\WorkspaceAssistant\Env;
 /** Explicit controller composition. It starts no worker and configures no production OS user. */
 final readonly class ControllerFactory
 {
-    /** @return array{publication:PublicationController, lifecycle:LifecycleController, ci:CiController, review:ReviewController, clients:IdentityRouter} */
+    /** @return array{publication:PublicationController, lifecycle:LifecycleController, ci:CiController, review:ReviewController, labels:LabelReconciler, clients:IdentityRouter} */
     public static function fromEnv(Env $env, Store $store, string $repository, string $stateDirectory, string $worktreeDirectory): array
     {
         $config = Config::fromEnv($env);
@@ -61,6 +61,7 @@ final readonly class ControllerFactory
                 $store, $clients, $publication, new CheckClassifier(), CiConfig::fromEnv($env),
             ),
             'review' => $review,
+            'labels' => new LabelReconciler($store, $clients),
             'clients' => $clients,
         ];
     }

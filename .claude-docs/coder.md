@@ -475,6 +475,15 @@ A fresh trusted `openronin:do-it` label event on a terminal issue is an explicit
 its processed keys. Reusing an older event key creates nothing. Polling itself never revives a
 processed key or starts a worker. The default repository allowlist remains empty.
 
+Worker-terminal jobs never pass through `LifecycleController`: a pre-publication crash (`Store::fail()`)
+and a worker cancellation (`Store::cancel()`) leave a `failed`/`cancelled` job with no PR whose
+`openronin:do-it` label is still on the issue. `LabelReconciler` is a separate, lease-free controller
+pass over `Store::jobs(FAILED)`/`jobs(CANCELLED)` (never `done`) that removes the label only while the
+latest `labeled` event still equals the job's `label_event_id` and the read labels still contain it,
+then records a durable once-per-job marker (`coder_jobs.do_it_label_resolved_at`, migration v11). A
+fresh retry label — a newer event id — is never removed, and a read or removal error leaves the marker
+unset so the next pass retries.
+
 ## Resource admission and disk-backed TMPDIR
 
 `Coder\ResourceAdmission` is a preflight that runs before a new job is leased or started. It reads
