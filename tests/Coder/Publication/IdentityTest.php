@@ -126,6 +126,22 @@ final class IdentityTest extends PublicationTestCase
         $this->clients->forAction('unspecified');
     }
 
+    public function testReactActionSelectsTheCoderNeverTheReviewer(): void
+    {
+        self::assertSame($this->clients->coder, $this->clients->forAction(IdentityRouter::REACT));
+        self::assertNotSame($this->clients->reviewer, $this->clients->forAction(IdentityRouter::REACT));
+    }
+
+    public function testReactionsArePlacedThroughTheCoderCredentialEnvironment(): void
+    {
+        $this->clients->coder->reactToIssue('acme/repo', 7);
+        $this->clients->coder->reactToReviewComment('acme/repo', 9);
+
+        self::assertSame(['react_issue', 'react_review_comment'], array_column($this->transport->calls, 'action'));
+        self::assertSame(['coder', 'coder'], array_column($this->transport->calls, 'actor'));
+        self::assertSame([['number' => 7], ['id' => 9]], array_column($this->transport->calls, 'parameters'));
+    }
+
     private function clientsWithLogins(string $reviewerLogin, string $coderLogin): IdentityRouter
     {
         $this->transport->actors = ['reviewer-token' => $reviewerLogin, 'coder-token' => $coderLogin];
