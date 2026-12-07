@@ -232,14 +232,36 @@ final class Store
 
     private ?\PDO $pdo = null;
 
+    private bool $readOnly = false;
+
     public function __construct(
         private readonly string $stateDir = 'state',
         private readonly int $busyTimeoutMs = 5000,
+        bool $readOnly = false,
     ) {
         if ($busyTimeoutMs < 0) {
             throw new \InvalidArgumentException('The SQLite busy timeout cannot be negative.');
         }
+        $this->readOnly = $readOnly;
         $this->connection();
+    }
+
+    /**
+     * A read-only open of `coder.sqlite` for status inspection. It never creates a missing state
+     * directory or database, never chmods, never enables WAL and never runs migrations, so a status
+     * peek cannot apply a pending migration. The read model it serves (`jobs()`, `workers()`,
+     * `job()`) is pure reads; a write on a read-only connection fails closed ("attempt to write a
+     * readonly database"). Failure states are reported distinctly and never created: an absent
+     * store throws "no coder state", an unreadable one (permission denied, locked, not a database)
+     * throws "coder state unreadable: <reason>".
+     */
+    public static function readOnly(string $stateDir): self
+    {
+        if (!is_file($stateDir.'/coder.sqlite')) {
+            throw new \RuntimeException('no coder state');
+        }
+
+        return new self($stateDir, 5000, true);
     }
 
     public function path(): string
@@ -1674,6 +1696,9 @@ final class Store
         if ($this->pdo !== null) {
             return $this->pdo;
         }
+        if ($this->readOnly) {
+            return $this->openReadOnly();
+        }
         if (!is_dir($this->stateDir) && !mkdir($this->stateDir, 02770, true) && !is_dir($this->stateDir)) {
             throw new \RuntimeException("Unable to create coder state directory '{$this->stateDir}'.");
         }
@@ -1691,6 +1716,29 @@ final class Store
         $pdo->exec('PRAGMA synchronous = NORMAL');
         $this->pdo = $pdo;
         $this->migrate();
+
+        return $pdo;
+    }
+
+    private function openReadOnly(): \PDO
+    {
+        try {
+            $pdo = new \PDO(
+                'sqlite:'.$this->path(),
+                null,
+                null,
+                [\Pdo\Sqlite::ATTR_OPEN_FLAGS => \Pdo\Sqlite::OPEN_READONLY],
+            );
+            $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+            $pdo->setAttribute(\PDO::ATTR_DEFAULT_FETCH_MODE, \PDO::FETCH_ASSOC);
+            $pdo->exec('PRAGMA busy_timeout = '.$this->busyTimeoutMs);
+            // Force SQLite's header validation up front, so a non-database file fails closed here
+            // (as an unreadable store) instead of on the first report read.
+            $pdo->query('SELECT count(*) FROM sqlite_master');
+        } catch (\PDOException $e) {
+            throw new \RuntimeException('coder state unreadable: '.$e->getMessage(), 0, $e);
+        }
+        $this->pdo = $pdo;
 
         return $pdo;
     }
