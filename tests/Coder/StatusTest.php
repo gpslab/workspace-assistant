@@ -58,6 +58,15 @@ final class StatusTest extends TestCase
         return (new Status($store, $now))->report();
     }
 
+    /** @return list<string> */
+    private function dirEntries(string $dir): array
+    {
+        $entries = array_map('basename', glob($dir.'/*') ?: []);
+        sort($entries);
+
+        return $entries;
+    }
+
     public function testReadOnlyOpenNeverCreatesAMissingStore(): void
     {
         $dir = $this->dir();
@@ -143,6 +152,27 @@ final class StatusTest extends TestCase
         self::assertNotFalse($stmt);
         self::assertNotSame('wal', strtolower((string) $stmt->fetchColumn()));
         $pdo = null;
+    }
+
+    public function testReadOnlyLeavesNoSideFilesOnAWALStore(): void
+    {
+        $dir = $this->dir();
+        $rw = $this->rwStore($dir);
+        $rw->enqueue('example/one', 'branch', 311);
+        $rw->disconnect();
+
+        // A clean close checkpoints the WAL and removes the side files.
+        self::assertSame(['coder.sqlite'], $this->dirEntries($dir));
+        $mainMode = fileperms($dir.'/coder.sqlite') & 0777;
+
+        $store = Store::readOnly($dir);
+        $this->stores[] = $store;
+        $report = (new Status($store))->report();
+        self::assertStringContainsString('example/one issue 311', $report);
+        $store->disconnect();
+
+        self::assertSame(['coder.sqlite'], $this->dirEntries($dir));
+        self::assertSame($mainMode, fileperms($dir.'/coder.sqlite') & 0777);
     }
 
     public function testReportShowsActiveAndIdleWorkers(): void
@@ -242,6 +272,34 @@ final class StatusTest extends TestCase
 
         self::assertStringContainsString('#'.$done.' example/one issue 311 done at 2023-11-14 22:15:00 UTC', $report);
         self::assertStringContainsString('#'.$failed.' example/one issue 312 failed at 2023-11-14 22:16:40 UTC: the engine blew up', $report);
+    }
+
+    public function testTerminalJobsAreOrderedByCompletionTimeNotId(): void
+    {
+        $dir = $this->dir();
+        $rw = $this->rwStore($dir);
+        $worker = $rw->registerWorker();
+
+        // The higher-id job completes first; the lower-id job finishes last, so ordering by id would
+        // put the wrong job first.
+        $first = $rw->enqueue('example/one', 'branch', 312);
+        $lease = $rw->assign($worker, 3600, 1_700_000_000);
+        self::assertNotNull($lease);
+        $rw->complete($first, $worker, $lease['lease_token'], null, 1_700_000_100);
+
+        $last = $rw->enqueue('example/one', 'branch', 311);
+        $lease = $rw->assign($worker, 3600, 1_700_000_000);
+        self::assertNotNull($lease);
+        $rw->complete($last, $worker, $lease['lease_token'], null, 1_700_001_100);
+        $rw->disconnect();
+
+        $report = $this->report($dir);
+
+        $lastPos = strpos($report, '#'.$last.' ');
+        $firstPos = strpos($report, '#'.$first.' ');
+        self::assertIsInt($lastPos);
+        self::assertIsInt($firstPos);
+        self::assertLessThan($firstPos, $lastPos, $report);
     }
 
     public function testWorkerOwnedLivenessIsAliveThenStale(): void
