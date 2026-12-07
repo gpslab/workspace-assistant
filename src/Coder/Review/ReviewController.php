@@ -20,12 +20,34 @@ use GpsLab\WorkspaceAssistant\Coder\Store;
  * action (reopen / mark ready / invoke the manual Assistant review).
  *
  * The polling pass collects trusted findings from a ready pull request and drives a bounded, idempotent
- * coder fix run for the accepted findings, mirroring the CI pass. A rebuttal requires engine judgement
- * and stays on the engine-mediated path (`respond()` / `dispute()`), never an autonomous controller
- * verdict.
+ * coder fix run for the blocking findings, mirroring the CI pass. A trusted finding whose body carries a
+ * non-blocking severity marker is skipped at collection, so only blocking findings drive a fix run. A
+ * rebuttal requires engine judgement and stays on the engine-mediated path (`respond()` / `dispute()`),
+ * never an autonomous controller verdict.
  */
 final readonly class ReviewController
 {
+    /**
+     * Non-blocking severity markers. A trusted finding whose body carries any of these is skipped at
+     * collection: only blocking findings (an explicit must-fix/blocker or no marker at all) are recorded
+     * and drive a fix run, so the filter fails closed to blocking. Matching is case-insensitive and
+     * word-bounded, so `nit` does not fire on "initialization".
+     */
+    private const array NON_BLOCKING_MARKERS = [
+        'should-fix',
+        'should fix',
+        'minor',
+        'nit',
+        'non-blocking',
+        'not a blocker',
+        'optional',
+        'nice to have',
+        'некрупно',
+        'мелочь',
+        'не блокирующее',
+        'на усмотрение',
+    ];
+
     /** @var \Closure():int */
     private \Closure $clock;
 
@@ -45,17 +67,23 @@ final readonly class ReviewController
      * Persist trusted findings for a head and mark findings collected against any other head outdated.
      * The immutable ids are kept, so a later response still references the same finding.
      *
-     * A manual Assistant review additionally proves its authenticated marker: `$reviewBody` carries
-     * `<!-- openronin:review run=… sha=… -->`, validated against `$runId` and the reviewed SHA (the
-     * collected head). Machine findings from the configured cold reviewer carry no marker and pass
-     * `$reviewBody` as null.
+     * Each trusted finding is classified by its own severity wording and a non-blocking one is skipped
+     * here, before it is recorded or can drive a fix run: only blocking findings (an explicit
+     * must-fix/blocker or no marker at all) are persisted. A manual Assistant review additionally proves
+     * its authenticated marker: `$reviewBody` carries `<!-- openronin:review run=… sha=… -->`, validated
+     * against `$runId` and the reviewed SHA (the collected head). Machine findings from the cold reviewer
+     * or the reviewer service user carry no marker and pass `$reviewBody` as null.
      *
      * @param list<Finding> $findings
      */
     public function collect(int $jobId, string $collectedHead, array $findings, ?string $reviewBody = null, ?string $runId = null): void
     {
+        $blocking = [];
         foreach ($findings as $finding) {
             $this->assertFindingTrusted($finding);
+            if (!self::isNonBlocking($finding)) {
+                $blocking[] = $finding;
+            }
         }
         if ($reviewBody !== null) {
             $error = $this->trust->reviewerMarkerError($this->trust->reviewerLogin, $reviewBody, $runId ?? '', $collectedHead);
@@ -64,7 +92,7 @@ final readonly class ReviewController
             }
         }
         $this->store->markFindingsOutdated($jobId, $collectedHead, ($this->clock)());
-        $this->store->recordFindings($jobId, $findings, ($this->clock)());
+        $this->store->recordFindings($jobId, $blocking, ($this->clock)());
     }
 
     private function assertFindingTrusted(Finding $finding): void
@@ -76,6 +104,33 @@ final readonly class ReviewController
         if ($error !== null) {
             throw new \InvalidArgumentException($error);
         }
+    }
+
+    /** A finding is non-blocking only when its body carries a non-blocking severity marker. */
+    private static function isNonBlocking(Finding $finding): bool
+    {
+        return preg_match(self::nonBlockingPattern(), $finding->body) === 1;
+    }
+
+    private static function nonBlockingPattern(): string
+    {
+        $alternatives = array_map(
+            static fn (string $marker): string => self::markerRegex($marker),
+            self::NON_BLOCKING_MARKERS,
+        );
+
+        return '~(*UCP)(?:'.implode('|', $alternatives).')~iu';
+    }
+
+    /** One marker as a word-bounded, whitespace-tolerant regex fragment. */
+    private static function markerRegex(string $marker): string
+    {
+        $words = array_map(
+            static fn (string $word): string => preg_quote($word, '~'),
+            preg_split('/\s+/', $marker) ?: [],
+        );
+
+        return '\b'.implode('\s+', $words).'\b';
     }
 
     /**
@@ -181,7 +236,7 @@ final readonly class ReviewController
         return Finding::fromGitHub(Finding::SOURCE_REVIEW_COMMENT, $id, $author, $body, $path, $line, $commitId, $originalCommitId, $head);
     }
 
-    /** A trusted finding comes from the cold reviewer or an explicitly allowlisted trusted human. */
+    /** A trusted finding comes from the cold reviewer, the reviewer service user, or an allowlisted trusted human. */
     private function isTrustedAuthor(string $author): bool
     {
         if ($this->trust->isTrustedHuman($author)) {
