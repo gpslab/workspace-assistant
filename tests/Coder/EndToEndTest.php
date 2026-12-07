@@ -188,7 +188,7 @@ final class EndToEndTest extends TestCase
         );
         $ci = new CiController($this->store, $this->clients, $publication, new CheckClassifier(), new CiConfig(), $clock);
         $review = new ReviewController($this->store, $this->clients, $publication, new ReviewTrust('human', 'reviewer', 'coder'), new ReviewConfig(), $clock);
-        $labels = new LabelReconciler($this->store, $this->clients, $clock);
+        $labels = new LabelReconciler($this->store, $this->clients, new Routing([self::REPOSITORY => 'coder']), $clock);
 
         return new ControllerDriver(
             $this->store,

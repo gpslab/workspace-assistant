@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Coder\Publication;
 
+use GpsLab\WorkspaceAssistant\Coder\Github\GithubHttpException;
 use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
+use GpsLab\WorkspaceAssistant\Coder\Routing;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 
 /**
@@ -20,6 +22,9 @@ use GpsLab\WorkspaceAssistant\Coder\Store;
  */
 final readonly class LabelReconciler
 {
+    /** HTTP statuses that cannot resolve by retrying: the resource is gone or access was revoked. */
+    private const array PERMANENT_STATUSES = [403, 404, 410];
+
     /** @var \Closure():int */
     private \Closure $clock;
 
@@ -27,13 +32,16 @@ final readonly class LabelReconciler
     public function __construct(
         private Store $store,
         private IdentityRouter $clients,
+        private Routing $routing,
         ?\Closure $clock = null,
     ) {
         $this->clock = $clock ?? time(...);
     }
 
     /**
-     * Terminal tasks without a PR whose do-it label reconciliation is not yet resolved, oldest first.
+     * Terminal coder-routed tasks without a PR whose do-it label reconciliation is not yet resolved,
+     * oldest first. Repositories no longer routed to the coder are skipped entirely, so a removed
+     * allowlist entry can never starve or mutate an issue the controller no longer owns.
      *
      * @return list<array<string, mixed>>
      */
@@ -42,7 +50,8 @@ final readonly class LabelReconciler
         $jobs = [];
         foreach ([Store::FAILED, Store::CANCELLED] as $state) {
             foreach ($this->store->jobs($state) as $job) {
-                if ($job['do_it_label_resolved_at'] === null && $job['pull_request_number'] === null && $job['issue_number'] !== null) {
+                if ($job['do_it_label_resolved_at'] === null && $job['pull_request_number'] === null && $job['issue_number'] !== null
+                    && $this->routing->isCoderRouted((string) $job['repository'])) {
                     $jobs[] = $job;
                 }
             }
@@ -54,7 +63,9 @@ final readonly class LabelReconciler
 
     /**
      * Reconcile one terminal task's do-it label. Fail-closed: an error reading labels/events or
-     * removing the label leaves the marker unset and the label untouched, so the next pass retries.
+     * removing the label leaves the marker unset and the label untouched, so the next pass retries —
+     * except for a permanent HTTP refusal (403/404/410), which resolves the job so a deleted or
+     * transferred issue can never starve newer jobs across passes.
      *
      * @param array<string, mixed> $job
      */
@@ -65,27 +76,33 @@ final readonly class LabelReconciler
         if (!is_int($number)) {
             throw new \RuntimeException('A standalone label reconciliation requires an issue.');
         }
-        $issue = $this->clients->polling()->issue($repository, $number);
-        $labels = $issue['_labels'] ?? [];
-        if (!is_array($labels)) {
-            throw new \RuntimeException('GitHub returned no issue label list.');
-        }
-        if (!in_array(PublicationController::DO_IT, $labels, true)) {
-            // The label is already gone: nothing to remove (idempotent after a crash post-removal).
-            $this->markResolved($job);
+        try {
+            $issue = $this->clients->polling()->issue($repository, $number);
+            $labels = $issue['_labels'] ?? [];
+            if (!is_array($labels)) {
+                throw new \RuntimeException('GitHub returned no issue label list.');
+            }
+            if (!in_array(PublicationController::DO_IT, $labels, true)) {
+                // The label is already gone: nothing to remove (idempotent after a crash post-removal).
+                $this->markResolved($job);
 
-            return;
-        }
-        $lastLabeledId = $this->lastLabeledId($this->clients->polling()->issueEvents($repository, $number));
-        $labelEventId = $job['diagnostics']['label_event_id'] ?? null;
-        if ($lastLabeledId === null || !is_string($labelEventId) || $labelEventId === '' || $labelEventId !== $lastLabeledId) {
-            // Provenance unknown or superseded: a fresh retry label carries a newer event id and must
-            // never be removed by this job. There is nothing more this job may do.
-            $this->markResolved($job);
+                return;
+            }
+            $lastLabeledId = $this->lastLabeledId($this->clients->polling()->issueEvents($repository, $number));
+            $labelEventId = $job['diagnostics']['label_event_id'] ?? null;
+            if ($lastLabeledId === null || !is_string($labelEventId) || $labelEventId === '' || $labelEventId !== $lastLabeledId) {
+                // Provenance unknown or superseded: a fresh retry label carries a newer event id and must
+                // never be removed by this job. There is nothing more this job may do.
+                $this->markResolved($job);
 
-            return;
+                return;
+            }
+            $this->clients->forAction(IdentityRouter::LABEL)->removeLabel($repository, $number, PublicationController::DO_IT);
+        } catch (GithubHttpException $e) {
+            if (!in_array($e->status, self::PERMANENT_STATUSES, true)) {
+                throw $e;
+            }
         }
-        $this->clients->forAction(IdentityRouter::LABEL)->removeLabel($repository, $number, PublicationController::DO_IT);
         $this->markResolved($job);
     }
 

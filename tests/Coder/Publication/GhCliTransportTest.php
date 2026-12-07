@@ -287,6 +287,35 @@ final class GhCliTransportTest extends TestCase
         }
     }
 
+    /** @return iterable<string, array{string, array<string, mixed>, string}> */
+    public static function labelReconciliationActions(): iterable
+    {
+        yield 'issue' => ['issue', ['number' => 7], 'issues/7'];
+        yield 'issue events' => ['issue_events', ['number' => 7], 'issues/7/events'];
+        yield 'remove label' => ['remove_label', ['number' => 7, 'label' => 'openronin:do-it'], 'issues/7/labels/openronin%3Ado-it'];
+    }
+
+    /** @param array<string, mixed> $parameters */
+    #[DataProvider('labelReconciliationActions')]
+    public function testLabelReconciliationHttpErrorThrowsTypedException(string $action, array $parameters, string $endpoint): void
+    {
+        $environment = $this->ghEnvironment(<<<'PHP'
+            #!/usr/bin/env php
+            <?php
+            fwrite(STDERR, "gh: HTTP 404: Not Found (HTTP 404)\n");
+            exit(1);
+            PHP);
+
+        try {
+            $this->transport()->call($action, 'acme/right', $parameters, $environment, 30);
+            self::fail('A refused label-reconciliation request must surface as a typed HTTP exception.');
+        } catch (GithubHttpException $e) {
+            self::assertSame(404, $e->status);
+            self::assertNull($e->runId);
+            self::assertStringContainsString($endpoint, $e->endpoint);
+        }
+    }
+
     public function testNonCiActionHttpErrorKeepsFailedMessage(): void
     {
         $environment = $this->ghEnvironment(<<<'PHP'

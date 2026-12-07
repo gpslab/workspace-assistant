@@ -61,7 +61,7 @@ final readonly class ControllerFactory
                 $store, $clients, $publication, new CheckClassifier(), CiConfig::fromEnv($env),
             ),
             'review' => $review,
-            'labels' => new LabelReconciler($store, $clients),
+            'labels' => new LabelReconciler($store, $clients, Routing::fromEnv($env)),
             'clients' => $clients,
         ];
     }

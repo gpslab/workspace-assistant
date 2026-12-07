@@ -29,17 +29,18 @@ final class ControllerDriverTest extends PublicationTestCase
 {
     private function driver(?Routing $routing = null, int $maxJobs = 10, int $maxAttempts = 3, int $tickBudget = 100): ControllerDriver
     {
+        $routing ??= new Routing(['acme/repo' => 'coder']);
         $publication = $this->controller();
 
         return new ControllerDriver(
             $this->store,
-            new ControllerConfig($routing ?? new Routing(['acme/repo' => 'coder']), 5, $tickBudget, $maxJobs, $maxAttempts, 300),
+            new ControllerConfig($routing, 5, $tickBudget, $maxJobs, $maxAttempts, 300),
             $this->clients,
             $publication,
             new LifecycleController($this->store, $this->clients, $publication, new CleanupScheduler($this->store, $this->root.'/managed', $this->worktreeRoot), fn (): int => $this->now),
             new CiController($this->store, $this->clients, $publication, new CheckClassifier(), new CiConfig(), fn (): int => $this->now),
             new ReviewController($this->store, $this->clients, $publication, new ReviewTrust('human', 'reviewer', 'coder'), new ReviewConfig(), fn (): int => $this->now),
-            new LabelReconciler($this->store, $this->clients, fn (): int => $this->now),
+            new LabelReconciler($this->store, $this->clients, $routing, fn (): int => $this->now),
             fn (): int => $this->now,
         );
     }
@@ -442,20 +443,7 @@ final class ControllerDriverTest extends PublicationTestCase
     {
         // A worker-terminal `failed` job without a PR: the controller's next pass must remove the
         // stale `openronin:do-it` label. This is the positive control for the reconciliation pass.
-        $id = $this->store->enqueue('acme/repo', 'coder/issue-11', 11, diagnostics: [
-            'prompt' => 'Implement fixture',
-            'label_event_id' => '9001',
-        ], now: 100);
-        $this->store->registerWorker(2, 100);
-        $lease = $this->store->assign(2, 300, 100);
-        self::assertNotNull($lease);
-        self::assertTrue($this->store->fail($id, 2, $lease['lease_token'], 'crash', null, 101));
-        $this->transport->issues['acme/repo#11'] = [
-            'number' => 11, 'state' => 'open', 'labels' => [['name' => PublicationController::DO_IT]],
-        ];
-        $this->transport->issueEvents['acme/repo#11'] = [[
-            'id' => 9001, 'event' => 'labeled', 'actor' => ['login' => 'peter'], 'label' => ['name' => PublicationController::DO_IT],
-        ]];
+        $id = $this->terminalJob(11, '9001');
 
         self::assertSame(1, $this->driver()->poll());
 
@@ -463,6 +451,47 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertNotNull($job);
         self::assertNotNull($job['do_it_label_resolved_at']);
         self::assertSame([], $this->transport->issues['acme/repo#11']['labels'], 'The stale do-it label is removed on the next controller pass.');
+    }
+
+    public function testStuckOldJobDoesNotStarveANewerJobAtLowMaxJobs(): void
+    {
+        // The oldest terminal job is permanently refused (a deleted issue). With maxJobs=1 the first
+        // pass resolves it, so the second pass reaches the newer job instead of retrying the stuck one.
+        $this->terminalJob(11, '9001');
+        $new = $this->terminalJob(12, '9002');
+        $this->transport->httpErrors['issue'] = 404;
+        $driver = $this->driver(maxJobs: 1);
+
+        self::assertSame(1, $driver->poll(), 'The first pass resolves the stuck old job.');
+
+        unset($this->transport->httpErrors['issue']);
+        $this->now += 10;
+        self::assertSame(1, $driver->poll(), 'The second pass reaches the newer job.');
+
+        $job = $this->store->job($new);
+        self::assertNotNull($job);
+        self::assertNotNull($job['do_it_label_resolved_at'], 'The newer job is reconciled once the stuck job resolves.');
+        self::assertSame([], $this->transport->issues['acme/repo#12']['labels'], 'The newer job loses its stale do-it label.');
+    }
+
+    private function terminalJob(int $issue, string $labelEventId): int
+    {
+        $id = $this->store->enqueue('acme/repo', 'coder/issue-'.$issue, $issue, diagnostics: [
+            'prompt' => 'Implement fixture',
+            'label_event_id' => $labelEventId,
+        ], now: 100);
+        $this->store->registerWorker(2, 100);
+        $lease = $this->store->assign(2, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->fail($id, 2, $lease['lease_token'], 'crash', null, 101));
+        $this->transport->issues['acme/repo#'.$issue] = [
+            'number' => $issue, 'state' => 'open', 'labels' => [['name' => PublicationController::DO_IT]],
+        ];
+        $this->transport->issueEvents['acme/repo#'.$issue] = [[
+            'id' => (int) $labelEventId, 'event' => 'labeled', 'actor' => ['login' => 'peter'], 'label' => ['name' => PublicationController::DO_IT],
+        ]];
+
+        return $id;
     }
 
     private function minimalOwnedJob(int $issue, int $workerId): int
