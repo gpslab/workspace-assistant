@@ -417,6 +417,12 @@ final class Worker
             // This request was already reset once: resume its own interrupted attempt as-is.
             return $diagnostics;
         }
+        // Preserve the first run's engine summary for the immutable PR body before the fix run's own
+        // scanty answer overwrites `answer` via the engine status merge. An empty first-run answer is
+        // preserved too, so a fix run never replaces a boilerplate body with its own scanty summary.
+        if (!array_key_exists('first_run_answer', $diagnostics) && is_string($diagnostics['answer'] ?? null)) {
+            $diagnostics['first_run_answer'] = $diagnostics['answer'];
+        }
         unset(
             $diagnostics['engine_complete'],
             $diagnostics['local_commit'],

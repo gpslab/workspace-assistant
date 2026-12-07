@@ -12,6 +12,7 @@ use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationRefused;
 use GpsLab\WorkspaceAssistant\Coder\Review\ReviewController;
 use GpsLab\WorkspaceAssistant\Env;
 use GpsLab\WorkspaceAssistant\Log;
+use GpsLab\WorkspaceAssistant\SecretScanner;
 
 /**
  * Bounded standalone controller pass, driven by the Bot loop.
@@ -32,6 +33,11 @@ use GpsLab\WorkspaceAssistant\Log;
 final class ControllerDriver
 {
     private const string REFUSAL_RETRY_CEILING = 'retry ceiling exhausted';
+
+    /** Upper bound of the whole PR body, in bytes (summary plus the `Closes #N` trailer). */
+    private const int PR_BODY_MAX_BYTES = 65536;
+    /** Sentinel appended when the summary is truncated to fit within {@see self::PR_BODY_MAX_BYTES}. */
+    private const string PR_BODY_TRUNCATED = '…[truncated]';
 
     private float $lastPollAt = 0.0;
     /** @var \Closure():int */
@@ -184,10 +190,11 @@ final class ControllerDriver
         if (!is_int($number)) {
             throw new \RuntimeException('A standalone controller publication requires an issue.');
         }
-        // The PR title comes from the current issue title; the body closes the issue.
+        // The PR title comes from the current issue title; the body carries the engine's change summary
+        // (masked and capped) and closes the issue.
         $issue = $this->clients->polling()->issue($repository, $number);
         $title = (string) ($issue['title'] ?? "Implement {$repository}#{$number}");
-        $body = "Implements {$repository}#{$number}.\n\nCloses #{$number}";
+        $body = $this->prBody($job, $repository, $number);
         try {
             $this->publication->publish($request, $title, $body);
             unset($this->publishFailures[$job['id']]);
@@ -196,6 +203,80 @@ final class ControllerDriver
 
             return;
         }
+    }
+
+    /**
+     * Build the draft PR body from the engine's change summary.
+     *
+     * The source is the FIRST run's engine summary (`first_run_answer`, preserved across fix runs so a
+     * scanty fix-run answer cannot overwrite the full one), falling back to the current run's `answer`,
+     * then to the boilerplate. The engine summary is untrusted: its closing keywords and @mentions are
+     * neutralised before the summary is masked and capped alone, and the controller's own single
+     * `Closes #N` trailer is appended last, so an oversized summary can never truncate it away.
+     *
+     * @param array<string, mixed> $job
+     */
+    private function prBody(array $job, string $repository, int $number): string
+    {
+        $summary = $job['diagnostics']['first_run_answer'] ?? $job['diagnostics']['answer'] ?? null;
+        if (is_string($summary) && trim($summary) !== '') {
+            $summary = self::neutralise(trim($summary));
+        } else {
+            $summary = "Implements {$repository}#{$number}.";
+        }
+        // Cap the summary to the ceiling that leaves room for the trailer, so the whole PR body stays
+        // at or under {@see self::PR_BODY_MAX_BYTES} and can never reach GitHub oversized.
+        $trailer = "\n\nCloses #{$number}";
+
+        return self::capBody(SecretScanner::shared()->mask($summary), self::PR_BODY_MAX_BYTES - strlen($trailer)).$trailer;
+    }
+
+    /**
+     * Neutralise the GitHub side effects an untrusted engine summary could otherwise trigger at merge.
+     *
+     * A closing keyword (`close`/`closes`/`closed`/`fix`/`fixes`/`fixed`/`resolve`/`resolves`/
+     * `resolved`, any case) followed by an issue reference (`#N` or `owner/repo#N`) closes that issue,
+     * and an `@username` mention notifies and can auto-assign a user. The trailing closing trailer is
+     * dropped (so the controller's own trailer is not duplicated) and every remaining issue reference
+     * and mention is broken with a zero-width space, which GitHub does not parse but a human does not see.
+     */
+    private static function neutralise(string $summary): string
+    {
+        $summary = self::stripClosingTrailer($summary);
+        // Break an `@mention`, but not the `@` inside an email address (`foo@bar.com`).
+        $summary = preg_replace('/(?<![\w])@(?=[A-Za-z0-9])/', "@\u{200B}", $summary) ?? $summary;
+        // Break every `#N` reference (also the `owner/repo#N` form) so no closing keyword can close it.
+        $summary = preg_replace('/#(?=\d)/', "#\u{200B}", $summary) ?? $summary;
+
+        return $summary;
+    }
+
+    /**
+     * Remove a trailing issue-closing trailer the engine may have appended — any closing keyword, any
+     * case, same-repo (`#N`) or cross-repo (`owner/repo#N`) — so the controller's own single `Closes #N`
+     * trailer is not duplicated.
+     */
+    private static function stripClosingTrailer(string $summary): string
+    {
+        $keyword = '(?:close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)';
+        $reference = '(?:#\d+|[\w.-]+/[\w.-]+#\d+)';
+        $summary = rtrim($summary);
+        $stripped = preg_replace('~(?:(?:\r?\n|^)[ \t]*'.$keyword.'[ \t]+'.$reference.'[ \t]*)+$~i', '', $summary);
+
+        return rtrim($stripped ?? $summary);
+    }
+
+    /**
+     * Truncate an oversized body to a fixed byte ceiling so GitHub never receives an oversized body. The
+     * caller reserves room for the trailing `Closes #N` trailer, so the whole PR body stays within the ceiling.
+     */
+    private static function capBody(string $body, int $maxBytes): string
+    {
+        if (strlen($body) <= $maxBytes) {
+            return $body;
+        }
+
+        return mb_strcut($body, 0, $maxBytes - strlen(self::PR_BODY_TRUNCATED)).self::PR_BODY_TRUNCATED;
     }
 
     /** @param array<string, mixed> $job */

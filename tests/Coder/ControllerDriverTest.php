@@ -72,6 +72,100 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertTrue($pr['draft']);
     }
 
+    public function testPublishesEngineSummaryInTheBody(): void
+    {
+        $request = $this->job(extraDiagnostics: ['answer' => "Refactored the controller pass.\n"]);
+        self::assertSame(1, $this->driver()->poll());
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        $pr = $this->transport->pullRequests['acme/repo#'.$job['pull_request_number']];
+        self::assertSame("Refactored the controller pass.\n\nCloses #7", (string) $pr['body']);
+    }
+
+    public function testKeepsTheBoilerplateWhenThereIsNoAnswer(): void
+    {
+        $request = $this->job();
+        self::assertSame(1, $this->driver()->poll());
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        $pr = $this->transport->pullRequests['acme/repo#'.$job['pull_request_number']];
+        self::assertSame("Implements acme/repo#7.\n\nCloses #7", (string) $pr['body']);
+    }
+
+    public function testOversizedAnswerIsTruncatedAndStillPublishes(): void
+    {
+        $request = $this->job(extraDiagnostics: ['answer' => str_repeat('x', 70 * 1024)]);
+        self::assertSame(1, $this->driver()->poll());
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state']);
+        $body = (string) $this->transport->pullRequests['acme/repo#'.$job['pull_request_number']]['body'];
+        self::assertStringContainsString('…[truncated]', $body);
+        self::assertLessThanOrEqual(65536, strlen($body));
+        self::assertStringEndsWith("…[truncated]\n\nCloses #7", $body, 'The summary is capped alone, so the trailer is never truncated away.');
+    }
+
+    public function testSecretInAnswerIsMaskedBeforePublication(): void
+    {
+        $token = 'ghp_'.str_repeat('A', 40);
+        $request = $this->job(extraDiagnostics: ['answer' => "Leaked token: {$token}\n"]);
+        self::assertSame(1, $this->driver()->poll());
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        $body = (string) $this->transport->pullRequests['acme/repo#'.$job['pull_request_number']]['body'];
+        self::assertStringNotContainsString($token, $body);
+        self::assertStringContainsString('[REDACTED]', $body);
+    }
+
+    public function testEngineClosingTrailerIsNotDuplicated(): void
+    {
+        $request = $this->job(extraDiagnostics: ['answer' => "Implemented the fixture.\n\nCloses #7\n"]);
+        self::assertSame(1, $this->driver()->poll());
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        $body = (string) $this->transport->pullRequests['acme/repo#'.$job['pull_request_number']]['body'];
+        self::assertSame("Implemented the fixture.\n\nCloses #7", $body);
+        self::assertSame(1, substr_count($body, 'Closes #7'));
+    }
+
+    public function testEngineClosingKeywordsAndMentionsAreNeutralised(): void
+    {
+        $request = $this->job(extraDiagnostics: ['answer' => "Resolves #12 and fixes gpslab/other#45. @johndoe please review.\n"]);
+        self::assertSame(1, $this->driver()->poll());
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        $body = (string) $this->transport->pullRequests['acme/repo#'.$job['pull_request_number']]['body'];
+        self::assertStringNotContainsString('Resolves #12', $body);
+        self::assertStringNotContainsString('fixes gpslab/other#45', $body);
+        self::assertStringNotContainsString('@johndoe', $body);
+        self::assertStringContainsString("Resolves #\u{200B}12", $body);
+        self::assertStringContainsString("fixes gpslab/other#\u{200B}45", $body);
+        self::assertStringContainsString("@\u{200B}johndoe", $body);
+        self::assertSame(1, substr_count($body, 'Closes #7'));
+        self::assertStringEndsWith('Closes #7', $body);
+    }
+
+    public function testFixRunUsesTheFirstRunSummaryNotTheFixRunAnswer(): void
+    {
+        $request = $this->job(extraDiagnostics: [
+            'first_run_answer' => "Full original summary.\n",
+            'answer' => "Scanty fix.\n",
+        ]);
+        self::assertSame(1, $this->driver()->poll());
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        $body = (string) $this->transport->pullRequests['acme/repo#'.$job['pull_request_number']]['body'];
+        self::assertStringContainsString('Full original summary.', $body);
+        self::assertStringNotContainsString('Scanty fix.', $body);
+    }
+
     public function testDoesNothingWithoutCoderRepositories(): void
     {
         $driver = $this->driver(new Routing());

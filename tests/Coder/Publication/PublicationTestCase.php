@@ -57,7 +57,10 @@ abstract class PublicationTestCase extends TestCase
         );
     }
 
-    protected function job(string $path = 'src/change.txt', string $content = "safe change\n", ?PublicationRequest $retryOf = null): PublicationRequest
+    /**
+     * @param array<string, mixed> $extraDiagnostics
+     */
+    protected function job(string $path = 'src/change.txt', string $content = "safe change\n", ?PublicationRequest $retryOf = null, array $extraDiagnostics = []): PublicationRequest
     {
         $diagnostics = ['prompt' => 'Implement fixture'];
         if ($retryOf === null) {
@@ -92,11 +95,11 @@ abstract class PublicationTestCase extends TestCase
         }
         $lease = $this->store->assign(1, 300, 100);
         self::assertNotNull($lease);
-        $diagnostics = [
+        $diagnostics = array_merge([
             'prompt' => 'Implement fixture', 'base_head' => $base,
             'local_result' => ['kind' => 'publication_request', 'lease_generation' => $lease['lease_generation']],
             'checks' => ['full' => [['argv' => ['composer', 'test'], 'exit' => 0]]],
-        ];
+        ], $extraDiagnostics);
         self::assertTrue($this->store->updateContext(
             $id, 1, $lease['lease_token'], $head, 'session-1', $worktree, $diagnostics, now: 101, branch: $branch,
         ));
