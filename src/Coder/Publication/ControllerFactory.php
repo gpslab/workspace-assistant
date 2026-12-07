@@ -48,6 +48,7 @@ final readonly class ControllerFactory
                 $clients->reviewer->selfLogin(),
                 $clients->coder->selfLogin(),
                 $reviewConfig->trustedHumans,
+                ReviewTrust::COLD_REVIEWER,
             ),
             $reviewConfig,
         );
