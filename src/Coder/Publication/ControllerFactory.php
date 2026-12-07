@@ -26,11 +26,12 @@ final readonly class ControllerFactory
     public static function fromEnv(Env $env, Store $store, string $repository, string $stateDirectory, string $worktreeDirectory): array
     {
         $config = Config::fromEnv($env);
-        $providers = CredentialProviders::fromEnv($env, $stateDirectory);
         $transport = new GhCliTransport($repository);
         $clients = new IdentityRouter(
-            new NamedGithubClient($transport, $providers['reviewer'], $config->requestTimeoutSeconds),
-            new NamedGithubClient($transport, $providers['coder'], $config->requestTimeoutSeconds),
+            new NamedGithubClient(
+                $transport, CredentialProviders::fromEnv($env, $stateDirectory)['reviewer'], $config->requestTimeoutSeconds,
+            ),
+            CredentialProviders::coderClient($env, $stateDirectory, $transport, $config->requestTimeoutSeconds),
         );
         // Fail fast on actor aliasing and available read access. This is not a future-write proof.
         (new StartupValidation($clients))->validate(

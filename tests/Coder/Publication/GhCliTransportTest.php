@@ -232,6 +232,42 @@ final class GhCliTransportTest extends TestCase
         ], $result);
     }
 
+    /** @return iterable<string, array{string, array<string, mixed>, string}> */
+    public static function reactionActions(): iterable
+    {
+        yield 'issue reaction' => ['react_issue', ['number' => 7], 'repos/acme/right/issues/7/reactions'];
+        yield 'review comment reaction' => ['react_review_comment', ['id' => 9], 'repos/acme/right/pulls/comments/9/reactions'];
+    }
+
+    /** @param array<string, mixed> $parameters */
+    #[DataProvider('reactionActions')]
+    public function testReactionPostsEyesAndDecodesTheResponse(string $action, array $parameters, string $endpoint): void
+    {
+        mkdir($this->root.'/bin', 0700, true);
+        $script = <<<'PHP'
+            #!/usr/bin/env php
+            <?php
+            file_put_contents((string) getenv('GH_TEST_ARGUMENTS'), implode("\n", array_slice($argv, 1)));
+            echo json_encode(['id' => 123, 'content' => 'eyes', 'user' => ['login' => 'coder']], JSON_THROW_ON_ERROR);
+            PHP;
+        file_put_contents($this->root.'/bin/gh', $script);
+        chmod($this->root.'/bin/gh', 0700);
+        $environment = [
+            'PATH' => $this->root.'/bin:'.(string) getenv('PATH'),
+            'GH_TOKEN' => 'coder-token',
+            'GH_CONFIG_DIR' => $this->root.'/gh-config',
+            'GH_TEST_ARGUMENTS' => $this->root.'/gh-arguments',
+        ];
+
+        $result = $this->transport()->call($action, 'acme/right', $parameters, $environment, 30);
+
+        self::assertSame(['id' => 123, 'content' => 'eyes', 'user' => ['login' => 'coder']], $result);
+        $arguments = (string) file_get_contents($this->root.'/gh-arguments');
+        self::assertStringContainsString("-X\nPOST\n", $arguments);
+        self::assertStringContainsString($endpoint, $arguments);
+        self::assertStringContainsString("-f\ncontent=eyes", $arguments);
+    }
+
     public function testCiActionHttpErrorThrowsTypedException(): void
     {
         $environment = $this->ghEnvironment(<<<'PHP'

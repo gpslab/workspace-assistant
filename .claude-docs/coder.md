@@ -181,6 +181,15 @@ the coinciding pair. Both clients must complete non-mutating repository
 probes. These probes establish current read access only; they do not claim
 to prove every future write permission. Read-only polling explicitly selects the coder client.
 
+`Coder\Github\IdentityRouter` also names a `REACT` action that, like every other coder write, always
+selects the coder client and can never select the reviewer. It backs two coder-only reaction methods on
+the coder client: `reactToIssue`, which POSTs `content=eyes` to
+`repos/{owner}/{repo}/issues/{n}/reactions`, and `reactToReviewComment`, which POSTs `content=eyes` to
+`repos/{owner}/{repo}/pulls/comments/{id}/reactions`. The coder client is built in exactly one place —
+`CredentialProviders::coderClient()` — which `ControllerFactory::fromEnv()` reuses; it never builds the
+reviewer pair. Nothing here calls the two methods yet: their intake and review wiring, and the error
+handling around them, land in the follow-up tasks.
+
 Immediately before every push, pull-request operation, readiness change, label operation and coder
 comment, the controller rechecks the exact controller lease token and worker, cancellation state, stored and
 worktree head SHA and request generation. `DiffGuard` also revalidates a clean worktree and the full

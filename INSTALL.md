@@ -458,6 +458,12 @@ controller lease, so a controller-owned job cannot hold the single worker slot p
 `CODER_LEASE_SECONDS`. A configuration or startup-validation failure disables only this pass with a
 warning and leaves the rest of the Bot running.
 
+The coder client exposes two `eyes` reaction methods, `reactToIssue` (an issue) and
+`reactToReviewComment` (an inline review comment), which POST `content=eyes` to the issue- and
+pull-request-comment reaction endpoints. The `REACT` action that selects them always routes to the coder
+client, never the reviewer, and the coder client is built in exactly one place —
+`CredentialProviders::coderClient()` — reused by `ControllerFactory::fromEnv()`.
+
 ### Standalone coder worker
 
 The coder worker is one explicitly invoked long-running command: `php bin/coder-worker.php <coder-env-file>`.

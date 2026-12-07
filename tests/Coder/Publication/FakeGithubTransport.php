@@ -170,6 +170,9 @@ final class FakeGithubTransport implements GithubTransport
                 $this->comments[$issueKey][] = $comment;
 
                 return $comment;
+            case 'react_issue':
+            case 'react_review_comment':
+                return ['id' => count($this->calls), 'content' => 'eyes', 'user' => ['login' => $actor]];
             case 'check_runs':
                 $key = $repository.':'.(string) $parameters['head'];
                 $queued = $this->checkRunReads[$key] ?? [];
