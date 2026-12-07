@@ -10,7 +10,9 @@ use GpsLab\WorkspaceAssistant\Coder\Ci\Config as CiConfig;
 use GpsLab\WorkspaceAssistant\Coder\ControllerConfig;
 use GpsLab\WorkspaceAssistant\Coder\ControllerDriver;
 use GpsLab\WorkspaceAssistant\Coder\Publication\CleanupScheduler;
+use GpsLab\WorkspaceAssistant\Coder\Publication\LabelReconciler;
 use GpsLab\WorkspaceAssistant\Coder\Publication\LifecycleController;
+use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationRefused;
 use GpsLab\WorkspaceAssistant\Coder\Review\Config as ReviewConfig;
 use GpsLab\WorkspaceAssistant\Coder\Review\ReviewController;
@@ -37,6 +39,7 @@ final class ControllerDriverTest extends PublicationTestCase
             new LifecycleController($this->store, $this->clients, $publication, new CleanupScheduler($this->store, $this->root.'/managed', $this->worktreeRoot), fn (): int => $this->now),
             new CiController($this->store, $this->clients, $publication, new CheckClassifier(), new CiConfig(), fn (): int => $this->now),
             new ReviewController($this->store, $this->clients, $publication, new ReviewTrust('human', 'reviewer', 'coder'), new ReviewConfig(), fn (): int => $this->now),
+            new LabelReconciler($this->store, $this->clients, fn (): int => $this->now),
             fn (): int => $this->now,
         );
     }
@@ -200,7 +203,9 @@ final class ControllerDriverTest extends PublicationTestCase
     public function testDeterministicRefusalTerminatesWithCommentAndCleanup(): void
     {
         $request = $this->job('.env', "SECRET=1\n");
-        self::assertSame(1, $this->driver()->poll());
+        // The publish candidate is refused, then the now-terminal job (no PR) is also visited by the
+        // label reconciliation pass, which marks it resolved after the refusal already removed the label.
+        self::assertSame(2, $this->driver()->poll());
 
         $job = $this->store->job($request->jobId);
         self::assertNotNull($job);
@@ -230,7 +235,9 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertSame(1, $job['retry_count']);
 
         $this->now = 115;
-        self::assertSame(1, $driver->poll());
+        // The exhausted publish is refused and cancelled, then the now-terminal job is also visited by
+        // the label reconciliation pass (the refusal already removed the label, so it is only marked).
+        self::assertSame(2, $driver->poll());
         $job = $this->store->job($request->jobId);
         self::assertNotNull($job);
         self::assertSame(Store::CANCELLED, $job['state']);
@@ -429,6 +436,33 @@ final class ControllerDriverTest extends PublicationTestCase
         } finally {
             exec('rm -rf '.escapeshellarg($dir));
         }
+    }
+
+    public function testTerminalJobWithoutPrHasItsDoItLabelRemovedOnTheNextPass(): void
+    {
+        // A worker-terminal `failed` job without a PR: the controller's next pass must remove the
+        // stale `openronin:do-it` label. This is the positive control for the reconciliation pass.
+        $id = $this->store->enqueue('acme/repo', 'coder/issue-11', 11, diagnostics: [
+            'prompt' => 'Implement fixture',
+            'label_event_id' => '9001',
+        ], now: 100);
+        $this->store->registerWorker(2, 100);
+        $lease = $this->store->assign(2, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->fail($id, 2, $lease['lease_token'], 'crash', null, 101));
+        $this->transport->issues['acme/repo#11'] = [
+            'number' => 11, 'state' => 'open', 'labels' => [['name' => PublicationController::DO_IT]],
+        ];
+        $this->transport->issueEvents['acme/repo#11'] = [[
+            'id' => 9001, 'event' => 'labeled', 'actor' => ['login' => 'peter'], 'label' => ['name' => PublicationController::DO_IT],
+        ]];
+
+        self::assertSame(1, $this->driver()->poll());
+
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertNotNull($job['do_it_label_resolved_at']);
+        self::assertSame([], $this->transport->issues['acme/repo#11']['labels'], 'The stale do-it label is removed on the next controller pass.');
     }
 
     private function minimalOwnedJob(int $issue, int $workerId): int

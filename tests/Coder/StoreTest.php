@@ -39,8 +39,8 @@ final class StoreTest extends TestCase
         self::assertFileExists($this->dir.'/state.sqlite');
         self::assertFileExists($this->dir.'/coder.sqlite');
         self::assertSame($this->dir.'/coder.sqlite', $other->path());
-        self::assertSame(10, $other->schemaVersion());
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], $other->migrationVersions());
+        self::assertSame(11, $other->schemaVersion());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], $other->migrationVersions());
         self::assertSame(
             ['journal_mode' => 'wal', 'busy_timeout' => 4321, 'foreign_keys' => 1],
             $other->connectionSettings()
@@ -100,7 +100,7 @@ final class StoreTest extends TestCase
     {
         $this->store->enqueue('example/repo', 'coder/one');
         $this->store->reconnect();
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], $this->store->migrationVersions());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], $this->store->migrationVersions());
         self::assertCount(1, $this->store->jobs());
 
         $this->store->disconnect();
@@ -121,11 +121,12 @@ final class StoreTest extends TestCase
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_base_head');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_evidence');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_base_generation');
+        $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN do_it_label_resolved_at');
         $pdo->exec('DELETE FROM coder_schema_migrations WHERE version >= 2');
         $pdo = null;
 
         $upgraded = new Store($this->dir);
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], $upgraded->migrationVersions());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], $upgraded->migrationVersions());
         $index = $upgraded->connectionSettings();
         self::assertSame('wal', $index['journal_mode']);
         $pdo = new \PDO('sqlite:'.$this->dir.'/coder.sqlite');
@@ -147,12 +148,13 @@ final class StoreTest extends TestCase
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_base_head');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_evidence');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_base_generation');
+        $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN do_it_label_resolved_at');
         $pdo->exec('DELETE FROM coder_schema_migrations WHERE version >= 9');
         $pdo->exec("INSERT INTO coder_jobs (repository, branch, state, current_head, controller_worker_id, controller_lease_token, lease_expires_at, created_at, updated_at) VALUES ('example/repo', 'coder/owned', 'waiting_ci_review', 'head-sha', 1, 'controller-token', 400, 100, 100)");
         $pdo = null;
 
         $upgraded = new Store($this->dir);
-        self::assertSame(10, $upgraded->schemaVersion());
+        self::assertSame(11, $upgraded->schemaVersion());
         $backfilled = $upgraded->controllerLease(1, 1);
         self::assertNotNull($backfilled, 'Migration 9 must backfill the controller lease for an owned row.');
         self::assertSame(1, $backfilled['worker_id']);
@@ -187,7 +189,7 @@ final class StoreTest extends TestCase
 
         try {
             $results = $this->concurrently([$open, $open]);
-            self::assertSame([10, 10], array_column($results, 'version'));
+            self::assertSame([11, 11], array_column($results, 'version'));
             self::assertSame(['wal', 'wal'], array_column(array_column($results, 'settings'), 'journal_mode'));
             self::assertSame([2345, 2345], array_column(array_column($results, 'settings'), 'busy_timeout'));
 
@@ -911,6 +913,24 @@ final class StoreTest extends TestCase
         self::assertSame(111, $job['completed_at']);
         self::assertSame([], $this->store->reconcileExpiredLeases(112));
         self::assertFalse($this->store->requeue($id, 112));
+    }
+
+    public function testDoItLabelResolvedMarkerIsTerminalAndExactlyOnce(): void
+    {
+        $this->store->registerWorker(1, 100);
+        $failed = $this->store->enqueue('example/repo', 'coder/failed', now: 100);
+        $lease = $this->store->assign(1, 30, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->fail($failed, 1, $lease['lease_token'], 'crash', null, 110));
+
+        self::assertTrue($this->store->markDoItLabelResolved($failed, 120));
+        self::assertFalse($this->store->markDoItLabelResolved($failed, 121), 'The marker is set exactly once per job.');
+        self::assertSame(120, $this->job($failed)['do_it_label_resolved_at']);
+
+        // The marker is reserved for terminal tasks: an active or queued job can never be marked resolved.
+        $queued = $this->store->enqueue('example/repo', 'coder/queued', now: 100);
+        self::assertFalse($this->store->markDoItLabelResolved($queued, 130));
+        self::assertNull($this->job($queued)['do_it_label_resolved_at']);
     }
 
     /** @return array<string, mixed> */
