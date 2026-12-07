@@ -208,17 +208,24 @@ final class IntakeController
             ) !== null;
         }
         if ($created) {
-            $this->react($repository, $number);
+            $this->react($repository, $number, $deadline);
         }
     }
 
     /**
      * Best-effort confirmation that intake admitted the issue. Runs only when a job was actually
      * created, never on an ordinary poll; a failure is logged, not thrown, and never blocks intake.
+     * The reaction is also skipped (and logged) when the remaining tick budget cannot cover a full
+     * reaction timeout, so a slow reaction endpoint never holds the loop past the intake budget.
      */
-    private function react(string $repository, int $number): void
+    private function react(string $repository, int $number, float $deadline): void
     {
         if ($this->reactor === null) {
+            return;
+        }
+        if (floor($deadline - ($this->clock)()) < $this->config->requestTimeoutSeconds) {
+            Log::line("warning: coder intake reaction skipped for {$repository}#{$number}: the time budget is exhausted.");
+
             return;
         }
         try {

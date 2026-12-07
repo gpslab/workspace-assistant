@@ -700,6 +700,22 @@ final class IntakeControllerTest extends TestCase
         self::assertStringContainsString('coder intake reaction failed for acme/one#1', $log);
     }
 
+    public function testReactionIsSkippedWhenTheRemainingBudgetCannotCoverItsTimeout(): void
+    {
+        $this->api->issues['acme/one'] = [self::issue(1)];
+        $this->api->events['acme/one#1'] = [self::approval(9001)];
+        $reactor = new FakeReactor();
+        $this->api->onCall = function (): void {
+            $this->now += 0.5;
+        };
+
+        $log = $this->capturedLog(fn (): int => $this->controller(['acme/one' => 'coder'], budget: 6, timeout: 5, reactor: $reactor)->poll());
+
+        self::assertCount(1, $this->store->jobs(), 'The job is still created.');
+        self::assertSame([], $reactor->reactions, 'No reaction runs past the intake tick budget.');
+        self::assertStringContainsString('coder intake reaction skipped for acme/one#1', $log);
+    }
+
     /**
      * Log::line writes to the STDERR constant, so a write filter is put on the stream around the call.
      *
