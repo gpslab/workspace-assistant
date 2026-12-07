@@ -421,9 +421,13 @@ content-specific `lastEditedAt` instead. Original content is admissible; edited 
 the label event strictly, and equal content-edit and approval timestamps fail closed. An edit after
 approval is refused until the issue is labeled again at an unambiguously later time. The worker
 is the explicitly invoked `bin/coder-worker.php` command (see [Standalone coder worker](#standalone-coder-worker)).
-Polling does not push, create pull requests, mutate labels, comment, or perform any other GitHub write.
-Request and repository failures retain the durable cursor, are logged as warnings, and are retried on
-a later scheduled pass.
+When intake actually creates a job it also reacts 👀 on the issue with the coder identity, so the
+author can see the pickup before any commit or pull request lands; a poll that creates no job never
+reacts again, and a reaction failure is logged and ignored. Intake runs without coder credentials:
+when `CODER_GITHUB_LOGIN`/`CODER_GITHUB_TOKEN` are absent the reaction is skipped (a warning is
+logged) and intake still starts and creates jobs. Polling otherwise does not push, create pull
+requests, mutate labels, or comment. Request and repository failures retain the durable cursor, are
+logged as warnings, and are retried on a later scheduled pass.
 
 Changing `REPOSITORY_EXECUTORS` or the intake settings requires a bot restart (see "Restarting"
 above). On that restart the store automatically applies the pending `CODER_STATE_DIR/coder.sqlite`
@@ -462,7 +466,8 @@ The coder client exposes two `eyes` reaction methods, `reactToIssue` (an issue) 
 `reactToReviewComment` (an inline review comment), which POST `content=eyes` to the issue- and
 pull-request-comment reaction endpoints. The `REACT` action that selects them always routes to the coder
 client, never the reviewer, and the coder client is built in exactly one place —
-`CredentialProviders::coderClient()` — reused by `ControllerFactory::fromEnv()`.
+`CredentialProviders::coderClient()` — reused by `ControllerFactory::fromEnv()` and by the intake
+reactor that `bin/bot.php` composes next to the intake read path.
 
 ### Standalone coder worker
 

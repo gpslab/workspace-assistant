@@ -29,11 +29,27 @@ try {
     $sessionFiles = new SessionFiles();
     $github = $config->epicsAvailable() ? new GhClient($config->forgeOwners, openroninLogins: $config->openroninLogins) : null;
     $coderStateDir = Config::resolvePath((string) $env->get('CODER_STATE_DIR', dirname($config->stateDir).'/coder-state'), dirname(__DIR__));
-    $coderIntake = $github === null || $config->coderIntake->routing->coderRepositories() === [] ? null : new Coder\IntakeController(
-        $config->coderIntake,
-        new Coder\Store($coderStateDir),
-        new GhClient($config->forgeOwners, timeout: $config->coderIntake->requestTimeoutSeconds),
-    );
+    $coderIntake = null;
+    if ($github !== null && $config->coderIntake->routing->coderRepositories() !== []) {
+        $reactor = null;
+        try {
+            $reactor = Coder\Github\CredentialProviders::coderClient(
+                $env,
+                $config->stateDir,
+                new Coder\Github\GhCliTransport($config->repoPath),
+                $config->coderIntake->requestTimeoutSeconds,
+            );
+        } catch (\Throwable $e) {
+            // Intake keeps starting without reactions when the coder credential is absent or invalid.
+            Log::line('warning: coder intake reactions disabled: '.$e->getMessage());
+        }
+        $coderIntake = new Coder\IntakeController(
+            $config->coderIntake,
+            new Coder\Store($coderStateDir),
+            new GhClient($config->forgeOwners, timeout: $config->coderIntake->requestTimeoutSeconds),
+            reactor: $reactor,
+        );
+    }
     $coderController = $config->forge === Config::FORGE_GITHUB
         ? Coder\ControllerDriver::fromEnv(
             $env,

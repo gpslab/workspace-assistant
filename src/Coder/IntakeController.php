@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Coder;
 
+use GpsLab\WorkspaceAssistant\Coder\Github\GithubClient;
 use GpsLab\WorkspaceAssistant\Log;
 
 /**
@@ -26,6 +27,7 @@ final class IntakeController
         private readonly Store $store,
         private readonly IntakeApi $github,
         ?\Closure $clock = null,
+        private readonly ?GithubClient $reactor = null,
     ) {
         $this->clock = $clock ?? static fn (): float => microtime(true);
     }
@@ -192,19 +194,45 @@ final class IntakeController
             'approved_by' => $this->config->trustedAuthor,
         ];
         $previous = $this->store->latestIssueJob($repository, $number);
+        $created = false;
         if ($previous !== null && in_array($previous['state'], [Store::CANCELLED, Store::FAILED, Store::DONE], true)) {
             // A fresh trusted label event is an explicit author retry, never revival of processed keys.
-            $this->store->retryIntake($previous['id'], $eventKey, "coder/issue-{$number}", $diagnostics);
+            $created = $this->store->retryIntake($previous['id'], $eventKey, "coder/issue-{$number}", $diagnostics) !== null;
+        } else {
+            $created = $this->store->enqueueIntake(
+                repository: $repository,
+                eventKey: $eventKey,
+                branch: "coder/issue-{$number}",
+                issueNumber: $number,
+                diagnostics: $diagnostics,
+            ) !== null;
+        }
+        if ($created) {
+            $this->react($repository, $number, $deadline);
+        }
+    }
+
+    /**
+     * Best-effort confirmation that intake admitted the issue. Runs only when a job was actually
+     * created, never on an ordinary poll; a failure is logged, not thrown, and never blocks intake.
+     * The reaction is also skipped (and logged) when the remaining tick budget cannot cover a full
+     * reaction timeout, so a slow reaction endpoint never holds the loop past the intake budget.
+     */
+    private function react(string $repository, int $number, float $deadline): void
+    {
+        if ($this->reactor === null) {
+            return;
+        }
+        if (floor($deadline - ($this->clock)()) < $this->config->requestTimeoutSeconds) {
+            Log::line("warning: coder intake reaction skipped for {$repository}#{$number}: the time budget is exhausted.");
 
             return;
         }
-        $this->store->enqueueIntake(
-            repository: $repository,
-            eventKey: $eventKey,
-            branch: "coder/issue-{$number}",
-            issueNumber: $number,
-            diagnostics: $diagnostics,
-        );
+        try {
+            $this->reactor->reactToIssue($repository, $number);
+        } catch (\Throwable $e) {
+            Log::line("warning: coder intake reaction failed for {$repository}#{$number}: ".$e->getMessage());
+        }
     }
 
     /**

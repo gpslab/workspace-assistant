@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Tests\Coder;
 
+use GpsLab\WorkspaceAssistant\Coder\Github\GithubClient;
 use GpsLab\WorkspaceAssistant\Coder\IntakeApi;
 use GpsLab\WorkspaceAssistant\Coder\IntakeConfig;
 use GpsLab\WorkspaceAssistant\Coder\IntakeController;
 use GpsLab\WorkspaceAssistant\Coder\Routing;
 use GpsLab\WorkspaceAssistant\Coder\Store;
+use GpsLab\WorkspaceAssistant\Tests\StderrCaptureFilter;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
 
@@ -79,6 +81,145 @@ final class FakeIntakeApi implements IntakeApi
     }
 }
 
+/** Records issue reactions; every other operation is unexpected in standalone intake. */
+final class FakeReactor implements GithubClient
+{
+    /** @var list<array{repository:string, number:int}> */
+    public array $reactions = [];
+    /** @var array<string, true> repository#issue => fail the reaction */
+    public array $fail = [];
+
+    public function reactToIssue(string $repository, int $number): array
+    {
+        if (isset($this->fail[$repository.'#'.$number])) {
+            throw new \RuntimeException('reaction failed');
+        }
+        $this->reactions[] = ['repository' => $repository, 'number' => $number];
+
+        return ['id' => count($this->reactions), 'content' => 'eyes'];
+    }
+
+    public function reactToReviewComment(string $repository, int $commentId): array
+    {
+        throw new \LogicException('Intake never reacts to review comments.');
+    }
+
+    public function selfLogin(): string
+    {
+        throw new \LogicException('Intake never reads the reactor login.');
+    }
+
+    public function probeRepository(string $repository): void
+    {
+        throw new \LogicException('Intake never probes the reactor repository.');
+    }
+
+    public function issue(string $repository, int $number): array
+    {
+        throw new \LogicException('Intake never reads through the reactor.');
+    }
+
+    public function issueEvents(string $repository, int $issueNumber): array
+    {
+        throw new \LogicException('Intake never reads through the reactor.');
+    }
+
+    public function branchHead(string $repository, string $branch): ?string
+    {
+        throw new \LogicException('Intake never reads through the reactor.');
+    }
+
+    public function findPullRequest(string $repository, string $branch): ?array
+    {
+        throw new \LogicException('Intake never reads through the reactor.');
+    }
+
+    public function pullRequest(string $repository, int $number): ?array
+    {
+        throw new \LogicException('Intake never reads through the reactor.');
+    }
+
+    public function comments(string $repository, int $issueNumber): array
+    {
+        throw new \LogicException('Intake never reads through the reactor.');
+    }
+
+    public function reviews(string $repository, int $pullRequestNumber): array
+    {
+        throw new \LogicException('Intake never reads through the reactor.');
+    }
+
+    public function reviewComments(string $repository, int $pullRequestNumber): array
+    {
+        throw new \LogicException('Intake never reads through the reactor.');
+    }
+
+    public function push(string $repository, string $branch, string $worktree, string $expectedHead): void
+    {
+        throw new \LogicException('Intake never pushes through the reactor.');
+    }
+
+    public function deleteBranch(string $repository, string $branch, string $expectedHead): void
+    {
+        throw new \LogicException('Intake never deletes branches through the reactor.');
+    }
+
+    public function createDraftPullRequest(string $repository, string $branch, string $base, string $title, string $body): array
+    {
+        throw new \LogicException('Intake never creates pull requests through the reactor.');
+    }
+
+    public function updateDraftPullRequest(string $repository, int $number, string $title, string $body): array
+    {
+        throw new \LogicException('Intake never updates pull requests through the reactor.');
+    }
+
+    public function markReady(string $repository, int $number): void
+    {
+        throw new \LogicException('Intake never marks ready through the reactor.');
+    }
+
+    public function checkRuns(string $repository, string $headSha): array
+    {
+        throw new \LogicException('Intake never reads through the reactor.');
+    }
+
+    public function workflowRuns(string $repository, string $headSha): array
+    {
+        throw new \LogicException('Intake never reads through the reactor.');
+    }
+
+    public function workflowRun(string $repository, int $runId): array
+    {
+        throw new \LogicException('Intake never reads through the reactor.');
+    }
+
+    public function checkAnnotations(string $repository, int $checkRunId): array
+    {
+        throw new \LogicException('Intake never reads through the reactor.');
+    }
+
+    public function rerunFailedJobs(string $repository, int $runId): void
+    {
+        throw new \LogicException('Intake never reruns jobs through the reactor.');
+    }
+
+    public function addLabel(string $repository, int $issueNumber, string $label): void
+    {
+        throw new \LogicException('Intake never labels through the reactor.');
+    }
+
+    public function removeLabel(string $repository, int $issueNumber, string $label): void
+    {
+        throw new \LogicException('Intake never labels through the reactor.');
+    }
+
+    public function comment(string $repository, int $issueNumber, string $body): array
+    {
+        throw new \LogicException('Intake never comments through the reactor.');
+    }
+}
+
 #[CoversClass(IntakeController::class)]
 #[CoversClass(IntakeConfig::class)]
 #[CoversClass(Routing::class)]
@@ -104,13 +245,14 @@ final class IntakeControllerTest extends TestCase
     }
 
     /** @param array<string, string> $routing */
-    private function controller(array $routing, int $work = 4, int $budget = 2, int $timeout = 1): IntakeController
+    private function controller(array $routing, int $work = 4, int $budget = 2, int $timeout = 1, ?GithubClient $reactor = null): IntakeController
     {
         return new IntakeController(
             new IntakeConfig(new Routing($routing), 'peter', 5, $budget, $work, $timeout),
             $this->store,
             $this->api,
             fn (): float => $this->now,
+            $reactor,
         );
     }
 
@@ -499,5 +641,100 @@ final class IntakeControllerTest extends TestCase
         self::assertSame(2, $slow->poll());
         self::assertSame([2, 3], array_column($this->store->jobs(), 'issue_number'));
         self::assertCount(2, $this->store->jobs(), 'Repeated intake of B is deduplicated after the slow repository.');
+    }
+
+    public function testAdmissionReactsOnTheIssueExactlyWhenAJobIsCreated(): void
+    {
+        $this->api->issues['acme/one'] = [self::issue(1)];
+        $this->api->events['acme/one#1'] = [self::approval(9001)];
+        $reactor = new FakeReactor();
+
+        self::assertSame(1, $this->controller(['acme/one' => 'coder'], reactor: $reactor)->poll());
+
+        self::assertSame([['repository' => 'acme/one', 'number' => 1]], $reactor->reactions);
+        self::assertCount(1, $this->store->jobs());
+    }
+
+    public function testRepeatedPollsReactOnlyWhenAJobIsCreated(): void
+    {
+        $this->api->issues['acme/one'] = [self::issue(1)];
+        $this->api->events['acme/one#1'] = [self::approval(42)];
+        $reactor = new FakeReactor();
+        $controller = $this->controller(['acme/one' => 'coder'], reactor: $reactor);
+
+        self::assertSame(1, $controller->poll());
+        $this->now += 5;
+        self::assertSame(1, $controller->poll());
+
+        self::assertCount(1, $this->store->jobs());
+        self::assertCount(1, $reactor->reactions, 'A poll that creates no second job must not react again.');
+    }
+
+    public function testExplicitRetryReactsOnTheFreshJob(): void
+    {
+        $this->api->issues['acme/one'] = [self::issue(1)];
+        $this->api->events['acme/one#1'] = [self::approval(9001)];
+        $reactor = new FakeReactor();
+        $controller = $this->controller(['acme/one' => 'coder'], reactor: $reactor);
+        $controller->poll();
+        $this->store->cancel($this->store->jobs()[0]['id'], 110, 'author');
+
+        $this->api->events['acme/one#1'] = [self::approval(9002)];
+        $this->now += 5;
+        $controller->poll();
+
+        self::assertCount(2, $this->store->jobs());
+        self::assertCount(2, $reactor->reactions);
+    }
+
+    public function testReactionFailureIsLoggedAndIntakeStillProceeds(): void
+    {
+        $this->api->issues['acme/one'] = [self::issue(1)];
+        $this->api->events['acme/one#1'] = [self::approval(9001)];
+        $reactor = new FakeReactor();
+        $reactor->fail['acme/one#1'] = true;
+
+        $log = $this->capturedLog(fn (): int => $this->controller(['acme/one' => 'coder'], reactor: $reactor)->poll());
+
+        self::assertCount(1, $this->store->jobs());
+        self::assertStringContainsString('coder intake reaction failed for acme/one#1', $log);
+    }
+
+    public function testReactionIsSkippedWhenTheRemainingBudgetCannotCoverItsTimeout(): void
+    {
+        $this->api->issues['acme/one'] = [self::issue(1)];
+        $this->api->events['acme/one#1'] = [self::approval(9001)];
+        $reactor = new FakeReactor();
+        $this->api->onCall = function (): void {
+            $this->now += 0.5;
+        };
+
+        $log = $this->capturedLog(fn (): int => $this->controller(['acme/one' => 'coder'], budget: 6, timeout: 5, reactor: $reactor)->poll());
+
+        self::assertCount(1, $this->store->jobs(), 'The job is still created.');
+        self::assertSame([], $reactor->reactions, 'No reaction runs past the intake tick budget.');
+        self::assertStringContainsString('coder intake reaction skipped for acme/one#1', $log);
+    }
+
+    /**
+     * Log::line writes to the STDERR constant, so a write filter is put on the stream around the call.
+     *
+     * @param \Closure(): mixed $run
+     */
+    private function capturedLog(\Closure $run): string
+    {
+        if (!in_array('stderr_capture', stream_get_filters(), true)) {
+            stream_filter_register('stderr_capture', StderrCaptureFilter::class);
+        }
+        StderrCaptureFilter::$buffer = '';
+        $filter = stream_filter_append(STDERR, 'stderr_capture', STREAM_FILTER_WRITE);
+        self::assertNotFalse($filter);
+        try {
+            $run();
+        } finally {
+            stream_filter_remove($filter);
+        }
+
+        return StderrCaptureFilter::$buffer;
     }
 }
