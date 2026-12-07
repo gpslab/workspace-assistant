@@ -490,6 +490,19 @@ the diagnostic retention (`CODER_DIAGNOSTIC_RETENTION_SECONDS`) are enforced by 
 settings describe the standalone lane only; no production service, OS user, credential or systemd
 install is configured by the package.
 
+### Standalone coder status
+
+`php bin/coder-status.php [--state-dir=<dir>]` prints a read-only report of the durable coder store
+to stdout (the state directory also comes from `CODER_STATE_DIR`). It opens `coder.sqlite` read-only,
+leaves no `-wal`/`-shm` side file behind, never changes ownership or permissions, never creates a
+missing store and never applies a pending migration, and reads no `.env` and no GitHub credential. An
+absent store exits non-zero with `no coder state`; an unreadable or corrupt one exits non-zero with
+`coder state unreadable: <reason>`. The report lists workers, per-job state / progress /
+diagnostics phase / engine pid + pgid / head / lease with a liveness verdict, the counts across all
+states, and the last few terminal jobs. Liveness is decidable only for a job that holds a lease: an
+idle worker has no lease, so its process liveness is not decidable from the store (check
+`systemctl status workspace-assistant-coder.service`).
+
 ### Epic run models
 
 The three `MODEL_EPIC_*` keys choose the model of an epic run per run kind; each non-empty value must be a

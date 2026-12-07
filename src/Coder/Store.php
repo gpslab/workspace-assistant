@@ -232,14 +232,37 @@ final class Store
 
     private ?\PDO $pdo = null;
 
+    private bool $readOnly = false;
+
     public function __construct(
         private readonly string $stateDir = 'state',
         private readonly int $busyTimeoutMs = 5000,
+        bool $readOnly = false,
     ) {
         if ($busyTimeoutMs < 0) {
             throw new \InvalidArgumentException('The SQLite busy timeout cannot be negative.');
         }
+        $this->readOnly = $readOnly;
         $this->connection();
+    }
+
+    /**
+     * A read-only open of `coder.sqlite` for status inspection. It never creates a missing state
+     * directory or database, never chmods, never enables WAL, never runs migrations and never leaves
+     * a `-wal`/`-shm` side file behind, so a status peek cannot apply a pending migration and cannot
+     * change what the worker or controller will write next. The read model it serves (`jobs()`,
+     * `workers()`, `job()`) is pure reads; a write on a read-only connection fails closed ("attempt
+     * to write a readonly database"). Failure states are reported distinctly and never created: an
+     * absent store throws "no coder state", an unreadable one (permission denied, locked, not a
+     * database) throws "coder state unreadable: <reason>".
+     */
+    public static function readOnly(string $stateDir): self
+    {
+        if (!is_file($stateDir.'/coder.sqlite')) {
+            throw new \RuntimeException('no coder state');
+        }
+
+        return new self($stateDir, 5000, true);
     }
 
     public function path(): string
@@ -1674,6 +1697,9 @@ final class Store
         if ($this->pdo !== null) {
             return $this->pdo;
         }
+        if ($this->readOnly) {
+            return $this->openReadOnly();
+        }
         if (!is_dir($this->stateDir) && !mkdir($this->stateDir, 02770, true) && !is_dir($this->stateDir)) {
             throw new \RuntimeException("Unable to create coder state directory '{$this->stateDir}'.");
         }
@@ -1691,6 +1717,32 @@ final class Store
         $pdo->exec('PRAGMA synchronous = NORMAL');
         $this->pdo = $pdo;
         $this->migrate();
+
+        return $pdo;
+    }
+
+    private function openReadOnly(): \PDO
+    {
+        $path = $this->path();
+        // A read-only peek must leave no side files behind and never change ownership/permissions:
+        // opening a WAL store with SQLITE_OPEN_READONLY would otherwise (re)create the -wal/-shm
+        // side files under the caller's umask, leaving files the service user cannot write. When no
+        // -wal exists the main database is fully checkpointed, so the immutable flag reads it without
+        // touching any side file; when a -wal does exist its committed transactions are read through
+        // the read-only URI, which needs no -shm.
+        $query = is_file($path.'-wal') ? 'mode=ro' : 'immutable=1';
+        try {
+            $pdo = new \PDO('sqlite:file:'.$path.'?'.$query);
+            $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+            $pdo->setAttribute(\PDO::ATTR_DEFAULT_FETCH_MODE, \PDO::FETCH_ASSOC);
+            $pdo->exec('PRAGMA busy_timeout = '.$this->busyTimeoutMs);
+            // Force SQLite's header validation up front, so a non-database file fails closed here
+            // (as an unreadable store) instead of on the first report read.
+            $pdo->query('SELECT count(*) FROM sqlite_master');
+        } catch (\PDOException $e) {
+            throw new \RuntimeException('coder state unreadable: '.$e->getMessage(), 0, $e);
+        }
+        $this->pdo = $pdo;
 
         return $pdo;
     }
