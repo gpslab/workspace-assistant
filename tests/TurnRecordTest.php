@@ -51,4 +51,22 @@ final class TurnRecordTest extends TestCase
         self::assertSame(['ls'], $turn->commands());
         self::assertSame([], $turn->successfulCommands(), 'an unknown status produced nothing, so it is not a published status');
     }
+
+    public function testALineContinuationIsJoinedIntoOneCommand(): void
+    {
+        $command = "gh api repos/o/r/pulls/1/reviews \\\n  -f commit_id=".str_repeat('a', 40)." \\\n  -f event=APPROVE \\\n  -F body=@- <<'EOF'\nok\nEOF";
+        $turn = TurnRecord::fromToolCalls([['tool' => 'shell', 'command' => $command, 'status' => TurnRecord::STATUS_COMPLETED]], '');
+
+        $expected = 'gh api repos/o/r/pulls/1/reviews    -f commit_id='.str_repeat('a', 40)."    -f event=APPROVE    -F body=@- <<'EOF'\nok\nEOF";
+        self::assertSame([$expected], $turn->commands(), 'each `\` + newline becomes one space, the heredoc body keeps its `\n`');
+        self::assertSame([$expected], $turn->successfulCommands());
+    }
+
+    public function testACrLfLineContinuationIsJoinedToo(): void
+    {
+        $command = "gh api repos/o/r/pulls/1/reviews \\\r\n  -f event=APPROVE";
+        $turn = TurnRecord::fromToolCalls([['tool' => 'shell', 'command' => $command, 'status' => TurnRecord::STATUS_COMPLETED]], '');
+
+        self::assertSame(['gh api repos/o/r/pulls/1/reviews    -f event=APPROVE'], $turn->commands());
+    }
 }

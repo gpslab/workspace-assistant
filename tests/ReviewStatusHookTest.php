@@ -671,6 +671,31 @@ final class ReviewStatusHookTest extends TestCase
         self::assertSame(ReviewStatusHook::PASS, ReviewStatusHook::decideTurn($turn, false));
     }
 
+    public function testOpencodeTurnWithAMultiLinePublishPasses(): void
+    {
+        // The publish command is continued with `\` + newline; before the join in
+        // TurnRecord::fromToolCalls() the STATUS_API_RE ([^\n]*) never crossed the newline, so the
+        // status was read as unset and the turn repeated — publishing the review a second time.
+        $publish = "gh api repos/o/r/pulls/1/reviews \\\n  -f commit_id=".self::SHA." \\\n  -f event=APPROVE \\\n  -f body=\"C1 — fixed\"";
+        $turn = self::opencodeRecord([...self::opencodeEvents('gh pr view 1', $publish), self::opencodeText('🟢 Merge — a#1')]);
+
+        self::assertSame(ReviewStatusHook::PASS, ReviewStatusHook::decideTurn($turn, false));
+        self::assertSame(ReviewStatusHook::PASS, ReviewStatusHook::decideTurn($turn, true));
+    }
+
+    public function testOpencodeTurnWithAMultiLinePublishStillChecksIds(): void
+    {
+        // The same joined command goes through the id-coverage check, which did not run on these
+        // multi-line commands before the fix (missingIdsIn reads only successfulCommands()).
+        $publish = "gh api repos/o/r/pulls/1/reviews \\\n  -f commit_id=".self::SHA." \\\n  -f event=APPROVE \\\n  -f body=\"C1 — fixed\"";
+        $turn = self::opencodeRecord([...self::opencodeEvents('gh pr view 1', $publish), self::opencodeText('🟢 Merge — a#1')]);
+
+        self::assertSame(ReviewStatusHook::PASS, ReviewStatusHook::decideTurn($turn, false, ['C1']));
+        self::assertSame(['C2'], ReviewStatusHook::missingIdsIn($turn, ['C1', 'C2']));
+        self::assertSame(ReviewStatusHook::BLOCK, ReviewStatusHook::decideTurn($turn, false, ['C1', 'C2']));
+        self::assertSame(ReviewStatusHook::MISSING, ReviewStatusHook::decideTurn($turn, true, ['C1', 'C2']));
+    }
+
     public function testOpencodeTurnIsCheckedAgainstTheColdFindingsToo(): void
     {
         $turn = self::opencodeRecord([...self::opencodeEvents(self::publishCommand('APPROVE', 'C1 — fixed')), self::opencodeText('🟢 Merge — a#1')]);

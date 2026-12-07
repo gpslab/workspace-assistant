@@ -61,8 +61,11 @@ final class TurnRecord
             if ($call['tool'] !== self::SHELL_TOOL || $call['command'] === null || $call['command'] === '') {
                 continue;
             }
+            // A command continued with `\` + newline is one line for the patterns (the mirror of the
+            // join ReviewStatusHook::bashCalls() does on a Claude Code transcript). The heredoc body
+            // and other `\n` are left alone: apiBody()/reviewBody() need them to read the review body.
             $shellCalls[] = [
-                'command' => $call['command'],
+                'command' => str_replace(["\\\r\n", "\\\n"], ' ', $call['command']),
                 'status' => $call['status'] ?? self::STATUS_UNKNOWN,
             ];
         }
