@@ -513,12 +513,17 @@ and a worker cancellation (`Store::cancel()`) leave a `failed`/`cancelled` job w
 `openronin:do-it` label is still on the issue. `LabelReconciler` is a separate, lease-free controller
 pass over `Store::jobs(FAILED)`/`jobs(CANCELLED)` (never `done`) that removes the label only while the
 latest `labeled` event still equals the job's `label_event_id` and the read labels still contain it,
-then records a durable once-per-job marker (`coder_jobs.do_it_label_resolved_at`, migration v11). A
-fresh retry label — a newer event id — is never removed, and a transient read or removal error leaves
-the marker unset so the next pass retries. A permanent HTTP refusal (403/404/410 — a deleted or
-transferred issue, or revoked repository access) resolves the job instead of retrying forever, and a
-repository no longer routed to the coder is skipped entirely, so a stuck job can never starve newer
-terminal jobs across passes.
+then records a durable once-per-job marker (`coder_jobs.do_it_label_resolved_at`, migration v11). Before
+removing the label or marking the job resolved it posts one masked, idempotent comment through the coder
+identity (`<!-- openronin:do-it-reconcile:<jobId> -->`, deduplicated by marker and coder author, never a
+message hash) stating `last_error` for a failed job or `diagnostics.cancellation.reason` (falling back to
+the process cleanup `reconciliation_error`) for a cancelled job, so the author can still see why the task
+was dropped. A fresh retry label — a newer event id — is never removed and posts no comment; a
+controller-terminated job (refusal, author cancellation, merge or close) already explained itself, so the
+reconciler only marks it resolved. A transient read, comment or removal error leaves the marker unset so
+the next pass retries. A permanent HTTP refusal (403/404/410 — a deleted or transferred issue, or revoked
+repository access) resolves the job instead of retrying forever, and a repository no longer routed to the
+coder is skipped entirely, so a stuck job can never starve newer terminal jobs across passes.
 
 ## Resource admission and disk-backed TMPDIR
 
