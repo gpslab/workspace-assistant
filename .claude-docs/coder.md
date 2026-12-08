@@ -430,8 +430,9 @@ when a new head is collected.
 cannot request changes on its own pull request); the human author may coincide with either. When the
 human author coincides with the reviewer, the review engine is not handed the reviewer token (see
 [manual Assistant review](#trusted-review-findings-fixes-and-bounded-rebuttals)), so a review run cannot
-act as the trusted intake author. A
-machine finding is accepted only from the configured cold reviewer (the reviewer service user). A manual
+act as the trusted intake author. A machine finding is accepted from either of two identities: the cold
+reviewer `claude[bot]` (`ReviewTrust::COLD_REVIEWER`, the single public source of truth, posted by the
+`claude-review.yml` `anthropics/claude-code-action` workflow) or the reviewer service user. A manual
 Assistant review is accepted only when published by the reviewer service user with the authenticated
 marker `Coder\Review\ReviewMarker` (`<!-- openronin:review run=<run-id> sha=<sha> -->`), validated
 against the actual reviewer login and bound to the actual review run id and reviewed SHA; a copied or
@@ -477,20 +478,26 @@ them.
 `ReviewController::poll()` is the trusted review loop. It reads the pull request's head and, once the
 pull request is no longer draft, reads every page of reviews (`repos/{owner}/{repo}/pulls/{n}/reviews`)
 and inline review comments (`repos/{owner}/{repo}/pulls/{n}/comments`) through the coder client. Only
-trusted authors — the configured cold reviewer (machine findings) or an explicitly allowlisted trusted
-human — are mapped into immutable `Finding`s; the human author, the coder and arbitrary humans are
-ignored, never rejected as an error. A top-level review body is a finding only when the review requests
-changes (`state = changes_requested`); an approval or a generic commented review carries no fix demand,
-and its specifics arrive through the inline review comments. The findings are persisted through
-`collect()`, which binds them to the collected head and marks older findings outdated. The active,
-not-yet-processed findings of that head then drive a single bounded coder fix run
-(`Store::requestFixRun()` with `kind = finding` and the finding ids), exactly like the CI regression
-path; a processed-event key per finding (`review:finding:<job>:<head>:<id>`) survives restarts so a
-repeated poll cannot duplicate a fix run. The fix run returns the job to `running`, the worker produces
-the fix commit, and the ordinary publication/CI cycle runs again on the new head. A rebuttal requires
-engine judgement and stays on the engine-mediated path (`respond()` / `dispute()`); the controller never
-autonomously posts a rebuttal verdict, so automatic merge, automatic hot review and controller-mediated
-manual review remain out of scope.
+trusted authors — the cold reviewer `claude[bot]` (machine findings), the reviewer service user (a manual
+Assistant review) or an explicitly allowlisted trusted human — are mapped into immutable `Finding`s; the
+human author, the coder and arbitrary humans are ignored, never rejected as an error. A top-level review
+body is a finding only when the review requests changes (`state = changes_requested`); an approval or a
+generic commented review carries no fix demand, and its specifics arrive through the inline review
+comments. Each trusted finding is classified by its own severity wording and skipped at collection when
+its body carries a non-blocking marker (`should-fix`, `should fix`, `minor`, `nit`, `non-blocking`,
+`not a blocker`, `optional`, `nice to have`, plus their Russian equivalents); everything else — an
+explicit `must-fix`/`must fix`/`blocker`, an unrecognized body or no marker at all — is blocking, so the
+filter fails closed to blocking. Matching is case-insensitive and word-bounded, so `nit` never fires on
+a word like "initialization". Non-blocking findings are not recorded and never drive a fix run. The
+blocking findings are persisted through `collect()`, which binds them to the collected head and marks
+older findings outdated. The active, not-yet-processed findings of that head then drive a single bounded
+coder fix run (`Store::requestFixRun()` with `kind = finding` and the finding ids), exactly like the CI
+regression path; a processed-event key per finding (`review:finding:<job>:<head>:<id>`) survives restarts
+so a repeated poll cannot duplicate a fix run. The fix run returns the job to `running`, the worker
+produces the fix commit, and the ordinary publication/CI cycle runs again on the new head. A rebuttal
+requires engine judgement and stays on the engine-mediated path (`respond()` / `dispute()`); the
+controller never autonomously posts a rebuttal verdict, so automatic merge, automatic hot review and
+controller-mediated manual review remain out of scope.
 
 ## Terminal reconciliation and explicit retry
 

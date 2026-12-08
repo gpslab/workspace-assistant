@@ -504,6 +504,102 @@ final class ReviewControllerTest extends PublicationTestCase
         self::assertSame(['review:41'], $job['fix_run_evidence']['finding_ids'] ?? null);
     }
 
+    public function testPollCollectsAClauseColdReviewerMustFixCommentAndRequestsAFixRun(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviewComments['acme/repo#70'] = [
+            self::reviewComment(43, 'claude[bot]', $request->head, 'must-fix: this leaks the token.'),
+        ];
+
+        self::assertSame(Store::RUNNING, $this->reviewController()->poll($request));
+
+        self::assertSame(['review_comment:43'], array_map(
+            static fn (Finding $finding): string => $finding->id,
+            $this->store->findings($request->jobId),
+        ));
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(['review_comment:43'], $job['fix_run_evidence']['finding_ids'] ?? null);
+    }
+
+    public function testPollSkipsANonBlockingColdReviewerComment(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviewComments['acme/repo#70'] = [
+            self::reviewComment(43, 'claude[bot]', $request->head, 'should-fix: consider a clearer name.'),
+        ];
+
+        self::assertNull($this->reviewController()->poll($request));
+
+        self::assertSame([], $this->store->findings($request->jobId));
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state'], 'A non-blocking finding must not reach requestFixes().');
+        self::assertFalse($job['fix_run_requested']);
+    }
+
+    public function testPollSkipsANonBlockingMarkerCaseInsensitively(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviewComments['acme/repo#70'] = [
+            self::reviewComment(43, 'claude[bot]', $request->head, 'MINOR: naming could be clearer.'),
+        ];
+
+        self::assertNull($this->reviewController()->poll($request));
+
+        self::assertSame([], $this->store->findings($request->jobId));
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertFalse($job['fix_run_requested']);
+    }
+
+    public function testPollTreatsAnUnmarkedColdReviewerCommentAsBlocking(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviewComments['acme/repo#70'] = [
+            self::reviewComment(43, 'claude[bot]', $request->head, 'This needs a rethink.'),
+        ];
+
+        self::assertSame(Store::RUNNING, $this->reviewController()->poll($request));
+
+        self::assertSame(['review_comment:43'], array_map(
+            static fn (Finding $finding): string => $finding->id,
+            $this->store->findings($request->jobId),
+        ));
+    }
+
+    public function testPollTreatsExplicitMustFixMustFixAndBlockerAsBlocking(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviewComments['acme/repo#70'] = [
+            self::reviewComment(43, 'claude[bot]', $request->head, 'must fix the race.'),
+            self::reviewComment(44, 'claude[bot]', $request->head, 'blocker: the query is unsafe.'),
+        ];
+
+        self::assertSame(Store::RUNNING, $this->reviewController()->poll($request));
+
+        self::assertSame(['review_comment:43', 'review_comment:44'], array_map(
+            static fn (Finding $finding): string => $finding->id,
+            $this->store->findings($request->jobId),
+        ));
+    }
+
+    public function testPollTreatsNitInsideAWordAsBlocking(): void
+    {
+        $request = $this->publishedReadyJob();
+        // "nit" appears inside "initialization": the marker is word-bounded, so this stays blocking.
+        $this->transport->reviewComments['acme/repo#70'] = [
+            self::reviewComment(43, 'claude[bot]', $request->head, 'Fix the initialization order.'),
+        ];
+
+        self::assertSame(Store::RUNNING, $this->reviewController()->poll($request));
+
+        self::assertSame(['review_comment:43'], array_map(
+            static fn (Finding $finding): string => $finding->id,
+            $this->store->findings($request->jobId),
+        ));
+    }
+
     public function testPollIgnoresAnApprovedReviewBody(): void
     {
         $request = $this->publishedReadyJob();

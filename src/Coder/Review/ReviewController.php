@@ -19,13 +19,26 @@ use GpsLab\WorkspaceAssistant\Coder\Store;
  * no commit and does not advance the pull request automatically; re-review remains a manual author
  * action (reopen / mark ready / invoke the manual Assistant review).
  *
- * The polling pass collects trusted findings from a ready pull request and drives a bounded, idempotent
- * coder fix run for the accepted findings, mirroring the CI pass. A rebuttal requires engine judgement
- * and stays on the engine-mediated path (`respond()` / `dispute()`), never an autonomous controller
- * verdict.
+ * The polling pass collects trusted findings from a ready pull request, skips non-blocking findings
+ * (those whose body carries a non-blocking marker) at collection, and drives a bounded, idempotent coder
+ * fix run for the remaining blocking findings, mirroring the CI pass. A rebuttal requires engine
+ * judgement and stays on the engine-mediated path (`respond()` / `dispute()`), never an autonomous
+ * controller verdict.
  */
 final readonly class ReviewController
 {
+    /**
+     * Non-blocking severity markers. A trusted finding whose body carries any of these is skipped at
+     * collection: it is not recorded and never drives a fix run. Everything else — an explicit
+     * `must-fix`/`must fix`/`blocker`, an unrecognized body, or no marker at all — is blocking, so the
+     * filter fails closed to blocking. Matching is case-insensitive and word-bounded.
+     */
+    private const array NON_BLOCKING_MARKERS = [
+        'should-fix', 'should fix', 'minor', 'nit', 'non-blocking', 'not a blocker',
+        'optional', 'nice to have',
+        'некрупно', 'мелочь', 'не блокирующее', 'на усмотрение',
+    ];
+
     /** @var \Closure():int */
     private \Closure $clock;
 
@@ -47,8 +60,8 @@ final readonly class ReviewController
      *
      * A manual Assistant review additionally proves its authenticated marker: `$reviewBody` carries
      * `<!-- openronin:review run=… sha=… -->`, validated against `$runId` and the reviewed SHA (the
-     * collected head). Machine findings from the configured cold reviewer carry no marker and pass
-     * `$reviewBody` as null.
+     * collected head). Machine findings from the cold reviewer or the reviewer service user carry no
+     * marker and pass `$reviewBody` as null.
      *
      * @param list<Finding> $findings
      */
@@ -81,9 +94,10 @@ final readonly class ReviewController
     /**
      * Poll the trusted review loop for one `waiting_ci_review` job. A ready (non-draft) pull request is
      * read for its reviews and inline review comments, trusted authors are mapped into immutable
-     * findings, and the active, not-yet-processed findings drive a single bounded coder fix run exactly
-     * like the CI regression path. Already-processed findings are skipped and the processed-event keys
-     * survive restarts, so a repeated poll cannot duplicate a fix run.
+     * findings, non-blocking findings are skipped at collection, and the active, not-yet-processed
+     * blocking findings drive a single bounded coder fix run exactly like the CI regression path.
+     * Already-processed findings are skipped and the processed-event keys survive restarts, so a
+     * repeated poll cannot duplicate a fix run.
      */
     public function poll(PublicationRequest $request): ?string
     {
@@ -130,13 +144,13 @@ final readonly class ReviewController
         $findings = [];
         foreach ($this->clients->polling()->reviews($repository, $number) as $review) {
             $finding = $this->findingFromReview($review, $head);
-            if ($finding !== null) {
+            if ($finding !== null && !self::isNonBlocking($finding->body)) {
                 $findings[] = $finding;
             }
         }
         foreach ($this->clients->polling()->reviewComments($repository, $number) as $comment) {
             $finding = $this->findingFromReviewComment($comment, $head);
-            if ($finding !== null) {
+            if ($finding !== null && !self::isNonBlocking($finding->body)) {
                 $findings[] = $finding;
             }
         }
@@ -181,7 +195,7 @@ final readonly class ReviewController
         return Finding::fromGitHub(Finding::SOURCE_REVIEW_COMMENT, $id, $author, $body, $path, $line, $commitId, $originalCommitId, $head);
     }
 
-    /** A trusted finding comes from the cold reviewer or an explicitly allowlisted trusted human. */
+    /** A trusted finding comes from the cold reviewer, the reviewer service user or an allowlisted trusted human. */
     private function isTrustedAuthor(string $author): bool
     {
         if ($this->trust->isTrustedHuman($author)) {
@@ -189,6 +203,23 @@ final readonly class ReviewController
         }
 
         return $this->trust->machineFindingError($author) === null;
+    }
+
+    /**
+     * A trusted finding is blocking unless its body carries a non-blocking marker. The filter fails
+     * closed to blocking: an explicit `must-fix`/`must fix`/`blocker`, an unrecognized body, or no
+     * marker at all stays blocking. Matching is case-insensitive and word-bounded, so `nit` never fires
+     * on a word like "initialization".
+     */
+    private static function isNonBlocking(string $body): bool
+    {
+        foreach (self::NON_BLOCKING_MARKERS as $marker) {
+            if (preg_match('/\b'.preg_quote($marker, '/').'\b/iu', $body) === 1) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /** Request one fix run for the active, not-yet-processed findings, mirroring the CI regression path. */

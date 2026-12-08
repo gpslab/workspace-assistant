@@ -16,6 +16,7 @@ use GpsLab\WorkspaceAssistant\Epic\TaskState;
 final class GhClient implements Forge, IntakeApi
 {
     private const string COLD_REVIEW_WORKFLOW = 'claude-review.yml';
+    /** Keep in sync with the public {@see Coder\Review\ReviewTrust::COLD_REVIEWER}. */
     private const string COLD_REVIEWER = 'claude[bot]';
     /** The cold reviewer's login in GraphQL (`__typename: Bot`); REST reports {@see COLD_REVIEWER}. */
     private const string COLD_REVIEWER_GRAPHQL = 'claude';
