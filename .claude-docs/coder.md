@@ -518,7 +518,9 @@ removing the label or marking the job resolved it posts one masked, idempotent c
 identity (`<!-- openronin:do-it-reconcile:<jobId> -->`, deduplicated by marker and coder author, never a
 message hash) stating `last_error` for a failed job or `diagnostics.cancellation.reason` (falling back to
 the process cleanup `reconciliation_error`) for a cancelled job, so the author can still see why the task
-was dropped. A fresh retry label — a newer event id — is never removed and posts no comment; a
+was dropped. The reason is masked, capped to a byte budget below GitHub's body limit with a truncation
+sentinel, and wrapped in a fenced code block, so a long raw engine error can neither overflow the body nor
+render markdown or fire @mentions. A fresh retry label — a newer event id — is never removed and posts no comment; a
 controller-terminated job (refusal, author cancellation, merge or close) already explained itself, so the
 reconciler only marks it resolved. A transient read, comment or removal error leaves the marker unset so
 the next pass retries. A permanent HTTP refusal (403/404/410 — a deleted or transferred issue, or revoked

@@ -27,6 +27,13 @@ final readonly class LabelReconciler
     /** HTTP statuses that cannot resolve by retrying: the resource is gone or access was revoked. */
     private const array PERMANENT_STATUSES = [403, 404, 410];
 
+    /** Byte budget for the drop reason: GitHub rejects a comment body over 65536 bytes, so the reason is
+     * capped well below that, leaving room for the markers, the sentence and the fenced code block. */
+    private const int REASON_MAX_BYTES = 65000;
+
+    /** Sentinel appended when the reason is truncated to fit within {@see self::REASON_MAX_BYTES}. */
+    private const string REASON_TRUNCATED = '…[truncated]';
+
     /** @var \Closure():int */
     private \Closure $clock;
 
@@ -115,12 +122,13 @@ final readonly class LabelReconciler
     }
 
     /**
-     * Post one idempotent, masked comment explaining why the task was dropped, through the coder identity.
+     * Post one idempotent comment explaining why the task was dropped, through the coder identity.
      *
      * The comment carries a deterministic per-job marker, so a crash between the comment and the label
      * removal never duplicates it. Dedup is a marker scan with the same coder-author check as
      * `respondToFinding`: a forged marker from another author is ignored, never treated as our publication.
-     * The body is masked through the shared scanner before posting, because `last_error` is raw engine text.
+     * The reason is masked, capped and fenced by {@see self::dropReason()} so a long raw engine error can
+     * never overflow GitHub's body limit or render markdown / fire @mentions.
      *
      * @param array<string, mixed> $job
      */
@@ -138,13 +146,15 @@ final readonly class LabelReconciler
                 return;
             }
         }
-        $body = SecretScanner::shared()->mask(PublicationController::BOT_MARKER."\n".$marker."\n".$this->dropReason($job));
+        $body = PublicationController::BOT_MARKER."\n".$marker."\n".$this->dropReason($job);
         $this->clients->forAction(IdentityRouter::COMMENT)->comment($repository, $number, $body);
     }
 
     /**
      * The human-readable drop reason: `last_error` for a failed job, or the cancellation reason for a
      * cancelled job, falling back to the process cleanup error when no cancellation reason was recorded.
+     * The reason is masked first and capped second, then wrapped in a fenced code block, so raw engine
+     * text cannot render markdown or fire @mentions and can never overflow the comment body limit.
      *
      * @param array<string, mixed> $job
      */
@@ -152,17 +162,29 @@ final readonly class LabelReconciler
     {
         if ($job['state'] === Store::FAILED) {
             $reason = $job['last_error'] ?? null;
+            $outcome = 'failed';
+        } else {
+            $cancellation = $job['diagnostics']['cancellation'] ?? [];
+            $reason = $cancellation['reason'] ?? null;
+            if (!is_string($reason) || $reason === '') {
+                $reason = $cancellation['reconciliation_error'] ?? null;
+            }
+            $outcome = 'was cancelled';
+        }
+        $reason = is_string($reason) && $reason !== '' ? $reason : '(no reason recorded)';
+        $reason = self::capReason(SecretScanner::shared()->mask($reason));
 
-            return 'The `openronin:do-it` task failed: '.(is_string($reason) && $reason !== '' ? $reason : '(no error recorded)');
+        return "The `openronin:do-it` task {$outcome}:\n\n```\n{$reason}\n```";
+    }
+
+    /** Mask-then-truncate the raw reason so it stays under the GitHub body ceiling with a sentinel. */
+    private static function capReason(string $reason): string
+    {
+        if (strlen($reason) <= self::REASON_MAX_BYTES) {
+            return $reason;
         }
 
-        $cancellation = $job['diagnostics']['cancellation'] ?? [];
-        $reason = $cancellation['reason'] ?? null;
-        if (!is_string($reason) || $reason === '') {
-            $reason = $cancellation['reconciliation_error'] ?? null;
-        }
-
-        return 'The `openronin:do-it` task was cancelled: '.(is_string($reason) && $reason !== '' ? $reason : '(no reason recorded)');
+        return mb_strcut($reason, 0, self::REASON_MAX_BYTES - strlen(self::REASON_TRUNCATED)).self::REASON_TRUNCATED;
     }
 
     /** @param array<string, mixed> $job */

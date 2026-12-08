@@ -93,7 +93,9 @@ final class LabelReconcilerTest extends PublicationTestCase
 
         $this->reconciler()->reconcile($this->readJob($id));
 
-        self::assertStringContainsString('The `openronin:do-it` task failed: the engine crashed', (string) $this->comments()[0]['body']);
+        $body = (string) $this->comments()[0]['body'];
+        self::assertStringContainsString('The `openronin:do-it` task failed:', $body, 'The sentence states the outcome.');
+        self::assertStringContainsString("\n```\nthe engine crashed\n```", $body, 'The raw reason is fenced so it cannot render markdown.');
     }
 
     public function testDropReasonCommentStatesTheCancellationReason(): void
@@ -102,7 +104,9 @@ final class LabelReconcilerTest extends PublicationTestCase
 
         $this->reconciler()->reconcile($this->readJob($id));
 
-        self::assertStringContainsString('The `openronin:do-it` task was cancelled: pause', (string) $this->comments()[0]['body']);
+        $body = (string) $this->comments()[0]['body'];
+        self::assertStringContainsString('The `openronin:do-it` task was cancelled:', $body);
+        self::assertStringContainsString("\n```\npause\n```", $body);
     }
 
     public function testDropReasonCommentFallsBackToTheReconciliationError(): void
@@ -111,7 +115,9 @@ final class LabelReconcilerTest extends PublicationTestCase
 
         $this->reconciler()->reconcile($this->readJob($id));
 
-        self::assertStringContainsString('The `openronin:do-it` task was cancelled: process cleanup failed', (string) $this->comments()[0]['body']);
+        $body = (string) $this->comments()[0]['body'];
+        self::assertStringContainsString('The `openronin:do-it` task was cancelled:', $body);
+        self::assertStringContainsString("\n```\nprocess cleanup failed\n```", $body);
     }
 
     public function testCrashBetweenCommentAndRemovalDoesNotDuplicateTheComment(): void
@@ -144,7 +150,7 @@ final class LabelReconcilerTest extends PublicationTestCase
         $comments = $this->comments();
         self::assertCount(2, $comments, 'A forged marker must not suppress the coder comment.');
         self::assertSame('coder', $comments[1]['user']['login'], 'The real comment is posted by the coder identity.');
-        self::assertStringContainsString('The `openronin:do-it` task failed: crash', (string) $comments[1]['body']);
+        self::assertStringContainsString('The `openronin:do-it` task failed:', (string) $comments[1]['body']);
     }
 
     public function testTransientCommentFailureStaysCandidate(): void
@@ -173,6 +179,24 @@ final class LabelReconcilerTest extends PublicationTestCase
         $body = (string) $this->comments()[0]['body'];
         self::assertStringNotContainsString($secret, $body, 'A raw secret must not reach the public issue.');
         self::assertStringContainsString('[REDACTED]', $body, 'The secret is masked in place.');
+    }
+
+    public function testOversizedErrorIsCappedAndTheJobStillResolves(): void
+    {
+        $huge = str_repeat('x', 70000);
+        $id = $this->terminalJob(Store::FAILED, '9001', [['name' => PublicationController::DO_IT]], [self::labeledEvent(9001)], error: $huge);
+
+        $this->reconciler()->reconcile($this->readJob($id));
+
+        $comments = $this->comments();
+        self::assertCount(1, $comments, 'The drop reason is still posted.');
+        $body = (string) $comments[0]['body'];
+        self::assertLessThanOrEqual(65536, strlen($body), 'The posted body fits within the GitHub body limit.');
+        self::assertStringContainsString('…[truncated]', $body, 'The oversized reason is truncated with a sentinel.');
+        self::assertStringNotContainsString($huge, $body, 'The full oversized reason is never posted.');
+        self::assertCount(1, $this->removals(), 'The label is still removed.');
+        self::assertNotNull($this->readJob($id)['do_it_label_resolved_at'], 'The job is resolved, not starved.');
+        self::assertSame([], $this->reconciler()->candidates(), 'The job is no longer a candidate.');
     }
 
     public function testControllerTerminatedJobPostsNoDropReason(): void
