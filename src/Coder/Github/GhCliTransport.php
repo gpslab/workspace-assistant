@@ -205,7 +205,9 @@ final readonly class GhCliTransport implements GithubTransport
      */
     private static function parseScopes(string $stdout): array
     {
-        if (preg_match('~^x-oauth-scopes:\s*(.*)$~im', $stdout, $matches) !== 1) {
+        // Match horizontal whitespace only: `\s` would swallow the trailing `\r\n` and, for an empty
+        // header value, run the capture into the next header line, misreading it as a scope.
+        if (preg_match('~^x-oauth-scopes:[ \t]*([^\r\n]*)~im', $stdout, $matches) !== 1) {
             return ['present' => false, 'scopes' => []];
         }
         $scopes = array_values(array_filter(

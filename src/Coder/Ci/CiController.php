@@ -67,7 +67,7 @@ final readonly class CiController
      *
      * @param list<string>|null $scopes
      */
-    public static function rerunCapability(?array $scopes): string
+    public static function resolveRerunCapability(?array $scopes): string
     {
         if ($scopes === null) {
             return self::RERUN_UNKNOWN;
@@ -79,6 +79,12 @@ final readonly class CiController
         }
 
         return self::RERUN_CANNOT;
+    }
+
+    /** The cached rerun capability probed once at startup. */
+    public function rerunCapability(): string
+    {
+        return $this->rerunCapability;
     }
 
     public function poll(PublicationRequest $request): ?string

@@ -195,7 +195,8 @@ to prove every future write permission. Read-only polling explicitly selects the
 non-fatal startup probe (outside the fail-fast validation) then reads `selfScopes()` and caches a
 three-state rerun capability — `can` (the header carries `workflow`), `cannot` (the header is present
 without `workflow`) or `unknown` (the header is absent, i.e. a fine-grained PAT, or the probe errored,
-which is only logged); a failure never disables the lane.
+which is only logged); a failure never disables the lane. The capability is read once, at startup, so
+a change to the coder token's scopes is picked up only after a bot restart.
 
 `Coder\Github\IdentityRouter` also names a `REACT` action that, like every other coder write, always
 selects the coder client and can never select the reviewer. It backs two coder-only reaction methods on

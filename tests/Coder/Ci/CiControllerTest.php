@@ -240,10 +240,10 @@ final class CiControllerTest extends PublicationTestCase
 
     public function testRerunCapabilityMapsScopesToThreeStates(): void
     {
-        self::assertSame(CiController::RERUN_CAN, CiController::rerunCapability(['repo', 'workflow']));
-        self::assertSame(CiController::RERUN_CANNOT, CiController::rerunCapability(['repo']));
-        self::assertSame(CiController::RERUN_CANNOT, CiController::rerunCapability([]));
-        self::assertSame(CiController::RERUN_UNKNOWN, CiController::rerunCapability(null));
+        self::assertSame(CiController::RERUN_CAN, CiController::resolveRerunCapability(['repo', 'workflow']));
+        self::assertSame(CiController::RERUN_CANNOT, CiController::resolveRerunCapability(['repo']));
+        self::assertSame(CiController::RERUN_CANNOT, CiController::resolveRerunCapability([]));
+        self::assertSame(CiController::RERUN_UNKNOWN, CiController::resolveRerunCapability(null));
     }
 
     public function testCanRerunStillCallsRerunFailedJobs(): void
@@ -278,13 +278,23 @@ final class CiControllerTest extends PublicationTestCase
 
     public function testCannotRerunCommentIsNotReposted(): void
     {
+        // The comment is posted before the sticky transition, so a comment-write crash leaves the job
+        // waiting; the next poll re-enters the cannot-rerun path and must reconcile the marker rather
+        // than post a duplicate (the same guarantee the merge-conflict escalation relies on).
         $request = $this->publishedJob();
         $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'timed_out')], [self::workflowRun(10, 500, 'timed_out')]);
+        $this->transport->crashAfter = 'comment';
+        try {
+            $this->ci(rerunCapability: CiController::RERUN_CANNOT)->poll($request);
+            self::fail('The injected comment crash must surface as an uncertain outcome.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('reconciliation', $e->getMessage());
+        }
+        self::assertCount(1, $this->transport->comments['acme/repo#70']);
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($request->jobId)['state'] ?? null);
 
-        $ci = $this->ci(rerunCapability: CiController::RERUN_CANNOT);
-        self::assertSame(Store::AWAITING_ACTION, $ci->poll($request));
-        // The escalation is sticky: a later poll sees awaiting_action and does not re-enter the CI path.
-        self::assertNull($ci->poll($request));
+        self::assertSame(Store::AWAITING_ACTION, $this->ci(rerunCapability: CiController::RERUN_CANNOT)->poll($request));
+        self::assertSame('no_rerun_permission', $this->store->job($request->jobId)['diagnostics']['ci']['classification'] ?? null);
         self::assertCount(1, $this->transport->comments['acme/repo#70']);
     }
 

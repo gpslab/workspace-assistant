@@ -387,6 +387,21 @@ final class GhCliTransportTest extends TestCase
         self::assertSame(['present' => false, 'scopes' => []], $result);
     }
 
+    public function testSelfScopesDoesNotReadAnEmptyHeaderIntoTheNextLine(): void
+    {
+        // An empty `x-oauth-scopes` value must not swallow the `\r\n` and capture the next header line
+        // as a scope: the match is bounded to horizontal whitespace and one non-CRLF line.
+        $environment = $this->ghEnvironment(<<<'PHP'
+            #!/usr/bin/env php
+            <?php
+            fwrite(STDOUT, "HTTP/2.0 200 OK\r\nx-oauth-scopes: \r\nx-ratelimit-limit: 5000\r\n\r\n{\"login\":\"coder\"}\r\n");
+            PHP);
+
+        $result = $this->transport()->call('self_scopes', '', [], $environment, 30);
+
+        self::assertSame(['present' => true, 'scopes' => []], $result);
+    }
+
     private function transport(): GhCliTransport
     {
         return new GhCliTransport($this->worktree);
