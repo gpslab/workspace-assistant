@@ -224,18 +224,34 @@ final class CiControllerTest extends PublicationTestCase
         self::assertSame('base_failure', $job['diagnostics']['ci']['classification'] ?? null);
     }
 
-    public function testInfrastructureFailureIssuesBoundedRerun(): void
+    public function testCancelledWithoutSuccessSiblingFailsClosedToAwaitingAction(): void
     {
         $request = $this->publishedJob();
         $this->now = 1000;
         $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'cancelled')], [self::workflowRun(10, 500, 'cancelled')]);
 
-        self::assertNull($this->ci()->poll($request));
-        self::assertSame([10], $this->transport->reruns);
-        $rerun = $this->transport->writes('rerun_failed_jobs');
-        self::assertCount(1, $rerun);
-        self::assertSame('coder', $rerun[0]['actor']);
-        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($request->jobId)['state'] ?? null);
+        self::assertSame(Store::AWAITING_ACTION, $this->ci()->poll($request));
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame('uncertain', $job['diagnostics']['ci']['classification'] ?? null);
+        self::assertSame('cancelled', $job['diagnostics']['ci']['check']['conclusion'] ?? null);
+        // `cancelled` is not rerun-able: no rerun publication and no rerun-failed-jobs call.
+        self::assertSame([], $this->transport->reruns);
+        self::assertSame([], $this->transport->writes('rerun_failed_jobs'));
+    }
+
+    public function testCancelledWithSuccessSiblingIsDroppedAndReachesReady(): void
+    {
+        $request = $this->publishedJob();
+        $cancelled = self::checkRun(100, 'cancelled');
+        $green = self::checkRun(101, 'success', suite: 500);
+        $this->setChecks('acme/repo', $request->head, [$cancelled, $green], [self::workflowRun(10, 500, 'success')]);
+
+        self::assertSame(CiController::READY, $this->ci()->poll($request));
+        self::assertFalse($this->transport->pullRequests['acme/repo#70']['draft']);
+        self::assertCount(1, $this->transport->writes('ready'));
+        self::assertSame([], $this->transport->reruns);
+        self::assertSame([], $this->transport->writes('rerun_failed_jobs'));
     }
 
     public function testSuspectedFlakyIssuesBoundedRerun(): void
@@ -297,20 +313,19 @@ final class CiControllerTest extends PublicationTestCase
         self::assertArrayNotHasKey('ci', $this->store->job($request->jobId)['diagnostics'] ?? []);
     }
 
-    public function testForbiddenRerunFailsClosedToAwaitingAction(): void
+    public function testCancelledWithoutSuccessSiblingMakesNoRerunCall(): void
     {
         $request = $this->publishedJob();
         $this->now = 1000;
         $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'cancelled')], [self::workflowRun(10, 500, 'cancelled')]);
+        // Arm a 403 on the rerun endpoint: without a rerun the forbidden path must never be taken.
         $this->transport->httpErrors['rerun_failed_jobs'] = 403;
 
         self::assertSame(Store::AWAITING_ACTION, $this->ci()->poll($request));
         $job = $this->store->job($request->jobId);
         self::assertNotNull($job);
-        self::assertSame('forbidden', $job['diagnostics']['ci']['classification'] ?? null);
-        $evidence = $job['diagnostics']['ci']['evidence'] ?? [];
-        self::assertSame(403, $evidence['status'] ?? null);
-        self::assertCount(1, $this->transport->writes('rerun_failed_jobs'));
+        self::assertSame('uncertain', $job['diagnostics']['ci']['classification'] ?? null);
+        self::assertSame([], $this->transport->writes('rerun_failed_jobs'));
         self::assertSame([], $this->transport->reruns);
     }
 
@@ -318,7 +333,7 @@ final class CiControllerTest extends PublicationTestCase
     {
         $request = $this->publishedJob();
         $this->now = 1000;
-        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'cancelled')], [self::workflowRun(10, 500, 'cancelled')]);
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'timed_out')], [self::workflowRun(10, 500, 'timed_out')]);
         $config = new CiConfig(infrastructureReruns: 0, totalReruns: 0);
 
         self::assertSame(Store::AWAITING_ACTION, $this->ci($config)->poll($request));
@@ -342,7 +357,7 @@ final class CiControllerTest extends PublicationTestCase
     {
         $request = $this->publishedJob();
         $this->now = 1000;
-        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'cancelled')], [self::workflowRun(10, 500, 'cancelled')]);
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'timed_out')], [self::workflowRun(10, 500, 'timed_out')]);
         $this->transport->crashAfter = 'rerun_failed_jobs';
         try {
             $this->ci()->poll($request);

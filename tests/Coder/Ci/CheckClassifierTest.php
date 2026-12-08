@@ -86,6 +86,12 @@ final class CheckClassifierTest extends TestCase
         self::assertSame(CheckClassifier::UNCERTAIN, $this->classify(conclusion: 'unknown_conclusion'));
     }
 
+    public function testCancelledIsUncertainNotInfrastructure(): void
+    {
+        // `cancelled` is a cancel-in-progress artifact, not a rerun-able infrastructure failure.
+        self::assertSame(CheckClassifier::UNCERTAIN, $this->classify(conclusion: 'cancelled'));
+    }
+
     public function testEmptyCheckNameIsUncertain(): void
     {
         self::assertSame(CheckClassifier::UNCERTAIN, $this->classify(name: ''));
