@@ -366,10 +366,17 @@ final readonly class CiController
      * escalation, so the normal resolution is the author merging the base and pushing; `lifecycle->poll()`
      * already reaches `merged`/`closed` from `awaiting_action`.
      *
+     * The comment is posted before the sticky transition: if the comment write or its gate throws (lease,
+     * diff validation, GitHub error, 403), the job is still `waiting_ci_review`, so the next poll
+     * re-enters this path, reconciles the already-posted marker (idempotent, no duplicate) and retries
+     * the transition. A comment-first order guarantees the author is notified exactly once.
+     *
      * @param array<string, mixed> $pr
      */
     private function mergeConflict(PublicationRequest $request, string $repository, string $head, string $base, array $pr): ?string
     {
+        $this->publication->respondToPullRequest($request, self::MERGE_CONFLICT_MESSAGE);
+
         $diagnostics = $this->mergeConflictDiagnostics($request, $head, $base, $pr);
         if (!$this->store->transitionWaitingCi(
             $request->jobId, Store::AWAITING_ACTION, $request->workerId, $this->controllerToken($request),
@@ -377,7 +384,6 @@ final readonly class CiController
         )) {
             return null;
         }
-        $this->publication->respondToPullRequest($request, self::MERGE_CONFLICT_MESSAGE);
 
         return Store::AWAITING_ACTION;
     }

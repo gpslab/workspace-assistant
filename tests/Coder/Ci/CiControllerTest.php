@@ -421,6 +421,50 @@ final class CiControllerTest extends PublicationTestCase
         self::assertCount(1, $this->transport->comments['acme/repo#70']);
     }
 
+    public function testMergeConflictCommentFailureIsRetriedAndEscalates(): void
+    {
+        // The comment is posted before the sticky transition, so a comment-write failure leaves the job
+        // waiting and the next poll posts the comment and escalates (the author is never left unnotified).
+        $request = $this->publishedJob();
+        $this->transport->pullRequests['acme/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'dirty';
+        $this->transport->crashBefore = 'comment';
+        try {
+            $this->ci()->poll($request);
+            self::fail('The injected comment crash must surface as an uncertain outcome.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('reconciliation', $e->getMessage());
+        }
+        self::assertSame([], $this->transport->comments['acme/repo#70'] ?? []);
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($request->jobId)['state'] ?? null);
+
+        self::assertSame(Store::AWAITING_ACTION, $this->ci()->poll($request));
+        self::assertSame('merge_conflict', $this->store->job($request->jobId)['diagnostics']['ci']['classification'] ?? null);
+        self::assertCount(1, $this->transport->comments['acme/repo#70']);
+    }
+
+    public function testMergeConflictCommentReconciliationDoesNotDuplicate(): void
+    {
+        // The comment lands but the process crashes before the transition; the next poll reaches the
+        // comment path again on the same head and must reconcile the marker rather than re-post.
+        $request = $this->publishedJob();
+        $this->transport->pullRequests['acme/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'dirty';
+        $this->transport->crashAfter = 'comment';
+        try {
+            $this->ci()->poll($request);
+            self::fail('The injected comment crash must surface as an uncertain outcome.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('reconciliation', $e->getMessage());
+        }
+        self::assertCount(1, $this->transport->comments['acme/repo#70']);
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($request->jobId)['state'] ?? null);
+
+        self::assertSame(Store::AWAITING_ACTION, $this->ci()->poll($request));
+        self::assertSame('merge_conflict', $this->store->job($request->jobId)['diagnostics']['ci']['classification'] ?? null);
+        self::assertCount(1, $this->transport->comments['acme/repo#70']);
+    }
+
     public function testMarkReadyRechecksMergeabilityAgainstBaseMove(): void
     {
         $request = $this->publishedJob();
