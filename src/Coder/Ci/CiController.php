@@ -25,6 +25,9 @@ final readonly class CiController
     private const string RERUN_PREFIX = 'ci-rerun';
     private const string EVENT_REGRESSION = 'regression';
 
+    /** Author-visible, idempotent comment posted on the pull request when it definitively conflicts. */
+    private const string MERGE_CONFLICT_MESSAGE = 'This pull request has a merge conflict with its base branch, so GitHub cannot run CI for it. The coder does not resolve merge conflicts itself. Merge the latest base branch into this branch, resolve the conflicts, and push the result; CI will then run on the new head.';
+
     /** Explicit outcome of a poll that confirmed current-head CI readiness (the review loop may run). */
     public const string READY = 'ci_ready';
 
@@ -82,6 +85,11 @@ final readonly class CiController
         $base = self::sha($pr['base']['sha'] ?? null);
         if ($head === null || $base === null) {
             throw new \RuntimeException('The coder pull request has no resolvable head or base SHA.');
+        }
+        // A definitively conflicted PR never gets CI for its head (GitHub creates no check runs for a
+        // conflicting head), so it would otherwise wait out the full pending ceiling. Escalate now.
+        if (self::isConflicted($pr)) {
+            return $this->mergeConflict($request, $repository, $head, $base, $pr);
         }
 
         $headChecks = $this->checks($repository, $head);
@@ -211,6 +219,11 @@ final readonly class CiController
         $pr = $this->clients->polling()->pullRequest($repository, $number);
         $current = $pr === null ? null : self::sha($pr['head']['sha'] ?? null);
         if ($current === null || !hash_equals($head, $current)) {
+            return null;
+        }
+        if ($pr !== null && self::isConflicted($pr)) {
+            // A base move between the first fetch and this ready write can turn the PR conflicted; do
+            // not mark a now-conflicted PR ready. The next poll escalates it via doPoll().
             return null;
         }
         if (!$this->isReady($this->checks($repository, $head))) {
@@ -346,6 +359,29 @@ final readonly class CiController
         return Store::AWAITING_ACTION;
     }
 
+    /**
+     * A definitively conflicted pull request: GitHub never creates check runs for its head, so the
+     * controller escalates to `awaiting_action` immediately (no pending wait) and posts an author-visible,
+     * idempotent comment on the pull request. The escalation is sticky, exactly like every other CI
+     * escalation, so the normal resolution is the author merging the base and pushing; `lifecycle->poll()`
+     * already reaches `merged`/`closed` from `awaiting_action`.
+     *
+     * @param array<string, mixed> $pr
+     */
+    private function mergeConflict(PublicationRequest $request, string $repository, string $head, string $base, array $pr): ?string
+    {
+        $diagnostics = $this->mergeConflictDiagnostics($request, $head, $base, $pr);
+        if (!$this->store->transitionWaitingCi(
+            $request->jobId, Store::AWAITING_ACTION, $request->workerId, $this->controllerToken($request),
+            $diagnostics, 'Coder CI: merge_conflict', ($this->clock)(),
+        )) {
+            return null;
+        }
+        $this->publication->respondToPullRequest($request, self::MERGE_CONFLICT_MESSAGE);
+
+        return Store::AWAITING_ACTION;
+    }
+
     /** @param list<Check> $pending */
     private function awaitingAction(
         PublicationRequest $request,
@@ -394,6 +430,25 @@ final readonly class CiController
             'check' => $check === null ? null : self::checkEvidence($check),
             'base_check' => $baseCheck === null ? null : ['conclusion' => $baseCheck->conclusion, 'status' => $baseCheck->status],
             'pending' => array_map(self::checkEvidence(...), $pending),
+            'at' => ($this->clock)(),
+        ];
+
+        return $diagnostics;
+    }
+
+    /** @param array<string, mixed> $pr
+     * @return array<string, mixed>
+     */
+    private function mergeConflictDiagnostics(PublicationRequest $request, string $head, string $base, array $pr): array
+    {
+        $job = $this->store->job($request->jobId) ?? throw new \RuntimeException('The coder CI job disappeared.');
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['ci'] = [
+            'classification' => 'merge_conflict',
+            'head' => $head,
+            'base' => $base,
+            'mergeable' => $pr['mergeable'] ?? null,
+            'mergeable_state' => $pr['mergeable_state'] ?? null,
             'at' => ($this->clock)(),
         ];
 
@@ -542,6 +597,19 @@ final readonly class CiController
     private static function sha(mixed $value): ?string
     {
         return is_string($value) && $value !== '' ? strtolower($value) : null;
+    }
+
+    /**
+     * A definitively conflicted pull request. `mergeable === null` / `mergeable_state === 'unknown'`
+     * (GitHub has not computed it yet) and `blocked`/`unstable` are deliberately NOT conflicts, so a
+     * fresh push or a PR waiting on required checks cannot be misread as one.
+     *
+     * @param array<string, mixed> $pr
+     */
+    private static function isConflicted(array $pr): bool
+    {
+        return ($pr['mergeable'] ?? null) === false
+            || ($pr['mergeable_state'] ?? null) === 'dirty';
     }
 
     private static function nullableInt(mixed $value): ?int

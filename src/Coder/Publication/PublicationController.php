@@ -192,6 +192,34 @@ final class PublicationController
     }
 
     /**
+     * Publish one marked, idempotent coder response to the associated pull request (not the author's
+     * issue). `respond()` targets the author's issue; a PR-level notification needs the PR number.
+     *
+     * @return array<string, mixed>
+     */
+    public function respondToPullRequest(PublicationRequest $request, string $message, bool $terminalCleanup = false): array
+    {
+        $number = $this->associatedPr($request);
+        $key = $this->prefix($request).':pr-response:'.hash('sha256', $message);
+        $marker = '<!-- openronin:pr-response:'.hash('sha256', $key).' -->';
+        $body = self::BOT_MARKER."\n".$marker."\n".$message;
+
+        return $this->operation($request, IdentityRouter::COMMENT, $key, ['pull_request' => $number, 'marker' => $marker],
+            function () use ($request, $number, $marker): ?array {
+                foreach ($this->github(IdentityRouter::PR_FIND)->comments($this->repository($request), $number) as $comment) {
+                    if (str_contains((string) ($comment['body'] ?? ''), $marker)) {
+                        return $comment;
+                    }
+                }
+
+                return null;
+            },
+            fn (): array => $this->github(IdentityRouter::COMMENT)->comment($this->repository($request), $number, $body),
+            $terminalCleanup,
+        );
+    }
+
+    /**
      * Publish one coder response to a trusted finding, referencing the immutable finding id. The marker
      * and idempotency key carry the finding id and the head, not a message hash, so a response is
      * reconciled and deduplicated by the finding it answers on the head it answers; the same finding

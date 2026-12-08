@@ -338,6 +338,107 @@ final class CiControllerTest extends PublicationTestCase
         self::assertSame('pending_timeout', $this->store->job($request->jobId)['diagnostics']['ci']['classification'] ?? null);
     }
 
+    public function testConflictedDraftPullRequestEscalatesImmediately(): void
+    {
+        $request = $this->publishedJob();
+        // The coder opens the PR as a draft; a conflicted PR never gets CI, so it stays a draft. The
+        // conflict check must fire during the draft phase, reading the REST mergeable fields.
+        $this->transport->pullRequests['acme/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'dirty';
+
+        self::assertSame(Store::AWAITING_ACTION, $this->ci()->poll($request));
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state']);
+        $ci = $job['diagnostics']['ci'] ?? [];
+        self::assertSame('merge_conflict', $ci['classification'] ?? null);
+        self::assertSame(false, $ci['mergeable'] ?? null);
+        self::assertSame('dirty', $ci['mergeable_state'] ?? null);
+        self::assertSame($request->head, $ci['head'] ?? null);
+        self::assertSame($this->baseSha(), $ci['base'] ?? null);
+        // A never-green conflicted PR stays a draft and is never marked ready.
+        self::assertTrue($this->transport->pullRequests['acme/repo#70']['draft']);
+        self::assertSame([], $this->transport->writes('ready'));
+        // An author-visible comment is posted on the pull request (not the issue).
+        self::assertCount(1, $this->transport->comments['acme/repo#70']);
+        self::assertStringContainsString('merge conflict', $this->transport->comments['acme/repo#70'][0]['body']);
+        self::assertStringContainsString('does not resolve merge conflicts', $this->transport->comments['acme/repo#70'][0]['body']);
+    }
+
+    public function testDirtyMergeableStateAloneEscalatesImmediately(): void
+    {
+        // The `mergeable_state === 'dirty'` branch must trigger even when `mergeable` is not yet false.
+        $request = $this->publishedJob();
+        $this->transport->pullRequests['acme/repo#70']['mergeable'] = null;
+        $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'dirty';
+
+        self::assertSame(Store::AWAITING_ACTION, $this->ci()->poll($request));
+        self::assertSame('merge_conflict', $this->store->job($request->jobId)['diagnostics']['ci']['classification'] ?? null);
+    }
+
+    public function testCleanPullRequestKeepsWaiting(): void
+    {
+        // A clean PR waiting on required checks (`blocked`) must keep the normal wait behaviour.
+        $request = $this->publishedJob();
+        $this->transport->pullRequests['acme/repo#70']['mergeable'] = true;
+        $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'blocked';
+
+        self::assertNull($this->ci()->poll($request));
+        self::assertArrayNotHasKey('ci', $this->store->job($request->jobId)['diagnostics'] ?? []);
+        self::assertTrue($this->transport->pullRequests['acme/repo#70']['draft']);
+    }
+
+    public function testUnknownMergeabilityKeepsWaiting(): void
+    {
+        // GitHub has not computed mergeability yet; it must not be misread as a conflict.
+        $request = $this->publishedJob();
+        $this->transport->pullRequests['acme/repo#70']['mergeable'] = null;
+        $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'unknown';
+
+        self::assertNull($this->ci()->poll($request));
+        self::assertArrayNotHasKey('ci', $this->store->job($request->jobId)['diagnostics'] ?? []);
+    }
+
+    public function testUnstableMergeabilityIsNotTreatedAsConflict(): void
+    {
+        $request = $this->publishedJob();
+        $this->transport->pullRequests['acme/repo#70']['mergeable'] = true;
+        $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'unstable';
+
+        self::assertNull($this->ci()->poll($request));
+        self::assertArrayNotHasKey('ci', $this->store->job($request->jobId)['diagnostics'] ?? []);
+    }
+
+    public function testMergeConflictEscalationIsNotReposted(): void
+    {
+        $request = $this->publishedJob();
+        $this->transport->pullRequests['acme/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'dirty';
+
+        self::assertSame(Store::AWAITING_ACTION, $this->ci()->poll($request));
+        // The escalation is sticky: a later poll sees awaiting_action and does not re-enter the CI path.
+        self::assertNull($this->ci()->poll($request));
+        self::assertCount(1, $this->transport->comments['acme/repo#70']);
+    }
+
+    public function testMarkReadyRechecksMergeabilityAgainstBaseMove(): void
+    {
+        $request = $this->publishedJob();
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'success')], [self::workflowRun(10, 500, 'success')]);
+        // The first fetch is clean, but the immediate re-read before ready_for_review sees a conflict
+        // (a base move between the two reads). The ready write must be aborted, not escalate here.
+        $base = $this->baseSha();
+        $this->transport->prReads['acme/repo#70'] = [
+            ['number' => 70, 'head' => ['sha' => $request->head], 'base' => ['sha' => $base], 'mergeable' => true, 'mergeable_state' => 'blocked'],
+            ['number' => 70, 'head' => ['sha' => $request->head], 'base' => ['sha' => $base], 'mergeable' => false, 'mergeable_state' => 'dirty'],
+        ];
+
+        self::assertNull($this->ci()->poll($request));
+        self::assertTrue($this->transport->pullRequests['acme/repo#70']['draft']);
+        self::assertSame([], $this->transport->writes('ready'));
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($request->jobId)['state'] ?? null);
+    }
+
     public function testRerunCrashReconcilesWithoutDuplicatingTheWrite(): void
     {
         $request = $this->publishedJob();
