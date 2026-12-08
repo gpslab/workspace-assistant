@@ -483,12 +483,13 @@ Assistant review) or an explicitly allowlisted trusted human — are mapped into
 human author, the coder and arbitrary humans are ignored, never rejected as an error. A top-level review
 body is a finding only when the review requests changes (`state = changes_requested`); an approval or a
 generic commented review carries no fix demand, and its specifics arrive through the inline review
-comments. Each trusted finding is classified by its own severity wording and skipped at collection when
-its body carries a non-blocking marker (`should-fix`, `should fix`, `minor`, `nit`, `non-blocking`,
-`not a blocker`, `optional`, `nice to have`, plus their Russian equivalents); everything else — an
-explicit `must-fix`/`must fix`/`blocker`, an unrecognized body or no marker at all — is blocking, so the
-filter fails closed to blocking. Matching is case-insensitive and word-bounded, so `nit` never fires on
-a word like "initialization". Non-blocking findings are not recorded and never drive a fix run. The
+comments. Each trusted finding is classified by the severity label that opens its body and skipped at
+collection when that label is non-blocking (`nit`, `minor`, `should-fix`/`should fix`, `optional`, or
+`not a blocker`); an explicit blocking marker (`must-fix`/`must fix`/`blocker`) always wins, and a
+negated label ("not a nit", "not minor", "not optional") is blocking. Everything else — an unrecognized
+body or no leading label at all — is blocking, so the filter fails closed to blocking. Matching is
+case-insensitive and word-bounded, so `nit` never fires on a word like "initialization". Non-blocking
+findings are not recorded and never drive a fix run. The
 blocking findings are persisted through `collect()`, which binds them to the collected head and marks
 older findings outdated. The active, not-yet-processed findings of that head then drive a single bounded
 coder fix run (`Store::requestFixRun()` with `kind = finding` and the finding ids), exactly like the CI

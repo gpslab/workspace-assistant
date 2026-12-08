@@ -20,25 +20,13 @@ use GpsLab\WorkspaceAssistant\Coder\Store;
  * action (reopen / mark ready / invoke the manual Assistant review).
  *
  * The polling pass collects trusted findings from a ready pull request, skips non-blocking findings
- * (those whose body carries a non-blocking marker) at collection, and drives a bounded, idempotent coder
- * fix run for the remaining blocking findings, mirroring the CI pass. A rebuttal requires engine
- * judgement and stays on the engine-mediated path (`respond()` / `dispute()`), never an autonomous
- * controller verdict.
+ * (those whose body opens with a non-blocking severity label) at collection, and drives a bounded,
+ * idempotent coder fix run for the remaining blocking findings, mirroring the CI pass. A rebuttal
+ * requires engine judgement and stays on the engine-mediated path (`respond()` / `dispute()`), never an
+ * autonomous controller verdict.
  */
 final readonly class ReviewController
 {
-    /**
-     * Non-blocking severity markers. A trusted finding whose body carries any of these is skipped at
-     * collection: it is not recorded and never drives a fix run. Everything else — an explicit
-     * `must-fix`/`must fix`/`blocker`, an unrecognized body, or no marker at all — is blocking, so the
-     * filter fails closed to blocking. Matching is case-insensitive and word-bounded.
-     */
-    private const array NON_BLOCKING_MARKERS = [
-        'should-fix', 'should fix', 'minor', 'nit', 'non-blocking', 'not a blocker',
-        'optional', 'nice to have',
-        'некрупно', 'мелочь', 'не блокирующее', 'на усмотрение',
-    ];
-
     /** @var \Closure():int */
     private \Closure $clock;
 
@@ -206,20 +194,27 @@ final readonly class ReviewController
     }
 
     /**
-     * A trusted finding is blocking unless its body carries a non-blocking marker. The filter fails
-     * closed to blocking: an explicit `must-fix`/`must fix`/`blocker`, an unrecognized body, or no
-     * marker at all stays blocking. Matching is case-insensitive and word-bounded, so `nit` never fires
-     * on a word like "initialization".
+     * A trusted finding is blocking unless its body opens with a non-blocking severity label. An
+     * explicit blocking marker (`must-fix`/`must fix`/`blocker`) always wins, and a negated label
+     * ("not a nit", "not minor", "not optional") is blocking. The filter fails closed to blocking: an
+     * unrecognized body or no leading label at all stays blocking. Matching is case-insensitive and
+     * word-bounded, so `nit` never fires on a word like "initialization".
      */
     private static function isNonBlocking(string $body): bool
     {
-        foreach (self::NON_BLOCKING_MARKERS as $marker) {
-            if (preg_match('/\b'.preg_quote($marker, '/').'\b/iu', $body) === 1) {
-                return true;
-            }
+        // An explicit blocking severity label always wins over any non-blocking wording elsewhere.
+        if (preg_match('/^\s*(?:\*\*)?(?:must[- ]fix|blocker)\b/i', $body) === 1) {
+            return false;
         }
 
-        return false;
+        // A negated non-blocking label is blocking: "not a nit", "not minor", "not optional".
+        if (preg_match('/^\s*(?:\*\*)?not(?:\s+a)?\s+(?:nit|minor|should[- ]fix|optional)\b/i', $body) === 1) {
+            return false;
+        }
+
+        // Only a leading non-blocking severity label ("nit", "minor", "should fix", "optional") or its
+        // negation "not a blocker" marks a finding non-blocking.
+        return preg_match('/^\s*(?:\*\*)?(?:not(?:\s+a)?\s+blocker|nit|minor|should[- ]fix|optional)\b/i', $body) === 1;
     }
 
     /** Request one fix run for the active, not-yet-processed findings, mirroring the CI regression path. */

@@ -104,12 +104,14 @@ final class ReviewTrustTest extends TestCase
 
     public function testMachineFindingErrorMessageNamesTheColdReviewerAndTheServiceUser(): void
     {
-        $trust = $this->trust();
+        // A distinctive service login proves the message names the service user, not just the word
+        // "reviewer" already present in "cold reviewer".
+        $trust = new ReviewTrust('human', 'svc-review', 'coder');
 
         $error = (string) $trust->machineFindingError('human');
 
         self::assertStringContainsString(ReviewTrust::COLD_REVIEWER, $error);
-        self::assertStringContainsString('reviewer', $error);
+        self::assertStringContainsString('svc-review', $error);
         self::assertStringNotContainsString('configured cold reviewer', $error);
     }
 
