@@ -25,8 +25,15 @@ final class CheckClassifier
     public const array GREEN_CONCLUSIONS = ['success', 'neutral', 'skipped'];
     /** Conclusions that are immediately uncertain. */
     public const array UNCERTAIN_CONCLUSIONS = ['action_required', 'stale'];
-    /** Conclusions that are infrastructure failures regardless of annotations. */
-    public const array INFRASTRUCTURE_CONCLUSIONS = ['cancelled', 'timed_out', 'startup_failure'];
+    /**
+     * Conclusions that are infrastructure failures regardless of annotations.
+     *
+     * `cancelled` is deliberately absent: it is a normal artifact of `concurrency: cancel-in-progress`
+     * (or of a re-run), not a rerun-able failure, so it is never routed to `rerun-failed-jobs`.
+     * `CiController::buildChecks()` drops a `cancelled` check whose identity already has a green
+     * `success` sibling; a `cancelled` check without one falls through to `uncertain` here.
+     */
+    public const array INFRASTRUCTURE_CONCLUSIONS = ['timed_out', 'startup_failure'];
     /** The fixed GitHub runner-loss annotation signatures (no generic disk/network messages). */
     public const array RUNNER_LOSS_SIGNATURES = [
         'runner lost communication',
