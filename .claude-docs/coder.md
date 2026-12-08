@@ -335,14 +335,21 @@ cold reviewer receives `ready_for_review`.
 `Coder\Ci\CheckClassifier` is a pure, I/O-free classifier with fixed constant tables. Green means
 `success`, `neutral` or `skipped`. Each non-green check of the current head is classified first-match:
 
-1. `uncertain` — `action_required`/`stale`, an unmapped conclusion, no resolvable identity, or
-   unreadable annotations/workflow run;
-2. `infrastructure` — `cancelled`/`timed_out`/`startup_failure`, or a `failure` whose annotations
-   match the fixed runner-loss signatures (runner lost communication, runner received a shutdown
-   signal, hosted compute agent lost — no generic disk/network messages);
+1. `uncertain` — `action_required`/`stale`/`cancelled`, an unmapped conclusion, no resolvable
+   identity, or unreadable annotations/workflow run;
+2. `infrastructure` — `timed_out`/`startup_failure`, or a `failure` whose annotations match the fixed
+   runner-loss signatures (runner lost communication, runner received a shutdown signal, hosted
+   compute agent lost — no generic disk/network messages);
 3. `base_failure` — the matched base check failed; no coder run and no rerun;
 4. `flaky` — `failure` with a different conclusion for the same check identity on the same head;
 5. `regression` — `failure` with the base check green or absent.
+
+A `cancelled` check is a normal `concurrency: cancel-in-progress` (or re-run) artifact, not a
+rerun-able failure. `CiController::buildChecks()` drops a `cancelled` check whose identity already has
+a green `success` sibling before classification, so the pull request becomes ready; a `cancelled`
+check without a `success` sibling is `uncertain` and fails closed to `awaiting_action` with no rerun
+and no wait. This is deliberately asymmetric with the `failure`+`success` sibling case, which stays
+`flaky` and reruns.
 
 A regression produces a single coder fix run (deduplicated by a processed head-bound event).
 Infrastructure and flaky produce bounded reruns (`rerun-failed-jobs`) with no code edit, counted per
