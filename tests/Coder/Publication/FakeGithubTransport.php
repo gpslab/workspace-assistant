@@ -39,6 +39,8 @@ final class FakeGithubTransport implements GithubTransport
     public array $checkRuns = [];
     /** @var array<string, list<list<array<string, mixed>>>> repository:head => successive check-run pages consumed on each read */
     public array $checkRunReads = [];
+    /** @var array<string, list<array<string, mixed>>> repository#number => successive PR snapshots consumed on each read */
+    public array $prReads = [];
     /** @var array<string, list<array<string, mixed>>> repository:head => workflow runs */
     public array $workflowRuns = [];
     /** @var array<string, array<string, mixed>> repository#runId => workflow run */
@@ -109,6 +111,13 @@ final class FakeGithubTransport implements GithubTransport
             case 'find_pr':
                 return array_values(array_filter($this->pullRequests, static fn (array $pr): bool => ($pr['_repository'] ?? null) === $repository && ($pr['head']['ref'] ?? null) === $branch));
             case 'pr':
+                $queued = $this->prReads[$issueKey] ?? [];
+                if ($queued !== []) {
+                    $snapshot = array_shift($this->prReads[$issueKey]);
+
+                    return $snapshot ?? [];
+                }
+
                 return $this->pullRequests[$issueKey] ?? [];
             case 'comments':
                 return $this->comments[$issueKey] ?? [];
@@ -209,6 +218,7 @@ final class FakeGithubTransport implements GithubTransport
             '_repository' => $repository, 'number' => $number, 'state' => 'open', 'merged' => false,
             'draft' => true, 'title' => $title, 'body' => $body, 'head' => ['ref' => $branch],
             'base' => ['ref' => 'master', 'sha' => $this->baseSha],
+            'mergeable' => true, 'mergeable_state' => 'blocked',
         ];
     }
 

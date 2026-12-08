@@ -333,6 +333,20 @@ full check list and aborts if the head changed or any check is pending, while th
 keeps its lease, cancel, head and full-diff gates. Draft removal uses the coder actor, so the existing
 cold reviewer receives `ready_for_review`.
 
+Before it reads any checks the controller reads the PR's REST `mergeable`/`mergeable_state` from the
+already-fetched PR object and, when the PR is *definitively* conflicted (`mergeable === false` or
+`mergeable_state === 'dirty'`), escalates to `awaiting_action` with a `merge_conflict` classification
+immediately — a conflicting head never gets check runs, so the pending ceiling would otherwise be
+waited out in full. `mergeable === null` / `mergeable_state === 'unknown'` (not computed yet) and
+`blocked`/`unstable` are not conflicts, so a fresh push or a PR waiting on required checks keeps
+waiting. The conflict check fires during the draft phase (a never-green conflicted PR stays a draft),
+records `mergeable`, `mergeable_state`, head and base in `diagnostics.ci`, and posts an author-visible,
+idempotent `merge conflict` comment on the pull request (`PublicationController::respondToPullRequest`,
+not the author's issue). The same re-check runs immediately before the ready write, so a base move
+between the first fetch and the ready publication cannot mark a now-conflicted PR ready. The coder
+never rebases or auto-resolves: the author merges the latest base and pushes, and `lifecycle->poll()`
+reaches `merged`/`closed` from the sticky `awaiting_action`.
+
 `Coder\Ci\CheckClassifier` is a pure, I/O-free classifier with fixed constant tables. Green means
 `success`, `neutral` or `skipped`. Each non-green check of the current head is classified first-match:
 
