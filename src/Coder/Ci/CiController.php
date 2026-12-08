@@ -18,12 +18,25 @@ use GpsLab\WorkspaceAssistant\Coder\Store;
  * ready, and classifies each non-green check into a bounded rerun, a single coder fix run or a
  * fail-closed `awaiting_action` with preserved evidence. All reads use the coder identity; the rerun
  * write uses the dedicated coder `CI_RERUN` action; readiness uses the C1d checked publication path.
+ *
+ * A bounded rerun is gated on a cached three-state `rerunCapability` probed at startup from the coder
+ * token's `x-oauth-scopes` header: `can` reruns normally, `cannot` posts one explicit, idempotent PR
+ * comment and moves to `awaiting_action` without calling `rerun-failed-jobs`, and `unknown` (a
+ * fine-grained PAT or a failed probe) attempts the rerun with the existing 403 -> `forbidden` backstop
+ * and never posts a false "insufficient permissions" comment.
  */
 final readonly class CiController
 {
     private const string WAIT_ACTION = 'ci_wait';
     private const string RERUN_PREFIX = 'ci-rerun';
     private const string EVENT_REGRESSION = 'regression';
+
+    /** The coder token's `x-oauth-scopes` header carried the literal `workflow` scope. */
+    public const string RERUN_CAN = 'can';
+    /** The `x-oauth-scopes` header was present but did not carry `workflow`. */
+    public const string RERUN_CANNOT = 'cannot';
+    /** The `x-oauth-scopes` header was absent (fine-grained PAT) or the startup probe errored. */
+    public const string RERUN_UNKNOWN = 'unknown';
 
     /** Author-visible, idempotent comment posted on the pull request when it definitively conflicts. */
     private const string MERGE_CONFLICT_MESSAGE = 'This pull request has a merge conflict with its base branch, so GitHub cannot run CI for it. The coder does not resolve merge conflicts itself. Merge the latest base branch into this branch, resolve the conflicts, and push the result; CI will then run on the new head.';
@@ -42,8 +55,30 @@ final readonly class CiController
         private CheckClassifier $classifier,
         private Config $config,
         ?\Closure $clock = null,
+        private string $rerunCapability = self::RERUN_UNKNOWN,
     ) {
         $this->clock = $clock ?? time(...);
+    }
+
+    /**
+     * The three-state rerun capability derived from the parsed `x-oauth-scopes` header: `can` when the
+     * header carries the literal `workflow` scope, `cannot` when it is present without `workflow`, and
+     * `unknown` when the header is absent (a fine-grained PAT carries no such header).
+     *
+     * @param list<string>|null $scopes
+     */
+    public static function rerunCapability(?array $scopes): string
+    {
+        if ($scopes === null) {
+            return self::RERUN_UNKNOWN;
+        }
+        foreach ($scopes as $scope) {
+            if (strcasecmp(trim($scope), 'workflow') === 0) {
+                return self::RERUN_CAN;
+            }
+        }
+
+        return self::RERUN_CANNOT;
     }
 
     public function poll(PublicationRequest $request): ?string
@@ -269,6 +304,9 @@ final readonly class CiController
         if ($reruns === []) {
             return null;
         }
+        if ($this->rerunCapability === self::RERUN_CANNOT) {
+            return $this->noRerunPermission($request, $head, $base, $reruns);
+        }
         $total = $this->store->publicationCount($repository, self::RERUN_PREFIX.":{$request->jobId}:{$head}:");
         foreach ($reruns as $outcome) {
             $check = $outcome['check'];
@@ -289,6 +327,25 @@ final readonly class CiController
         }
 
         return null;
+    }
+
+    /**
+     * The coder token is known to lack the `workflow` scope, so `rerun-failed-jobs` would 403. Instead
+     * of parking silently, post one author-visible, idempotent comment (reusing `respondToPullRequest()`'s
+     * marker) built only from fixed strings — the classification and check name, never raw engine text —
+     * then fail closed to `awaiting_action`. The comment is posted before the sticky transition, exactly
+     * like the merge-conflict escalation, so a comment-write failure is retried on the next poll.
+     *
+     * @param list<array{check:Check, class:string, base:?BaseCheck}> $reruns
+     */
+    private function noRerunPermission(PublicationRequest $request, string $head, string $base, array $reruns): ?string
+    {
+        $outcome = $reruns[0];
+        $check = $outcome['check'];
+        $message = 'CI tasks failed: '.$outcome['class'].' ('.$check->name.'). Cannot rerun — insufficient permissions.';
+        $this->publication->respondToPullRequest($request, $message);
+
+        return $this->awaitingAction($request, $head, $base, 'no_rerun_permission', $check, $outcome['base']);
     }
 
     private function rerunOnce(PublicationRequest $request, string $repository, Check $check, string $head, string $identity, int $attempt): void

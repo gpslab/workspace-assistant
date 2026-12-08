@@ -109,6 +109,11 @@ final class FakeReactor implements GithubClient
         throw new \LogicException('Intake never reads the reactor login.');
     }
 
+    public function selfScopes(): ?array
+    {
+        throw new \LogicException('Intake never reads the reactor scopes.');
+    }
+
     public function probeRepository(string $repository): void
     {
         throw new \LogicException('Intake never probes the reactor repository.');

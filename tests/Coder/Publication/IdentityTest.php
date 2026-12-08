@@ -113,13 +113,6 @@ final class IdentityTest extends PublicationTestCase
         (new StartupValidation($this->clients))->validate('human', ['acme/repo']);
     }
 
-    public function testCoderCredentialCannotRequestWorkflowScope(): void
-    {
-        $this->expectException(\InvalidArgumentException::class);
-        $this->expectExceptionMessage('workflow');
-        new StaticCredentialProvider('coder', 'token', $this->stateDir.'/coder', ['repo', 'workflow'], true);
-    }
-
     public function testUnknownActionHasNoImplicitIdentity(): void
     {
         $this->expectException(\InvalidArgumentException::class);
@@ -148,7 +141,7 @@ final class IdentityTest extends PublicationTestCase
 
         return new IdentityRouter(
             new NamedGithubClient($this->transport, new StaticCredentialProvider($reviewerLogin, 'reviewer-token', $this->stateDir.'/reviewer-config')),
-            new NamedGithubClient($this->transport, new StaticCredentialProvider($coderLogin, 'coder-token', $this->stateDir.'/coder-config', ['repo'], true)),
+            new NamedGithubClient($this->transport, new StaticCredentialProvider($coderLogin, 'coder-token', $this->stateDir.'/coder-config')),
         );
     }
 }

@@ -9,6 +9,9 @@ interface GithubClient
 {
     public function selfLogin(): string;
 
+    /** @return list<string>|null the token's OAuth scopes, or null when the `x-oauth-scopes` header is absent. */
+    public function selfScopes(): ?array;
+
     /** A non-mutating access probe, not a claim about every future write permission. */
     public function probeRepository(string $repository): void;
 

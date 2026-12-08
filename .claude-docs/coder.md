@@ -183,13 +183,19 @@ comments begin with the compatibility marker `<!-- openronin:bot -->`.
 
 Each `NamedGithubClient` has its own expected login, credential provider and `selfLogin` cache.
 `GhCliTransport` supplies `GH_TOKEN` and `GH_CONFIG_DIR` only in the child-process environment; no
-identity selection calls `putenv()` or mutates process-global authorization. The coder provider
-rejects a configured `workflow` scope. `ControllerFactory::fromEnv()` performs startup validation:
+identity selection calls `putenv()` or mutates process-global authorization. The coder token's rerun
+capability is read from the token itself, never declared in `.env`:
+`NamedGithubClient::selfScopes()` calls the `self_scopes` action (`gh api user -i`) and parses the
+`x-oauth-scopes` header. `ControllerFactory::fromEnv()` performs startup validation:
 the reviewer and coder logins must be distinct (an account cannot request changes on its own pull
 request); the human may coincide with either, so full role separation is opt-in, and a warning names
 the coinciding pair. Both clients must complete non-mutating repository
 probes. These probes establish current read access only; they do not claim
-to prove every future write permission. Read-only polling explicitly selects the coder client.
+to prove every future write permission. Read-only polling explicitly selects the coder client. A
+non-fatal startup probe (outside the fail-fast validation) then reads `selfScopes()` and caches a
+three-state rerun capability — `can` (the header carries `workflow`), `cannot` (the header is present
+without `workflow`) or `unknown` (the header is absent, i.e. a fine-grained PAT, or the probe errored,
+which is only logged); a failure never disables the lane.
 
 `Coder\Github\IdentityRouter` also names a `REACT` action that, like every other coder write, always
 selects the coder client and can never select the reviewer. It backs two coder-only reaction methods on
@@ -369,7 +375,13 @@ deliberately asymmetric with the `failure`+`success` sibling case, which stays `
 A regression produces a single coder fix run (deduplicated by a processed head-bound event).
 Infrastructure and flaky produce bounded reruns (`rerun-failed-jobs`) with no code edit, counted per
 (job, head, check identity) from `coder_publications` rows so ceilings survive restart, and gated by
-backoff measured from the failed check's `completed_at`. Base failure, uncertain, an exhausted
+backoff measured from the failed check's `completed_at`. A bounded rerun consults the cached rerun
+capability: with `can` it calls `rerun-failed-jobs`; with `cannot` it posts one idempotent,
+coder-authored PR comment — `CI tasks failed: <classification> (<check>). Cannot rerun — insufficient
+permissions.`, built from fixed strings (the classification and check name, never raw engine text) —
+and moves to `awaiting_action` with `no_rerun_permission` without calling `rerun-failed-jobs`; with
+`unknown` it attempts the rerun and relies on the 403 -> `forbidden` backstop, never posting a false
+"insufficient permissions" comment. Base failure, uncertain, an exhausted
 rerun/wait ceiling, and any 403 all move the job to `awaiting_action` with evidence in `last_error`
 and `diagnostics` — a 403 keeps only the status, endpoint and run id (no token or header) and never
 retries or escalates. A pending check or a pending base check is capped at two hours per head; expiry

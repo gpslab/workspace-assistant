@@ -355,6 +355,38 @@ final class GhCliTransportTest extends TestCase
         }
     }
 
+    public function testSelfScopesParsesTheOauthScopesHeader(): void
+    {
+        $environment = $this->ghEnvironment(<<<'PHP'
+            #!/usr/bin/env php
+            <?php
+            file_put_contents((string) getenv('GH_TEST_ARGUMENTS'), implode("\n", array_slice($argv, 1)));
+            fwrite(STDOUT, "HTTP/2.0 200 OK\nx-oauth-scopes: repo, workflow\n\n{\"login\":\"coder\"}\n");
+            PHP);
+        $environment['GH_TEST_ARGUMENTS'] = $this->root.'/gh-arguments';
+
+        // The empty repository exercises the same validation exemption `self` already has.
+        $result = $this->transport()->call('self_scopes', '', [], $environment, 30);
+
+        self::assertSame(['present' => true, 'scopes' => ['repo', 'workflow']], $result);
+        $arguments = (string) file_get_contents($this->root.'/gh-arguments');
+        self::assertStringContainsString('-i', $arguments);
+        self::assertStringContainsString('user', $arguments);
+    }
+
+    public function testSelfScopesReportsAnAbsentHeader(): void
+    {
+        $environment = $this->ghEnvironment(<<<'PHP'
+            #!/usr/bin/env php
+            <?php
+            fwrite(STDOUT, "HTTP/2.0 200 OK\nx-accepted-github-permissions: contents=read\n\n{\"login\":\"coder\"}\n");
+            PHP);
+
+        $result = $this->transport()->call('self_scopes', '', [], $environment, 30);
+
+        self::assertSame(['present' => false, 'scopes' => []], $result);
+    }
+
     private function transport(): GhCliTransport
     {
         return new GhCliTransport($this->worktree);
@@ -385,7 +417,7 @@ final class GhCliTransportTest extends TestCase
     /** @return array<string, string> */
     private function pushEnvironment(string $right): array
     {
-        $provider = new StaticCredentialProvider('coder', 'coder-token', $this->root.'/gh-config', ['repo'], true);
+        $provider = new StaticCredentialProvider('coder', 'coder-token', $this->root.'/gh-config');
         $environment = $provider->pushEnvironment('acme/right');
         $environment['GIT_CONFIG_COUNT'] = '4';
         $environment['GIT_CONFIG_KEY_3'] = 'url.'.$right.'.insteadOf';

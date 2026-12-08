@@ -35,7 +35,7 @@ abstract class PublicationTestCase extends TestCase
         $this->transport = new FakeGithubTransport();
         $this->transport->actors = ['reviewer-token' => 'reviewer', 'coder-token' => 'coder'];
         $reviewer = new StaticCredentialProvider('reviewer', 'reviewer-token', $this->stateDir.'/reviewer-config');
-        $coder = new StaticCredentialProvider('coder', 'coder-token', $this->stateDir.'/coder-config', ['repo'], true);
+        $coder = new StaticCredentialProvider('coder', 'coder-token', $this->stateDir.'/coder-config');
         $this->clients = new IdentityRouter(
             new NamedGithubClient($this->transport, $reviewer),
             new NamedGithubClient($this->transport, $coder),

@@ -9,6 +9,7 @@ use GpsLab\WorkspaceAssistant\Coder\Ci\CiController;
 use GpsLab\WorkspaceAssistant\Coder\Ci\Config as CiConfig;
 use GpsLab\WorkspaceAssistant\Coder\Github\CredentialProviders;
 use GpsLab\WorkspaceAssistant\Coder\Github\GhCliTransport;
+use GpsLab\WorkspaceAssistant\Coder\Github\GithubClient;
 use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
 use GpsLab\WorkspaceAssistant\Coder\Github\NamedGithubClient;
 use GpsLab\WorkspaceAssistant\Coder\Github\StartupValidation;
@@ -18,6 +19,7 @@ use GpsLab\WorkspaceAssistant\Coder\Review\ReviewTrust;
 use GpsLab\WorkspaceAssistant\Coder\Routing;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Env;
+use GpsLab\WorkspaceAssistant\Log;
 
 /** Explicit controller composition. It starts no worker and configures no production OS user. */
 final readonly class ControllerFactory
@@ -37,6 +39,9 @@ final readonly class ControllerFactory
         (new StartupValidation($clients))->validate(
             $env->require('CODER_INTAKE_AUTHOR'), Routing::fromEnv($env)->coderRepositories(),
         );
+        // A non-fatal probe of the coder token's rerun capability, outside the fail-fast validation: a
+        // failure is only a warning and never disables the lane.
+        $rerunCapability = self::probeRerunCapability($clients->coder);
         $publication = new PublicationController($store, $clients, new DiffGuard($config->protectedPaths), $config);
         $reviewConfig = ReviewConfig::fromEnv($env);
         $review = new ReviewController(
@@ -59,11 +64,23 @@ final readonly class ControllerFactory
                 $store, $clients, $publication, new CleanupScheduler($store, $repository, $worktreeDirectory),
             ),
             'ci' => new CiController(
-                $store, $clients, $publication, new CheckClassifier(), CiConfig::fromEnv($env),
+                $store, $clients, $publication, new CheckClassifier(), CiConfig::fromEnv($env), rerunCapability: $rerunCapability,
             ),
             'review' => $review,
             'labels' => new LabelReconciler($store, $clients, Routing::fromEnv($env)),
             'clients' => $clients,
         ];
+    }
+
+    /** A non-fatal network probe: a failure yields `unknown` plus a warning, never disables the lane. */
+    private static function probeRerunCapability(GithubClient $coder): string
+    {
+        try {
+            return CiController::rerunCapability($coder->selfScopes());
+        } catch (\Throwable $e) {
+            Log::line('Coder rerun capability probe failed; treating rerun capability as unknown: '.$e->getMessage());
+
+            return CiController::RERUN_UNKNOWN;
+        }
     }
 }
