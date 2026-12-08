@@ -8,6 +8,7 @@ use GpsLab\WorkspaceAssistant\Coder\Github\GithubHttpException;
 use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
 use GpsLab\WorkspaceAssistant\Coder\Routing;
 use GpsLab\WorkspaceAssistant\Coder\Store;
+use GpsLab\WorkspaceAssistant\SecretScanner;
 
 /**
  * Terminal `openronin:do-it` label reconciliation for standalone coder jobs without a PR.
@@ -18,7 +19,8 @@ use GpsLab\WorkspaceAssistant\Coder\Store;
  * terminal cleanup path runs only for controller-owned jobs — neither visits these worker-terminal
  * states, so the label would otherwise stay forever. This reconciler is a separate, lease-free controller
  * pass over `Store::jobs(FAILED)`/`jobs(CANCELLED)` (never `done`): it removes the label only while the
- * job's own label event is still the latest one, then records a durable once-per-job marker.
+ * job's own label event is still the latest one, first posts a masked, idempotent comment telling the
+ * author why the task was dropped, then records a durable once-per-job marker.
  */
 final readonly class LabelReconciler
 {
@@ -62,10 +64,14 @@ final readonly class LabelReconciler
     }
 
     /**
-     * Reconcile one terminal task's do-it label. Fail-closed: an error reading labels/events or
-     * removing the label leaves the marker unset and the label untouched, so the next pass retries —
-     * except for a permanent HTTP refusal (403/404/410), which resolves the job so a deleted or
-     * transferred issue can never starve newer jobs across passes.
+     * Reconcile one terminal task's do-it label. Before removing the label or marking the job resolved it
+     * posts one masked, idempotent drop-reason comment through the coder identity, so the author can still
+     * see why the task was dropped after the label is gone. Fail-closed: an error reading labels/events,
+     * posting the comment or removing the label leaves the marker unset and the label untouched, so the
+     * next pass retries — except for a permanent HTTP refusal (403/404/410), which resolves the job so a
+     * deleted or transferred issue can never starve newer jobs across passes. A fresh retry label (a newer
+     * labeled event) stays silent and removes nothing; a controller-terminated job already explained itself
+     * to the author, so the reconciler only marks it resolved.
      *
      * @param array<string, mixed> $job
      */
@@ -82,28 +88,81 @@ final readonly class LabelReconciler
             if (!is_array($labels)) {
                 throw new \RuntimeException('GitHub returned no issue label list.');
             }
-            if (!in_array(PublicationController::DO_IT, $labels, true)) {
-                // The label is already gone: nothing to remove (idempotent after a crash post-removal).
-                $this->markResolved($job);
-
-                return;
-            }
             $lastLabeledId = $this->lastLabeledId($this->clients->polling()->issueEvents($repository, $number));
             $labelEventId = $job['diagnostics']['label_event_id'] ?? null;
             if ($lastLabeledId === null || !is_string($labelEventId) || $labelEventId === '' || $labelEventId !== $lastLabeledId) {
                 // Provenance unknown or superseded: a fresh retry label carries a newer event id and must
-                // never be removed by this job. There is nothing more this job may do.
+                // never be removed by this job, and the reconciler stays silent (the human is retrying).
                 $this->markResolved($job);
 
                 return;
             }
-            $this->clients->forAction(IdentityRouter::LABEL)->removeLabel($repository, $number, PublicationController::DO_IT);
+            // Only a worker-terminal job needs the reconciler to surface the drop reason. A controller-
+            // terminated job (refusal, author cancellation, merge or close) already told the author, so the
+            // reconciler must not duplicate that explanation.
+            if (($job['diagnostics']['terminal'] ?? null) === null) {
+                $this->postDropReason($job, $repository, $number);
+            }
+            if (in_array(PublicationController::DO_IT, $labels, true)) {
+                $this->clients->forAction(IdentityRouter::LABEL)->removeLabel($repository, $number, PublicationController::DO_IT);
+            }
         } catch (GithubHttpException $e) {
             if (!in_array($e->status, self::PERMANENT_STATUSES, true)) {
                 throw $e;
             }
         }
         $this->markResolved($job);
+    }
+
+    /**
+     * Post one idempotent, masked comment explaining why the task was dropped, through the coder identity.
+     *
+     * The comment carries a deterministic per-job marker, so a crash between the comment and the label
+     * removal never duplicates it. Dedup is a marker scan with the same coder-author check as
+     * `respondToFinding`: a forged marker from another author is ignored, never treated as our publication.
+     * The body is masked through the shared scanner before posting, because `last_error` is raw engine text.
+     *
+     * @param array<string, mixed> $job
+     */
+    private function postDropReason(array $job, string $repository, int $number): void
+    {
+        $marker = '<!-- openronin:do-it-reconcile:'.$job['id'].' -->';
+        $coderLogin = $this->clients->coder->selfLogin();
+        foreach ($this->clients->polling()->comments($repository, $number) as $comment) {
+            if (!str_contains((string) ($comment['body'] ?? ''), $marker)) {
+                continue;
+            }
+            // Reconcile only a coder-authored comment carrying the compatibility marker; a forged
+            // marker from any other author is ignored, never treated as our publication.
+            if (PublicationController::coderCommentError($coderLogin, (string) ($comment['user']['login'] ?? ''), (string) ($comment['body'] ?? '')) === null) {
+                return;
+            }
+        }
+        $body = SecretScanner::shared()->mask(PublicationController::BOT_MARKER."\n".$marker."\n".$this->dropReason($job));
+        $this->clients->forAction(IdentityRouter::COMMENT)->comment($repository, $number, $body);
+    }
+
+    /**
+     * The human-readable drop reason: `last_error` for a failed job, or the cancellation reason for a
+     * cancelled job, falling back to the process cleanup error when no cancellation reason was recorded.
+     *
+     * @param array<string, mixed> $job
+     */
+    private function dropReason(array $job): string
+    {
+        if ($job['state'] === Store::FAILED) {
+            $reason = $job['last_error'] ?? null;
+
+            return 'The `openronin:do-it` task failed: '.(is_string($reason) && $reason !== '' ? $reason : '(no error recorded)');
+        }
+
+        $cancellation = $job['diagnostics']['cancellation'] ?? [];
+        $reason = $cancellation['reason'] ?? null;
+        if (!is_string($reason) || $reason === '') {
+            $reason = $cancellation['reconciliation_error'] ?? null;
+        }
+
+        return 'The `openronin:do-it` task was cancelled: '.(is_string($reason) && $reason !== '' ? $reason : '(no reason recorded)');
     }
 
     /** @param array<string, mixed> $job */

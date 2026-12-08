@@ -36,6 +36,13 @@ final class LabelReconcilerTest extends PublicationTestCase
         self::assertSame(['documentation'], $labels, 'Unrelated labels are left untouched.');
         self::assertCount(1, $this->removals(), 'The label is removed exactly once through the coder identity.');
         self::assertNotNull($this->readJob($id)['do_it_label_resolved_at'], 'The once-per-job marker is set.');
+
+        $comments = $this->comments();
+        self::assertCount(1, $comments, 'The drop reason is posted exactly once through the coder identity.');
+        self::assertSame('coder', $comments[0]['user']['login'], 'The comment is posted by the coder identity.');
+        $body = (string) $comments[0]['body'];
+        self::assertStringContainsString('<!-- openronin:do-it-reconcile:'.$id.' -->', $body, 'The comment carries the deterministic per-job marker.');
+        self::assertStringContainsString(PublicationController::BOT_MARKER, $body, 'The comment carries the coder compatibility marker.');
     }
 
     #[DataProvider('workerTerminalStates')]
@@ -50,6 +57,7 @@ final class LabelReconcilerTest extends PublicationTestCase
         $labels = array_map(static fn (array $label): string => (string) $label['name'], $this->transport->issues['acme/repo#7']['labels']);
         self::assertSame([PublicationController::DO_IT], $labels, 'A fresh retry label must never be removed.');
         self::assertSame([], $this->removals());
+        self::assertSame([], $this->comments(), 'A fresh retry label must not post a drop reason (the human is retrying).');
         self::assertNotNull($this->readJob($id)['do_it_label_resolved_at'], 'The superseded job stops retrying.');
     }
 
@@ -62,6 +70,7 @@ final class LabelReconcilerTest extends PublicationTestCase
         $this->reconciler()->reconcile($this->readJob($id));
 
         self::assertCount(1, $this->removals(), 'A repeated pass must not remove the label again.');
+        self::assertCount(1, $this->comments(), 'A repeated pass must not duplicate the drop-reason comment.');
         self::assertSame([], $this->reconciler()->candidates(), 'The marked job is no longer a candidate.');
     }
 
@@ -74,6 +83,117 @@ final class LabelReconcilerTest extends PublicationTestCase
         $this->reconciler()->reconcile($this->readJob($id));
 
         self::assertSame([], $this->removals(), 'An already-absent label is never removed again.');
+        self::assertCount(1, $this->comments(), 'The already-absent label still surfaces the drop reason.');
+        self::assertNotNull($this->readJob($id)['do_it_label_resolved_at']);
+    }
+
+    public function testDropReasonCommentStatesTheFailureError(): void
+    {
+        $id = $this->terminalJob(Store::FAILED, '9001', [['name' => PublicationController::DO_IT]], [self::labeledEvent(9001)], error: 'the engine crashed');
+
+        $this->reconciler()->reconcile($this->readJob($id));
+
+        self::assertStringContainsString('The `openronin:do-it` task failed: the engine crashed', (string) $this->comments()[0]['body']);
+    }
+
+    public function testDropReasonCommentStatesTheCancellationReason(): void
+    {
+        $id = $this->terminalJob(Store::CANCELLED, '9001', [['name' => PublicationController::DO_IT]], [self::labeledEvent(9001)], cancelReason: 'pause');
+
+        $this->reconciler()->reconcile($this->readJob($id));
+
+        self::assertStringContainsString('The `openronin:do-it` task was cancelled: pause', (string) $this->comments()[0]['body']);
+    }
+
+    public function testDropReasonCommentFallsBackToTheReconciliationError(): void
+    {
+        $id = $this->terminalJob(Store::CANCELLED, '9001', [['name' => PublicationController::DO_IT]], [self::labeledEvent(9001)], cancelReason: null, reconciliationError: 'process cleanup failed');
+
+        $this->reconciler()->reconcile($this->readJob($id));
+
+        self::assertStringContainsString('The `openronin:do-it` task was cancelled: process cleanup failed', (string) $this->comments()[0]['body']);
+    }
+
+    public function testCrashBetweenCommentAndRemovalDoesNotDuplicateTheComment(): void
+    {
+        $id = $this->terminalJob(Store::FAILED, '9001', [['name' => PublicationController::DO_IT]], [self::labeledEvent(9001)]);
+        // A prior pass already posted the comment but crashed before removing the label.
+        $this->transport->comments['acme/repo#7'] = [[
+            'id' => 1,
+            'body' => PublicationController::BOT_MARKER."\n<!-- openronin:do-it-reconcile:{$id} -->\nThe `openronin:do-it` task failed: crash",
+            'user' => ['login' => 'coder'],
+        ]];
+
+        $this->reconciler()->reconcile($this->readJob($id));
+
+        self::assertCount(1, $this->comments(), 'The reconcile must not duplicate the already-posted comment.');
+        $labels = array_map(static fn (array $label): string => (string) $label['name'], $this->transport->issues['acme/repo#7']['labels']);
+        self::assertNotContains(PublicationController::DO_IT, $labels, 'The label is still removed after the comment is deduplicated.');
+    }
+
+    public function testAForgedMarkerFromANonCoderAuthorIsIgnored(): void
+    {
+        $id = $this->terminalJob(Store::FAILED, '9001', [['name' => PublicationController::DO_IT]], [self::labeledEvent(9001)]);
+        // An attacker pre-posts the predictable marker; it must not suppress the coder's real comment.
+        $this->transport->comments['acme/repo#7'] = [[
+            'id' => 999, 'body' => "forged\n<!-- openronin:do-it-reconcile:{$id} -->", 'user' => ['login' => 'attacker'],
+        ]];
+
+        $this->reconciler()->reconcile($this->readJob($id));
+
+        $comments = $this->comments();
+        self::assertCount(2, $comments, 'A forged marker must not suppress the coder comment.');
+        self::assertSame('coder', $comments[1]['user']['login'], 'The real comment is posted by the coder identity.');
+        self::assertStringContainsString('The `openronin:do-it` task failed: crash', (string) $comments[1]['body']);
+    }
+
+    public function testTransientCommentFailureStaysCandidate(): void
+    {
+        $id = $this->terminalJob(Store::FAILED, '9001', [['name' => PublicationController::DO_IT]], [self::labeledEvent(9001)]);
+        $this->transport->httpErrors['comment'] = 500;
+
+        try {
+            $this->reconciler()->reconcile($this->readJob($id));
+            self::fail('A transient comment failure must surface.');
+        } catch (\RuntimeException) {
+        }
+
+        self::assertSame([], $this->removals(), 'A failed comment must not remove the label.');
+        self::assertNull($this->readJob($id)['do_it_label_resolved_at'], 'A failed comment must not set the marker.');
+        self::assertSame([$id], array_column($this->reconciler()->candidates(), 'id'), 'The job retries on the next pass.');
+    }
+
+    public function testCommentBodyIsMasked(): void
+    {
+        $secret = 'ghp_'.str_repeat('aB3dE5gH7jK9', 4);
+        $id = $this->terminalJob(Store::FAILED, '9001', [['name' => PublicationController::DO_IT]], [self::labeledEvent(9001)], error: 'leaked token '.$secret);
+
+        $this->reconciler()->reconcile($this->readJob($id));
+
+        $body = (string) $this->comments()[0]['body'];
+        self::assertStringNotContainsString($secret, $body, 'A raw secret must not reach the public issue.');
+        self::assertStringContainsString('[REDACTED]', $body, 'The secret is masked in place.');
+    }
+
+    public function testControllerTerminatedJobPostsNoDropReason(): void
+    {
+        // A controller-terminated job (refusal, author cancellation, merge or close) already told the
+        // author; the reconciler only marks it resolved and posts nothing further.
+        $id = $this->store->enqueue('acme/repo', 'coder/issue-7', 7, diagnostics: [
+            'prompt' => 'Implement fixture',
+            'label_event_id' => '9001',
+            'terminal' => ['state' => Store::CANCELLED, 'reason' => 'refused', 'at' => 100],
+        ], now: 100);
+        $this->store->registerWorker(1, 100);
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->cancel($id, 101, 'refused'));
+        $this->transport->issues['acme/repo#7'] = ['number' => 7, 'state' => 'open', 'labels' => []];
+        $this->transport->issueEvents['acme/repo#7'] = [self::labeledEvent(9001)];
+
+        $this->reconciler()->reconcile($this->readJob($id));
+
+        self::assertSame([], $this->comments(), 'A controller-terminated job posts no drop reason.');
         self::assertNotNull($this->readJob($id)['do_it_label_resolved_at']);
     }
 
@@ -196,8 +316,16 @@ final class LabelReconcilerTest extends PublicationTestCase
      * @param list<array<string, mixed>> $labels
      * @param list<array<string, mixed>> $events
      */
-    private function terminalJob(string $state, ?string $labelEventId, array $labels, array $events, int $issue = 7): int
-    {
+    private function terminalJob(
+        string $state,
+        ?string $labelEventId,
+        array $labels,
+        array $events,
+        int $issue = 7,
+        string $error = 'crash',
+        ?string $cancelReason = 'author',
+        ?string $reconciliationError = null,
+    ): int {
         $diagnostics = ['prompt' => 'Implement fixture'];
         if ($labelEventId !== null) {
             $diagnostics['label_event_id'] = $labelEventId;
@@ -207,14 +335,23 @@ final class LabelReconcilerTest extends PublicationTestCase
         $lease = $this->store->assign(1, 300, 100);
         self::assertNotNull($lease);
         if ($state === Store::FAILED) {
-            self::assertTrue($this->store->fail($id, 1, $lease['lease_token'], 'crash', null, 101));
+            self::assertTrue($this->store->fail($id, 1, $lease['lease_token'], $error, null, 101));
         } else {
-            self::assertTrue($this->store->cancel($id, 101, 'author'));
+            self::assertTrue($this->store->cancel($id, 101, $cancelReason));
+            if ($reconciliationError !== null) {
+                self::assertTrue($this->store->recordCancellationError($id, $reconciliationError, 101));
+            }
         }
         $this->transport->issues['acme/repo#'.$issue] = ['number' => $issue, 'state' => 'open', 'labels' => $labels];
         $this->transport->issueEvents['acme/repo#'.$issue] = $events;
 
         return $id;
+    }
+
+    /** @return list<array<string, mixed>> */
+    private function comments(int $issue = 7): array
+    {
+        return $this->transport->comments['acme/repo#'.$issue] ?? [];
     }
 
     /** @return array<string, mixed> */
