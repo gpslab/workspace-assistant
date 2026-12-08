@@ -425,7 +425,6 @@ final readonly class CiController
             }
         }
         $checks = [];
-        $identity = [];
         foreach ($checkRuns as $raw) {
             $id = $raw['id'] ?? null;
             if (!is_int($id) && !(is_string($id) && ctype_digit($id))) {
@@ -450,14 +449,35 @@ final readonly class CiController
                 [],
                 is_string($raw['completed_at'] ?? null) ? $raw['completed_at'] : null,
             );
-            $key = self::identityKey($check);
-            $identity[$key][] = $check->conclusion;
             $checks[] = $check;
         }
-        // Fill same-identity conclusions (excluding self) for flaky detection.
+        // Drop a stale `cancelled` check whose identity is handled by a sibling — a green `success`
+        // sibling (already passed) or a still queued/in-progress replacement run — from the single
+        // check list built here, so evaluate(), isReady() and the re-check inside markReadyIfCurrent()
+        // all consume the identical filtered list. Filtering here (not in evaluate()) is what lets the
+        // `success`-sibling case reach `ready` and the in-flight-sibling case reach the pending wait
+        // instead of failing closed.
+        $kept = [];
+        foreach ($checks as $check) {
+            if ($this->isStaleCancelled($check, $checks)) {
+                continue;
+            }
+            $kept[] = $check;
+        }
+        // Rebuild the identity map over the kept checks only, so the "exclude self" index below aligns
+        // with the filtered list rather than the pre-filter order (a dropped `cancelled` check would
+        // otherwise shift the indices and leak its own or a sibling conclusion into a neighbour).
+        $identity = [];
+        foreach ($kept as $check) {
+            $identity[self::identityKey($check)][] = $check->conclusion;
+        }
+        // Fill same-identity conclusions (excluding self) over the kept checks only, for flaky
+        // detection. The `cancelled`+`success` sibling case is deliberately asymmetric with the
+        // `failure`+`success` sibling case: a `failure` is a real signal and stays `FLAKY` -> rerun,
+        // while a `cancelled` is a cancel-in-progress artifact and is dropped -> ready.
         $result = [];
         $seen = [];
-        foreach ($checks as $check) {
+        foreach ($kept as $check) {
             $key = self::identityKey($check);
             $index = $seen[$key] ?? 0;
             $seen[$key] = $index + 1;
@@ -471,6 +491,36 @@ final readonly class CiController
         }
 
         return $result;
+    }
+
+    /**
+     * A `cancelled` check is a normal artifact of `concurrency: cancel-in-progress` (or of a re-run),
+     * never a rerun-able failure. It is dropped when its identity is handled by a sibling: a green
+     * `success` sibling means the check already passed (reach `ready`), and a still queued/in-progress
+     * sibling means a replacement run is in flight (let it drive the wait). Without either there is no
+     * proof the check ever passed, so it is kept and fails closed to `uncertain` in evaluate().
+     *
+     * @param list<Check> $checks every same-head check
+     */
+    private function isStaleCancelled(Check $check, array $checks): bool
+    {
+        if ($check->conclusion === null || strtolower($check->conclusion) !== 'cancelled') {
+            return false;
+        }
+        $key = self::identityKey($check);
+        foreach ($checks as $sibling) {
+            if ($sibling->id === $check->id || self::identityKey($sibling) !== $key) {
+                continue;
+            }
+            if ($sibling->status !== 'completed') {
+                return true;
+            }
+            if ($sibling->conclusion !== null && strtolower($sibling->conclusion) === 'success') {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /** @param list<Check> $baseChecks */
