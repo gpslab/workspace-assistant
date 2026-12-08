@@ -10,25 +10,34 @@ use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
  * Trust decisions for standalone review feedback.
  *
  * The reviewer and coder service users must be distinct (an account cannot request changes on its own
- * pull request); the human author may coincide with either, so full role separation is opt-in. A review
- * finding is accepted only from the reviewer service user (machine findings from the configured cold
- * reviewer, or a manual Assistant review carrying the authenticated marker). A coder comment is
- * accepted only from the repository-assigned coder login and must carry the compatibility
- * `openronin:bot` marker; a global list of Openronin-compatible logins is not sufficient for standalone
- * routing. Arbitrary humans are never trusted, and a reviewer/coder identity cannot substitute for the
- * other.
+ * pull request); the human author may coincide with either, so full role separation is opt-in. A machine
+ * finding is accepted only from the cold reviewer ({@see self::COLD_REVIEWER}) or the reviewer service
+ * user; a manual Assistant review is accepted only from the reviewer service user and must carry the
+ * authenticated marker. A coder comment is accepted only from the repository-assigned coder login and
+ * must carry the compatibility `openronin:bot` marker; a global list of Openronin-compatible logins is
+ * not sufficient for standalone routing. Arbitrary humans are never trusted, and a reviewer/coder
+ * identity cannot substitute for the other.
  */
 final readonly class ReviewTrust
 {
+    /**
+     * The cold reviewer login, the single public source of truth for the machine-finding identity. The
+     * epic flow reads the same value through its private `GpsLab\WorkspaceAssistant\GhClient::COLD_REVIEWER`;
+     * keep both in sync. The standalone loop reads only the REST form `claude[bot]`, never the GraphQL
+     * `claude`.
+     */
+    public const string COLD_REVIEWER = 'claude[bot]';
+
     /** @param list<string> $trustedHumans explicitly allowlisted human logins (empty by default) */
     public function __construct(
         public string $humanLogin,
         public string $reviewerLogin,
         public string $coderLogin,
         public array $trustedHumans = [],
+        public string $coldReviewerLogin = self::COLD_REVIEWER,
     ) {
-        if (trim($humanLogin) === '' || trim($reviewerLogin) === '' || trim($coderLogin) === '') {
-            throw new \InvalidArgumentException('The human, reviewer and coder logins are required.');
+        if (trim($humanLogin) === '' || trim($reviewerLogin) === '' || trim($coderLogin) === '' || trim($coldReviewerLogin) === '') {
+            throw new \InvalidArgumentException('The human, reviewer, coder and cold-reviewer logins are required.');
         }
         if (strcasecmp($reviewerLogin, $coderLogin) === 0) {
             throw new \InvalidArgumentException('The reviewer and coder GitHub logins must be different actors: an account cannot request changes on its own pull request.');
@@ -53,11 +62,14 @@ final readonly class ReviewTrust
         return ReviewMarker::validate($body, $runId, $sha);
     }
 
-    /** A machine finding is accepted only from the configured cold reviewer (the reviewer service user). */
+    /**
+     * A machine finding is accepted only from the cold reviewer (`claude[bot]` by default) or the
+     * reviewer service user (a manual Assistant review carries the authenticated marker instead).
+     */
     public function machineFindingError(string $author): ?string
     {
-        if (strcasecmp(trim($author), $this->reviewerLogin) !== 0) {
-            return "a machine finding is not accepted from '{$author}': only the configured cold reviewer '{$this->reviewerLogin}' may publish it";
+        if (strcasecmp(trim($author), $this->coldReviewerLogin) !== 0 && strcasecmp(trim($author), $this->reviewerLogin) !== 0) {
+            return "a machine finding is not accepted from '{$author}': only the cold reviewer '{$this->coldReviewerLogin}' or the reviewer service user '{$this->reviewerLogin}' may publish it";
         }
 
         return null;

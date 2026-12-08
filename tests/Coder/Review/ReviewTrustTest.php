@@ -85,6 +85,51 @@ final class ReviewTrustTest extends TestCase
         self::assertNotNull($trust->machineFindingError('coder'));
     }
 
+    public function testMachineFindingAcceptsTheColdReviewerLogin(): void
+    {
+        $trust = $this->trust();
+
+        self::assertNull($trust->machineFindingError(ReviewTrust::COLD_REVIEWER));
+        // GitHub logins are case-insensitive.
+        self::assertNull($trust->machineFindingError('Claude[Bot]'));
+    }
+
+    public function testMachineFindingRejectsTheGraphQlFormOfTheColdReviewer(): void
+    {
+        $trust = $this->trust();
+
+        // The standalone loop reads only the REST form `claude[bot]`, never the GraphQL `claude`.
+        self::assertNotNull($trust->machineFindingError('claude'));
+    }
+
+    public function testMachineFindingErrorMessageNamesTheColdReviewerAndTheServiceUser(): void
+    {
+        // A distinctive service login proves the message names the service user, not just the word
+        // "reviewer" already present in "cold reviewer".
+        $trust = new ReviewTrust('human', 'svc-review', 'coder');
+
+        $error = (string) $trust->machineFindingError('human');
+
+        self::assertStringContainsString(ReviewTrust::COLD_REVIEWER, $error);
+        self::assertStringContainsString('svc-review', $error);
+        self::assertStringNotContainsString('configured cold reviewer', $error);
+    }
+
+    public function testMachineFindingAcceptsACustomColdReviewerLogin(): void
+    {
+        $trust = new ReviewTrust('human', 'reviewer', 'coder', [], 'cold-bot');
+
+        self::assertNull($trust->machineFindingError('cold-bot'));
+        self::assertNotNull($trust->machineFindingError(ReviewTrust::COLD_REVIEWER));
+    }
+
+    public function testColdReviewerLoginCannotBeEmpty(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('required');
+        new ReviewTrust('human', 'reviewer', 'coder', [], '');
+    }
+
     public function testCoderCommentsRequireTheCoderLoginAndCompatibilityMarker(): void
     {
         $trust = $this->trust();
