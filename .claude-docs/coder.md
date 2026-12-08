@@ -345,11 +345,11 @@ cold reviewer receives `ready_for_review`.
 5. `regression` — `failure` with the base check green or absent.
 
 A `cancelled` check is a normal `concurrency: cancel-in-progress` (or re-run) artifact, not a
-rerun-able failure. `CiController::buildChecks()` drops a `cancelled` check whose identity already has
-a green `success` sibling before classification, so the pull request becomes ready; a `cancelled`
-check without a `success` sibling is `uncertain` and fails closed to `awaiting_action` with no rerun
-and no wait. This is deliberately asymmetric with the `failure`+`success` sibling case, which stays
-`flaky` and reruns.
+rerun-able failure. `CiController::buildChecks()` drops a `cancelled` check whose identity is handled
+by a sibling — a green `success` sibling (so the pull request becomes ready) or a still
+queued/in-progress replacement run (so the in-flight sibling drives the wait); a `cancelled` check
+without either is `uncertain` and fails closed to `awaiting_action` with no rerun and no wait. This is
+deliberately asymmetric with the `failure`+`success` sibling case, which stays `flaky` and reruns.
 
 A regression produces a single coder fix run (deduplicated by a processed head-bound event).
 Infrastructure and flaky produce bounded reruns (`rerun-failed-jobs`) with no code edit, counted per
