@@ -388,10 +388,15 @@ final class WorkerTest extends TestCase
             'targeted_checks' => [['composer', 'test', '--filter=FixtureTest']],
         ]);
 
-        $result = $this->worker()->runNext();
+        $result = $this->worker(mode: 'tolerate_targeted_failure')->runNext();
 
         self::assertNotNull($result);
         self::assertSame(LocalResult::FAILED, $result->status);
+        self::assertStringContainsString(
+            'Local check failed: composer test -- --filter=FixtureTest (exit 7)',
+            (string) ($result->details['error'] ?? ''),
+            'The job must fail at the worker targeted gate, not the engine phase.',
+        );
         self::assertNull($result->publicationRequest());
         self::assertArrayNotHasKey('local_commit', $result->details);
         self::assertSame(Store::FAILED, $this->store->job($id)['state'] ?? null);
