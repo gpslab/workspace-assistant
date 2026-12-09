@@ -20,6 +20,12 @@ final class Removal
 
             return;
         }
+        // scandir() needs both read and search permission. An unreadable entry (another user's
+        // 0700 directory) must not raise a warning; @scandir() is not used because it would also
+        // swallow EMFILE/EIO and hide a real descriptor leak or I/O fault.
+        if (!is_readable($path) || !is_executable($path)) {
+            return;
+        }
         foreach (scandir($path) ?: [] as $entry) {
             if ($entry === '.' || $entry === '..') {
                 continue;
