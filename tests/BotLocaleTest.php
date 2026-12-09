@@ -231,7 +231,7 @@ final class BotLocaleTest extends TestCase
     {
         $expected = [];
         $emoji = ['new' => '🆕', 'compact' => '🗜️', 'cancel' => '⛔', 'queue' => '📋', 'stats' => '📊', 'verbose' => '🔍',
-            'role' => '🎭', 'model' => '🤖', 'lang' => '🌐', 'epic' => '🗺️', 'restart' => '🔄', 'help' => '❓'];
+            'role' => '🎭', 'model' => '🤖', 'lang' => '🌐', 'epic' => '🗺️', 'restart' => '🔄', 'coder-status' => '🩺', 'help' => '❓'];
         foreach ($emoji as $command => $icon) {
             $expected[] = ['command' => $command, 'description' => $icon.' '.($texts["command.{$command}"] ?? $english["command.{$command}"])];
         }
