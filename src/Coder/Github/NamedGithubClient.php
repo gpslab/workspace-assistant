@@ -33,6 +33,29 @@ final class NamedGithubClient implements GithubClient
         return $this->selfLogin;
     }
 
+    /**
+     * The token's OAuth scopes read from the `x-oauth-scopes` header, or null when the header is absent
+     * (a fine-grained PAT carries no such header). The absence is reported, never guessed at, so a
+     * caller can distinguish "cannot rerun" from "unknown".
+     *
+     * @return list<string>|null
+     */
+    public function selfScopes(): ?array
+    {
+        $response = $this->call('self_scopes', '');
+        if (($response['present'] ?? false) !== true) {
+            return null;
+        }
+        $scopes = [];
+        foreach (($response['scopes'] ?? []) as $scope) {
+            if (is_string($scope) && $scope !== '') {
+                $scopes[] = $scope;
+            }
+        }
+
+        return $scopes;
+    }
+
     public function probeRepository(string $repository): void
     {
         $response = $this->call('probe', $repository);

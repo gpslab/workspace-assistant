@@ -4,22 +4,16 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Coder\Github;
 
-/** A named service-user credential. Coder credentials must never request workflow scope. */
+/** A named service-user credential. */
 final readonly class StaticCredentialProvider implements CredentialProvider
 {
-    /** @param list<string> $scopes */
     public function __construct(
         private string $login,
         private string $token,
         private string $configDirectory,
-        private array $scopes = [],
-        private bool $coder = false,
     ) {
         if (trim($login) === '' || $token === '' || $configDirectory === '') {
             throw new \InvalidArgumentException('A named GitHub credential needs a login, token and isolated config directory.');
-        }
-        if ($coder && array_any($scopes, static fn (string $scope): bool => strcasecmp(trim($scope), 'workflow') === 0)) {
-            throw new \InvalidArgumentException('The coder GitHub credential must not request workflow scope.');
         }
     }
 

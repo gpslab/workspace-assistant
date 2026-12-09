@@ -16,11 +16,11 @@ use PHPUnit\Framework\Attributes\CoversClass;
 #[CoversClass(CiController::class)]
 final class CiControllerTest extends PublicationTestCase
 {
-    private function ci(?CiConfig $config = null): CiController
+    private function ci(?CiConfig $config = null, string $rerunCapability = CiController::RERUN_UNKNOWN): CiController
     {
         return new CiController(
             $this->store, $this->clients, $this->controller(), new CheckClassifier(), $config ?? new CiConfig(),
-            fn (): int => $this->now,
+            fn (): int => $this->now, $rerunCapability,
         );
     }
 
@@ -236,6 +236,82 @@ final class CiControllerTest extends PublicationTestCase
         self::assertCount(1, $rerun);
         self::assertSame('coder', $rerun[0]['actor']);
         self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($request->jobId)['state'] ?? null);
+    }
+
+    public function testRerunCapabilityMapsScopesToThreeStates(): void
+    {
+        self::assertSame(CiController::RERUN_CAN, CiController::resolveRerunCapability(['repo', 'workflow']));
+        self::assertSame(CiController::RERUN_CANNOT, CiController::resolveRerunCapability(['repo']));
+        self::assertSame(CiController::RERUN_CANNOT, CiController::resolveRerunCapability([]));
+        self::assertSame(CiController::RERUN_UNKNOWN, CiController::resolveRerunCapability(null));
+    }
+
+    public function testCanRerunStillCallsRerunFailedJobs(): void
+    {
+        $request = $this->publishedJob();
+        $this->now = 1000;
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'timed_out')], [self::workflowRun(10, 500, 'timed_out')]);
+
+        self::assertNull($this->ci(rerunCapability: CiController::RERUN_CAN)->poll($request));
+        self::assertSame([10], $this->transport->reruns);
+        self::assertCount(1, $this->transport->writes('rerun_failed_jobs'));
+        self::assertSame([], $this->transport->comments['acme/repo#70'] ?? []);
+    }
+
+    public function testCannotRerunPostsCommentAndAwaitsActionWithoutRerun(): void
+    {
+        $request = $this->publishedJob();
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'timed_out')], [self::workflowRun(10, 500, 'timed_out')]);
+
+        self::assertSame(Store::AWAITING_ACTION, $this->ci(rerunCapability: CiController::RERUN_CANNOT)->poll($request));
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame('no_rerun_permission', $job['diagnostics']['ci']['classification'] ?? null);
+        self::assertSame([], $this->transport->reruns);
+        self::assertSame([], $this->transport->writes('rerun_failed_jobs'));
+        self::assertCount(1, $this->transport->comments['acme/repo#70']);
+        self::assertStringContainsString(
+            'CI tasks failed: infrastructure (ci). Cannot rerun — insufficient permissions.',
+            $this->transport->comments['acme/repo#70'][0]['body'],
+        );
+    }
+
+    public function testCannotRerunCommentIsNotReposted(): void
+    {
+        // The comment is posted before the sticky transition, so a comment-write crash leaves the job
+        // waiting; the next poll re-enters the cannot-rerun path and must reconcile the marker rather
+        // than post a duplicate (the same guarantee the merge-conflict escalation relies on).
+        $request = $this->publishedJob();
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'timed_out')], [self::workflowRun(10, 500, 'timed_out')]);
+        $this->transport->crashAfter = 'comment';
+        try {
+            $this->ci(rerunCapability: CiController::RERUN_CANNOT)->poll($request);
+            self::fail('The injected comment crash must surface as an uncertain outcome.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('reconciliation', $e->getMessage());
+        }
+        self::assertCount(1, $this->transport->comments['acme/repo#70']);
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($request->jobId)['state'] ?? null);
+
+        self::assertSame(Store::AWAITING_ACTION, $this->ci(rerunCapability: CiController::RERUN_CANNOT)->poll($request));
+        self::assertSame('no_rerun_permission', $this->store->job($request->jobId)['diagnostics']['ci']['classification'] ?? null);
+        self::assertCount(1, $this->transport->comments['acme/repo#70']);
+    }
+
+    public function testUnknownRerunAttemptsAndPostsNoFalseComment(): void
+    {
+        $request = $this->publishedJob();
+        $this->now = 1000;
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'timed_out')], [self::workflowRun(10, 500, 'timed_out')]);
+        $this->transport->httpErrors['rerun_failed_jobs'] = 403;
+
+        self::assertSame(Store::AWAITING_ACTION, $this->ci(rerunCapability: CiController::RERUN_UNKNOWN)->poll($request));
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame('forbidden', $job['diagnostics']['ci']['classification'] ?? null);
+        self::assertSame([], $this->transport->comments['acme/repo#70'] ?? []);
+        self::assertCount(1, $this->transport->writes('rerun_failed_jobs'));
+        self::assertSame([], $this->transport->reruns);
     }
 
     public function testCancelledWithoutSuccessSiblingFailsClosedToAwaitingAction(): void

@@ -28,6 +28,7 @@ final readonly class GhCliTransport implements GithubTransport
         $cwd = $this->workingDirectory;
         $argv = match ($action) {
             'self' => ['gh', 'api', 'user'],
+            'self_scopes' => ['gh', 'api', 'user', '-i'],
             'probe' => ['gh', 'api', "repos/{$repo}"],
             'issue' => ['gh', 'api', "repos/{$repo}/issues/{$number}"],
             'issue_events' => ['gh', 'api', '--paginate', '--slurp', "repos/{$repo}/issues/{$number}/events?per_page=100"],
@@ -93,6 +94,11 @@ final readonly class GhCliTransport implements GithubTransport
         }
         if (in_array($action, ['push', 'ready', 'delete_branch', 'add_label', 'remove_label', 'rerun_failed_jobs'], true)) {
             return [];
+        }
+        if ($action === 'self_scopes') {
+            // `gh api user -i` prints headers and the JSON body, so the stdout is not decodable as a
+            // whole. Parse the `x-oauth-scopes` header line instead of json-decoding the response.
+            return self::parseScopes($result['stdout']);
         }
         $decoded = json_decode($result['stdout'], true);
         if (!is_array($decoded)) {
@@ -191,9 +197,30 @@ final readonly class GhCliTransport implements GithubTransport
         return null;
     }
 
+    /**
+     * Parse the `x-oauth-scopes` response header out of `gh api user -i` output. The header is present
+     * only for a classic PAT; a fine-grained PAT omits it, so its absence is reported, not guessed at.
+     *
+     * @return array{present: bool, scopes: list<string>}
+     */
+    private static function parseScopes(string $stdout): array
+    {
+        // Match horizontal whitespace only: `\s` would swallow the trailing `\r\n` and, for an empty
+        // header value, run the capture into the next header line, misreading it as a scope.
+        if (preg_match('~^x-oauth-scopes:[ \t]*([^\r\n]*)~im', $stdout, $matches) !== 1) {
+            return ['present' => false, 'scopes' => []];
+        }
+        $scopes = array_values(array_filter(
+            array_map('trim', explode(',', (string) $matches[1])),
+            static fn (string $scope): bool => $scope !== '',
+        ));
+
+        return ['present' => true, 'scopes' => $scopes];
+    }
+
     private static function repository(string $repository, string $action): string
     {
-        if ($action === 'self') {
+        if ($action === 'self' || $action === 'self_scopes') {
             return '';
         }
         if (preg_match('~^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$~', $repository) !== 1) {

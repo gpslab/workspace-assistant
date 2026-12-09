@@ -12,6 +12,8 @@ final class FakeGithubTransport implements GithubTransport
 {
     /** @var array<string, string> token => login */
     public array $actors = [];
+    /** @var array<string, list<string>|null> actor => oauth scopes; null means the `x-oauth-scopes` header is absent */
+    public array $selfScopes = [];
     /** @var array<string, array<string, mixed>> */
     public array $issues = [];
     /** @var array<string, list<array<string, mixed>>> repository#issue => issue events */
@@ -94,6 +96,10 @@ final class FakeGithubTransport implements GithubTransport
         switch ($action) {
             case 'self':
                 return ['login' => $actor];
+            case 'self_scopes':
+                $scopes = $this->selfScopes[$actor] ?? null;
+
+                return $scopes === null ? ['present' => false, 'scopes' => []] : ['present' => true, 'scopes' => $scopes];
             case 'probe':
                 if (isset($this->failedProbes[$repository])) {
                     throw new \RuntimeException('Read-only repository probe failed.');
@@ -225,7 +231,7 @@ final class FakeGithubTransport implements GithubTransport
     /** @return list<array{actor:string,action:string,repository:string,parameters:array<string, mixed>,push:bool}> */
     public function writes(?string $action = null): array
     {
-        $reads = ['self', 'probe', 'issue', 'issue_events', 'branch', 'find_pr', 'pr', 'comments', 'reviews', 'review_comments', 'check_runs', 'workflow_runs', 'workflow_run', 'check_annotations'];
+        $reads = ['self', 'self_scopes', 'probe', 'issue', 'issue_events', 'branch', 'find_pr', 'pr', 'comments', 'reviews', 'review_comments', 'check_runs', 'workflow_runs', 'workflow_run', 'check_annotations'];
 
         return array_values(array_filter($this->calls, static fn (array $call): bool => !in_array($call['action'], $reads, true) && ($action === null || $call['action'] === $action)));
     }

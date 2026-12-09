@@ -37,8 +37,6 @@ final class CredentialProviders
             $env->require('CODER_GITHUB_LOGIN'),
             $env->require('CODER_GITHUB_TOKEN'),
             $stateDirectory.'/github-coder',
-            array_values($env->list('CODER_GITHUB_TOKEN_SCOPES')),
-            true,
         );
     }
 }

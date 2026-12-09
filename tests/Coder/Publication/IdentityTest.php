@@ -113,11 +113,24 @@ final class IdentityTest extends PublicationTestCase
         (new StartupValidation($this->clients))->validate('human', ['acme/repo']);
     }
 
-    public function testCoderCredentialCannotRequestWorkflowScope(): void
+    public function testSelfScopesReturnsTheParsedScopes(): void
     {
-        $this->expectException(\InvalidArgumentException::class);
-        $this->expectExceptionMessage('workflow');
-        new StaticCredentialProvider('coder', 'token', $this->stateDir.'/coder', ['repo', 'workflow'], true);
+        $this->transport->selfScopes = ['coder' => ['repo', 'workflow']];
+
+        self::assertSame(['repo', 'workflow'], $this->clients->coder->selfScopes());
+        self::assertSame(['self_scopes'], array_column($this->transport->calls, 'action'));
+        self::assertSame(['coder'], array_column($this->transport->calls, 'actor'));
+    }
+
+    public function testSelfScopesDistinguishesAnEmptyHeaderFromAnAbsentOne(): void
+    {
+        // A present-but-empty header is an empty scope list, not an absent header (a fine-grained PAT),
+        // which `selfScopes()` reports as null so the probe can tell `cannot` from `unknown`.
+        $this->transport->selfScopes = ['coder' => []];
+        self::assertSame([], $this->clients->coder->selfScopes());
+
+        unset($this->transport->selfScopes['coder']);
+        self::assertNull($this->clients->coder->selfScopes());
     }
 
     public function testUnknownActionHasNoImplicitIdentity(): void
@@ -148,7 +161,7 @@ final class IdentityTest extends PublicationTestCase
 
         return new IdentityRouter(
             new NamedGithubClient($this->transport, new StaticCredentialProvider($reviewerLogin, 'reviewer-token', $this->stateDir.'/reviewer-config')),
-            new NamedGithubClient($this->transport, new StaticCredentialProvider($coderLogin, 'coder-token', $this->stateDir.'/coder-config', ['repo'], true)),
+            new NamedGithubClient($this->transport, new StaticCredentialProvider($coderLogin, 'coder-token', $this->stateDir.'/coder-config')),
         );
     }
 }
