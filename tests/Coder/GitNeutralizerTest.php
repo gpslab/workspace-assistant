@@ -43,10 +43,10 @@ final class GitNeutralizerTest extends TestCase
 
     public function testFsmonitorIsNotRunByStatus(): void
     {
-        $this->git($this->repository, ['config', 'core.fsmonitor', 'echo x >> '.$this->markers.'/fsmonitor; exit 0']);
+        $this->git($this->repository, ['config', 'core.fsmonitor', 'echo x >> '.$this->markers.'/fsmonitor; echo t; exit 0']);
 
         $result = Process::run(
-            ['git', 'status', '--porcelain'],
+            ['git', 'update-index', '--fsmonitor'],
             $this->repository,
             30,
             GitNeutralizer::environment($this->environment(), $this->repository),
@@ -57,9 +57,9 @@ final class GitNeutralizerTest extends TestCase
 
     public function testFsmonitorPositiveControl(): void
     {
-        $this->git($this->repository, ['config', 'core.fsmonitor', 'echo x >> '.$this->markers.'/fsmonitor; exit 0']);
+        $this->git($this->repository, ['config', 'core.fsmonitor', 'echo x >> '.$this->markers.'/fsmonitor; echo t; exit 0']);
 
-        $result = Process::run(['git', 'status', '--porcelain'], $this->repository, 30, $this->environment());
+        $result = Process::run(['git', 'update-index', '--fsmonitor'], $this->repository, 30, $this->environment());
         self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
         self::assertFileExists($this->markers.'/fsmonitor');
     }

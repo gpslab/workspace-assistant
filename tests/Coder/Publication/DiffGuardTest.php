@@ -64,10 +64,11 @@ final class DiffGuardTest extends TestCase
 
     public function testFsmonitorWouldRunWithoutNeutralization(): void
     {
-        $this->git($this->worktree, ['config', 'core.fsmonitor', 'echo x >> '.$this->markers.'/fsmonitor; exit 0']);
+        $this->git($this->worktree, ['config', 'core.fsmonitor', 'echo x >> '.$this->markers.'/fsmonitor; echo t; exit 0']);
 
-        // The exact status subcommand the diff guard runs triggers the planted fsmonitor.
-        $result = Process::run(['git', 'status', '--porcelain'], $this->worktree, 30, $this->environment());
+        // Same deterministic fsmonitor query as GitNeutralizerTest's negative test: it invokes the
+        // planted core.fsmonitor hook directly, so the "would run" baseline holds on any git version.
+        $result = Process::run(['git', 'update-index', '--fsmonitor'], $this->worktree, 30, $this->environment());
         self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
         self::assertFileExists($this->markers.'/fsmonitor');
     }
