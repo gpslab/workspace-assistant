@@ -98,6 +98,7 @@
     "claude.recovered_unusable": "Claude s'est terminé sans résultat final ; la réponse est inutilisable ici.",
     "claude.recovered_note": "⚠️ Claude s'est terminé sans résultat final ; c'est le dernier message, il peut être incomplet.",
     "command.cancel": "Arrêter et vider la file",
+    "command.coder-status": "État du coder",
     "command.compact": "Compacter la session",
     "command.epic": "Épopée : démarrer, pause, état",
     "command.help": "Aide",
