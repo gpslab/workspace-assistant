@@ -605,7 +605,8 @@ older than the retention period, so required recent diagnostics are preserved.
 
 ## Read-only status report
 
-`Coder\Status` and the `bin/coder-status.php` CLI are the read-only surface over the durable coder
+`Coder\Status`, the `bin/coder-status.php` CLI and the `/coder-status` Telegram command are the
+read-only surface over the durable coder
 store. `Store::readOnly()` opens `coder.sqlite` through a read-only URI and skips `mkdir`/`chmod`/
 WAL/`migrate`, so a status peek never creates a missing store and never applies a pending migration.
 It also leaves no `-wal`/`-shm` side file behind and never changes ownership or permissions: when no
@@ -619,7 +620,12 @@ workers (each `active_job_id`, or `idle`), per non-terminal job the repository, 
 worker-owned, controller lease for controller-owned, never on the state name), the counts across all
 nine states, and the last few terminal jobs. It never renders a lease token. The CLI reads only
 `coder.sqlite` — no GitHub credential, no `.env`, no engine — and takes the state directory from
-`--state-dir` or `CODER_STATE_DIR`.
+`--state-dir` or `CODER_STATE_DIR`. The Telegram command replies with the same `Coder\Status` report
+(no second formatting path); it is constructed with the coder state directory — a path string, not a
+live store — and opens `Store::readOnly()` lazily in `execute()`, so `Bot` construction never touches
+the coder store. A missing store replies `no coder state`, an unreadable one replies
+`coder state unreadable: <reason>`, and no failure throws into the Bot loop. It adds no authorization
+gate: `Bot::dispatch()` already runs `Config::isAllowed()` before routing any command.
 
 Liveness is decidable from the store only for a job that holds a lease. An idle worker has no lease,
 so the store cannot prove its process is alive: the report marks it `idle` with an explicit

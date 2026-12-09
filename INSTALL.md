@@ -502,7 +502,10 @@ absent store exits non-zero with `no coder state`; an unreadable or corrupt one 
 diagnostics phase / engine pid + pgid / head / lease with a liveness verdict, the counts across all
 states, and the last few terminal jobs. Liveness is decidable only for a job that holds a lease: an
 idle worker has no lease, so its process liveness is not decidable from the store (check
-`systemctl status workspace-assistant-coder.service`).
+`systemctl status workspace-assistant-coder.service`). The same report is available in Telegram as the
+`/coder-status` command: it consumes the shared `Coder\Status` read-model, opens the store read-only
+and lazily, and fails closed with `no coder state` / `coder state unreadable: <reason>` instead of
+throwing. It inherits the existing `ALLOWED_USER_IDS` allowlist (no new gate).
 
 ### Epic run models
 
