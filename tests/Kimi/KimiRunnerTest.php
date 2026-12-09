@@ -862,19 +862,24 @@ final class KimiRunnerTest extends TestCase
     }
 
     /**
-     * A foreign `kimi-*` entry (one that is not a run home of the bot, so not `kimi-YYYYMMDD-…`) is
-     * left alone: the startup sweep globs only `kimi-[0-9]*`, so it never considers such an entry.
+     * A foreign `kimi-*` entry is left alone: `kimi-foreign` (not a digit after the prefix) is
+     * outside the sweep's glob, and `kimi-1foreign` (a digit, but not the run-home shape) is skipped
+     * by the shape check.
      */
     public function testTheStartupSweepLeavesForeignKimiEntriesAlone(): void
     {
-        $foreign = $this->state.'/kimi-foreign';
-        mkdir($foreign, 0o700, true);
-        file_put_contents($foreign.'/bait.txt', 'keep me');
+        foreach (['kimi-foreign', 'kimi-1foreign'] as $name) {
+            $dir = $this->state.'/'.$name;
+            mkdir($dir, 0o700, true);
+            file_put_contents($dir.'/bait.txt', 'keep me');
+        }
 
         KimiRunner::purgeRunHomes($this->state);
 
-        self::assertDirectoryExists($foreign);
-        self::assertFileExists($foreign.'/bait.txt');
+        foreach (['kimi-foreign', 'kimi-1foreign'] as $name) {
+            self::assertDirectoryExists($this->state.'/'.$name);
+            self::assertFileExists($this->state.'/'.$name.'/bait.txt');
+        }
     }
 
     /**

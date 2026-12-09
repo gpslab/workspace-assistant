@@ -836,9 +836,10 @@ final class OpencodeRunner implements AgentRunner
      * Removes leftover per-run config directories of previous bot runs; called once at bot start.
      * A directory named after a live process belongs to a running instance and is kept.
      *
-     * The glob is narrowed to `opencode-[0-9]*` (a run dir is always `opencode-YYYYMMDD-HHMMSS-pid-…`,
-     * the shape the live-process regex below matches), so the external opencode tool's per-user
-     * `opencode-pty-<uid>` directories are never swept.
+     * Only entries matching the full run-dir shape `opencode-YYYYMMDD-HHMMSS-pid-…` are removed: the
+     * glob's `opencode-[0-9]*` prefix narrows the scan (so the external opencode tool's per-user
+     * `opencode-pty-<uid>` directories are never swept), and the shape check below skips anything that
+     * merely starts with a digit without matching the shape (a foreign `opencode-1cache`, for instance).
      */
     public static function purgeRunDirs(string $stateDir): void
     {
@@ -849,7 +850,10 @@ final class OpencodeRunner implements AgentRunner
             if (!is_dir($path)) {
                 continue;
             }
-            if (preg_match('/^opencode-\d{8}-\d{6}-(\d+)-/', basename($path), $m) === 1 && self::isAlive((int) $m[1])) {
+            if (preg_match('/^opencode-\d{8}-\d{6}-(\d+)-/', basename($path), $m) !== 1) {
+                continue;
+            }
+            if (self::isAlive((int) $m[1])) {
                 continue;
             }
             Removal::removeTree($path);

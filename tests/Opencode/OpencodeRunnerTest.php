@@ -691,20 +691,25 @@ final class OpencodeRunnerTest extends TestCase
     }
 
     /**
-     * The external opencode tool's per-user PTY dirs live in the shared /tmp as `opencode-pty-<uid>`,
-     * mode 0700 owned by whoever ran the tool. The startup purge must never sweep them: its glob is
-     * narrowed to `opencode-[0-9]*`, so a `opencode-pty-*` entry is not even considered.
+     * The startup purge must never sweep an entry it cannot positively identify as one of its own run
+     * dirs: the external opencode tool's per-user `opencode-pty-<uid>` dir (not a digit after the
+     * prefix, so outside the glob) and a foreign `opencode-1cache` (a digit, but not the run-dir
+     * shape) are both left alone.
      */
-    public function testPurgeLeavesTheOpencodePtyDirectoriesAlone(): void
+    public function testPurgeLeavesForeignOpencodeEntriesAlone(): void
     {
-        $pty = $this->root.'/state/opencode-pty-997';
-        mkdir($pty, 0700, true);
-        file_put_contents($pty.'/bait', 'keep me');
+        foreach (['opencode-pty-997', 'opencode-1cache'] as $name) {
+            $dir = $this->root.'/state/'.$name;
+            mkdir($dir, 0700, true);
+            file_put_contents($dir.'/bait', 'keep me');
+        }
 
         OpencodeRunner::purgeRunDirs($this->root.'/state');
 
-        self::assertDirectoryExists($pty);
-        self::assertFileExists($pty.'/bait');
+        foreach (['opencode-pty-997', 'opencode-1cache'] as $name) {
+            self::assertDirectoryExists($this->root.'/state/'.$name);
+            self::assertFileExists($this->root.'/state/'.$name.'/bait');
+        }
     }
 
     /** @param list<string> $extraArgs */
