@@ -862,6 +862,22 @@ final class KimiRunnerTest extends TestCase
     }
 
     /**
+     * A foreign `kimi-*` entry (one that is not a run home of the bot, so not `kimi-YYYYMMDD-…`) is
+     * left alone: the startup sweep globs only `kimi-[0-9]*`, so it never considers such an entry.
+     */
+    public function testTheStartupSweepLeavesForeignKimiEntriesAlone(): void
+    {
+        $foreign = $this->state.'/kimi-foreign';
+        mkdir($foreign, 0o700, true);
+        file_put_contents($foreign.'/bait.txt', 'keep me');
+
+        KimiRunner::purgeRunHomes($this->state);
+
+        self::assertDirectoryExists($foreign);
+        self::assertFileExists($foreign.'/bait.txt');
+    }
+
+    /**
      * The two formats of a run are checked one by one, and an unverified CLI version next to a
      * verified wire protocol is the CLI-version line alone: the fact that the guard does not know
      * the stream format says nothing about `wire.jsonl`. The verified value comes from the guard's

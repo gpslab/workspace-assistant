@@ -690,6 +690,23 @@ final class OpencodeRunnerTest extends TestCase
         self::assertDirectoryExists($live);
     }
 
+    /**
+     * The external opencode tool's per-user PTY dirs live in the shared /tmp as `opencode-pty-<uid>`,
+     * mode 0700 owned by whoever ran the tool. The startup purge must never sweep them: its glob is
+     * narrowed to `opencode-[0-9]*`, so a `opencode-pty-*` entry is not even considered.
+     */
+    public function testPurgeLeavesTheOpencodePtyDirectoriesAlone(): void
+    {
+        $pty = $this->root.'/state/opencode-pty-997';
+        mkdir($pty, 0700, true);
+        file_put_contents($pty.'/bait', 'keep me');
+
+        OpencodeRunner::purgeRunDirs($this->root.'/state');
+
+        self::assertDirectoryExists($pty);
+        self::assertFileExists($pty.'/bait');
+    }
+
     /** @param list<string> $extraArgs */
     private function runner(
         string $bin,

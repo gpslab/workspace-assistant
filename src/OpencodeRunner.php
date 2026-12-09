@@ -835,13 +835,17 @@ final class OpencodeRunner implements AgentRunner
     /**
      * Removes leftover per-run config directories of previous bot runs; called once at bot start.
      * A directory named after a live process belongs to a running instance and is kept.
+     *
+     * The glob is narrowed to `opencode-[0-9]*` (a run dir is always `opencode-YYYYMMDD-HHMMSS-pid-…`,
+     * the shape the live-process regex below matches), so the external opencode tool's per-user
+     * `opencode-pty-<uid>` directories are never swept.
      */
     public static function purgeRunDirs(string $stateDir): void
     {
         if ($stateDir === '') {
             return;
         }
-        foreach (glob($stateDir.'/opencode-*') ?: [] as $path) {
+        foreach (glob($stateDir.'/opencode-[0-9]*') ?: [] as $path) {
             if (!is_dir($path)) {
                 continue;
             }

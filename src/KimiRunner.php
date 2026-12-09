@@ -487,13 +487,16 @@ final class KimiRunner implements AgentRunner, DeferredRunHome
     /**
      * Removes `kimi-*` run homes of previous bot runs; called once at bot start. A directory named
      * after a live process belongs to a running instance and is kept.
+     *
+     * The glob is narrowed to `kimi-[0-9]*` (a run home is always `kimi-YYYYMMDD-HHMMSS-pid-…`, the
+     * shape the live-process regex below matches), so foreign `kimi-*` entries are never swept.
      */
     public static function purgeRunHomes(string $stateDir): void
     {
         if ($stateDir === '') {
             return;
         }
-        foreach (glob($stateDir.'/kimi-*') ?: [] as $path) {
+        foreach (glob($stateDir.'/kimi-[0-9]*') ?: [] as $path) {
             if (preg_match('/^kimi-\d{8}-\d{6}-(\d+)-/', basename($path), $m) === 1 && self::isAlive((int) $m[1])) {
                 continue;
             }
