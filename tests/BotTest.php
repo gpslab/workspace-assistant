@@ -41,12 +41,17 @@ final class BotTest extends TestCase
     private const int ALLOWED_USER_ID = 555;
 
     private string $dbDir;
+    private string $stateDir;
     private Database $db;
 
     protected function setUp(): void
     {
         $this->dbDir = sys_get_temp_dir().'/tgbot_'.uniqid('', true);
         mkdir($this->dbDir);
+        // The bot-start purge globs stateDir for run dirs: keep it out of the shared /tmp so a
+        // BotTest never sweeps another user's opencode-pty-<uid> dirs and trips on their 0700 mode.
+        $this->stateDir = sys_get_temp_dir().'/tgbot_state_'.uniqid('', true);
+        mkdir($this->stateDir);
         $this->db = new Database($this->dbDir);
     }
 
@@ -54,6 +59,7 @@ final class BotTest extends TestCase
     {
         @unlink($this->dbDir.'/state.sqlite');
         @rmdir($this->dbDir);
+        @rmdir($this->stateDir);
     }
 
     private function makeConfig(string $repoPath = '', string $subreposDir = '', string $engine = Config::DEFAULT_ENGINE_FINGERPRINT): Config
@@ -68,7 +74,7 @@ final class BotTest extends TestCase
             claudeStallTimeout: 900,
             claudeExtraArgs: [],
             claudeAppendSystemPrompt: '',
-            stateDir: sys_get_temp_dir(),
+            stateDir: $this->stateDir,
             outboxDir: sys_get_temp_dir(),
             inboxDir: sys_get_temp_dir(),
             pollTimeout: 30,
