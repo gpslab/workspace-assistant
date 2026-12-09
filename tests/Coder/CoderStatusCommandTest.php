@@ -64,9 +64,11 @@ final class CoderStatusCommandTest extends TestCase
         $dir = $this->dir();
         $store = new Store($dir);
         $this->stores[] = $store;
-        $worker = $store->registerWorker();
+        // An idle worker and a queued job render a report with no time-dependent values (no lease,
+        // no heartbeat), so the exact `assertSame` below compares two reports generated at slightly
+        // different times without a second-boundary race. Leased liveness is covered in StatusTest.
+        $store->registerWorker();
         $store->enqueue('example/one', 'branch', 312);
-        $store->assign($worker);
         $store->disconnect();
 
         return $dir;
