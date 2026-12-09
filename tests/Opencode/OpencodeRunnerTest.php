@@ -587,6 +587,50 @@ final class OpencodeRunnerTest extends TestCase
         self::assertSame('rate', $runner->result()->limitClass);
     }
 
+    /**
+     * OpenCode can end a failed run with a success-looking final text (the summary a maintainer sees
+     * today as `last_error`). The text stays the chat-path summary while `errorText` carries the real
+     * reason; dropping the `errorText`/`text` distinction would collapse this to the summary.
+     */
+    public function testAnErrorEventWithAFinalTextKeepsTheEngineErrorApartFromTheText(): void
+    {
+        $fixture = $this->root.'/error-after-text.ndjson';
+        file_put_contents($fixture,
+            json_encode(['type' => 'text', 'sessionID' => 's', 'part' => ['text' => 'All done!']])."\n"
+            .json_encode([
+                'type' => 'error',
+                'sessionID' => 's',
+                'error' => ['type' => 'provider.unknown', 'message' => 'The engine crashed.'],
+            ], JSON_THROW_ON_ERROR)."\n"
+        );
+        $bin = $this->fake($fixture, exitCode: 1);
+        $runner = $this->runner($bin);
+
+        $runner->start('hello', null);
+        $this->waitDone($runner);
+
+        $result = $runner->result();
+        self::assertTrue($result->isError);
+        self::assertSame('All done!', $result->text);
+        self::assertSame('The engine crashed.', $result->errorText);
+    }
+
+    /** An error event without a message or type must not produce an empty `errorText` string. */
+    public function testAnErrorEventWithoutAMessageLeavesErrorTextNull(): void
+    {
+        $fixture = $this->root.'/error-no-message.ndjson';
+        file_put_contents($fixture, '{"type":"error","sessionID":"s","error":{}}'."\n");
+        $bin = $this->fake($fixture, exitCode: 1);
+        $runner = $this->runner($bin);
+
+        $runner->start('hello', null);
+        $this->waitDone($runner);
+
+        $result = $runner->result();
+        self::assertTrue($result->isError);
+        self::assertNull($result->errorText);
+    }
+
     public function testAFailedRunKeepsMaskedEvidenceAndLogsTheReason(): void
     {
         $token = 'ghp_'.str_repeat('B', 36);

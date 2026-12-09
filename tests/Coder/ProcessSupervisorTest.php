@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Tests\Coder;
 
+use GpsLab\WorkspaceAssistant\AgentRunner;
 use GpsLab\WorkspaceAssistant\Coder\ProcessSupervisor;
+use GpsLab\WorkspaceAssistant\RunAnswer;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
 
@@ -173,6 +175,52 @@ final class ProcessSupervisorTest extends TestCase
 
         ProcessSupervisor::terminateGroup($pid);
         self::assertFalse($this->groupAlive($pid));
+    }
+
+    /**
+     * A failed engine run whose answer keeps the final text apart from the real engine error: the
+     * supervisor records the error (not the success-looking summary) in `status.error`, while
+     * `status.answer` keeps the final text. This is the positive control for the errorText/text split.
+     */
+    public function testAFailedRunRecordsTheRealEngineErrorAndKeepsTheFinalTextAsTheAnswer(): void
+    {
+        $supervisor = new ProcessSupervisor();
+        $status = $supervisor->run(
+            static fn (): AgentRunner => new ErrorAnswerRunner(
+                new RunAnswer(true, 'Engine finished!', 's-1', errorText: 'The engine crashed.'),
+            ),
+            'prompt',
+            null,
+            'error-run',
+            $this->root.'/run',
+            10,
+            static function (array $update): void {},
+            static fn (): bool => false,
+        );
+
+        self::assertSame('failed', $status['phase']);
+        self::assertSame('The engine crashed.', $status['error']);
+        self::assertSame('Engine finished!', $status['answer']);
+    }
+
+    /** A failing engine without a separate error text falls back to the answer text for `status.error`. */
+    public function testAFailedRunWithoutErrorTextFallsBackToTheAnswerText(): void
+    {
+        $supervisor = new ProcessSupervisor();
+        $status = $supervisor->run(
+            static fn (): AgentRunner => new ErrorAnswerRunner(new RunAnswer(true, 'The engine crashed.', 's-1')),
+            'prompt',
+            null,
+            'error-run-fallback',
+            $this->root.'/run',
+            10,
+            static function (array $update): void {},
+            static fn (): bool => false,
+        );
+
+        self::assertSame('failed', $status['phase']);
+        self::assertSame('The engine crashed.', $status['error']);
+        self::assertSame('The engine crashed.', $status['answer']);
     }
 
     /**

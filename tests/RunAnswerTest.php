@@ -199,4 +199,38 @@ final class RunAnswerTest extends TestCase
         self::assertSame('quota', $result->withTotals(null)->limitClass);
         self::assertSame('quota', $result->withText('other')->limitClass);
     }
+
+    public function testErrorTextDefaultsToNull(): void
+    {
+        self::assertNull((new RunAnswer(false, 'done', 's-1'))->errorText);
+    }
+
+    public function testFromJsonNeverSetsErrorText(): void
+    {
+        // The Claude engine puts the error into `result`/`errors`, i.e. into `text`; there is no
+        // separate engine error to carry, so `errorText` stays null and the fallback covers it.
+        $json = json_encode([
+            'type' => 'result',
+            'subtype' => 'error_during_execution',
+            'is_error' => true,
+            'result' => 'Failed to authenticate',
+            'session_id' => 's',
+        ], JSON_THROW_ON_ERROR);
+
+        $result = RunAnswer::fromJson($json, '', 0);
+
+        self::assertTrue($result->isError);
+        self::assertSame('Failed to authenticate', $result->text);
+        self::assertNull($result->errorText);
+    }
+
+    public function testErrorTextSurvivesWithTotalsAndWithText(): void
+    {
+        $result = new RunAnswer(true, 'summary', 's-1', errorText: 'the real engine error');
+
+        self::assertSame('the real engine error', $result->withTotals(null)->errorText);
+        self::assertSame('the real engine error', $result->withText('other')->errorText);
+        // The chat path keeps reading `text`: the withers leave it and the error apart.
+        self::assertSame('other', $result->withText('other')->text);
+    }
 }

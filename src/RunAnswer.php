@@ -31,6 +31,13 @@ final class RunAnswer
          * stored session and start a new one); every other class is only shown in the chat.
          */
         public readonly ?string $errorClass = null,
+        /**
+         * The actual engine error, kept apart from {@see $text} so a diagnostic `last_error` can carry
+         * the real reason while {@see $text} stays the final text (and the chat path's error text).
+         * null when the run is not an error, or when the engine reported no error message. Only
+         * {@see Coder\ProcessSupervisor} reads it; it never changes the chat path's `text`.
+         */
+        public readonly ?string $errorText = null,
     ) {
     }
 
@@ -67,13 +74,13 @@ final class RunAnswer
     /** The same result with other totals (a per-run figure instead of the snapshot, or the last result's). */
     public function withTotals(?UsageTotals $totals): self
     {
-        return new self($this->isError, $this->text, $this->sessionId, $totals, $this->exitedWithoutResult, $this->recovered, $this->limitClass, $this->errorClass);
+        return new self($this->isError, $this->text, $this->sessionId, $totals, $this->exitedWithoutResult, $this->recovered, $this->limitClass, $this->errorClass, $this->errorText);
     }
 
     /** The same result with other text (an extra line appended to the reply). */
     public function withText(string $text): self
     {
-        return new self($this->isError, $text, $this->sessionId, $this->totals, $this->exitedWithoutResult, $this->recovered, $this->limitClass, $this->errorClass);
+        return new self($this->isError, $text, $this->sessionId, $this->totals, $this->exitedWithoutResult, $this->recovered, $this->limitClass, $this->errorClass, $this->errorText);
     }
 
     /**
