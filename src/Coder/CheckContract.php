@@ -147,6 +147,19 @@ final class CheckContract
         return $commands;
     }
 
+    /**
+     * Whether a full-check record is the diff-scoped ``composer test`` — the only advisory check.
+     * Applied only to the full-set records at the worker call site, never as a global argv predicate:
+     * a targeted ``composer test`` shares the same argv form and must stay blocking, so the worker
+     * separates the full check's test record from its ``cs:check``/``stan`` records before gating.
+     *
+     * @param array{argv:list<string>, exit:int, seconds:float, timed_out:bool} $record
+     */
+    public static function isFullTestRecord(array $record): bool
+    {
+        return ($record['argv'][0] ?? null) === 'composer' && ($record['argv'][1] ?? null) === 'test';
+    }
+
     private static function isDocsFile(string $file): bool
     {
         return in_array(strtolower(pathinfo($file, PATHINFO_EXTENSION)), ['md', 'txt', 'rst', 'adoc', 'markdown'], true);

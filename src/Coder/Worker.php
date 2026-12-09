@@ -291,7 +291,7 @@ final class Worker
                     }
                     $diagnostics['phase'] = 'full_done';
                     $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Full final checks recorded');
-                    $this->assertChecksPassed($diagnostics['checks']['full']);
+                    $this->assertFullChecksPassed($diagnostics['checks']['full']);
                 }
                 $tick();
                 $diagnostics['phase'] = 'commit';
@@ -492,6 +492,29 @@ final class Worker
                 throw new \RuntimeException('Local check failed: '.implode(' ', $record['argv']).' (exit '.$record['exit'].').');
             }
         }
+    }
+
+    /**
+     * Gate the full check set. ``composer cs:check`` and ``composer stan`` stay blocking — a non-zero
+     * exit fails the job exactly as before — while the diff-scoped ``composer test`` is advisory: it
+     * still runs and is recorded in ``diagnostics.checks.full``, but a non-zero exit only logs a
+     * warning. The full CI run in the published PR is the authoritative test gate.
+     *
+     * @param list<array{argv:list<string>,exit:int,seconds:float,timed_out:bool}> $records
+     */
+    private function assertFullChecksPassed(array $records): void
+    {
+        $blocking = [];
+        foreach ($records as $record) {
+            if (CheckContract::isFullTestRecord($record)) {
+                if ($record['exit'] !== 0) {
+                    Log::line('warning: full-check diff-scoped composer test failed (advisory): '.implode(' ', $record['argv']).' (exit '.$record['exit'].').');
+                }
+            } else {
+                $blocking[] = $record;
+            }
+        }
+        $this->assertChecksPassed($blocking);
     }
 
     /**

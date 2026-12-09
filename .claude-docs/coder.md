@@ -166,6 +166,24 @@ A worker's local commit is not `done`. The worker persists a `PublicationRequest
 hand-off. The token is excluded from the diagnostic array. `done` is reserved for a merged pull
 request; local execution alone never reaches it.
 
+## Worker check gates
+
+The worker runs two check sets. The targeted implementation checks run inside the engine session
+through the worker-owned broker (see "Standalone coder implementation" in
+[PROMPTS.md](../PROMPTS.md)): their default is `composer cs:check`, and a job may pin `cs:check`,
+`stan` or a targeted `composer test -- --filter=…` through `targeted_checks`. Every targeted check is
+a blocking gate — a non-zero exit fails the job.
+
+After the engine finishes, the worker runs the diff-scoped full set itself
+(`CheckContract::scopedFull`): `composer cs:check` and `composer stan` for any code change, plus a
+diff-scoped `composer test -- --filter=<changed-tests>` when a changed file maps to an existing test.
+`cs:check` and `stan` stay blocking in the full set too, but the diff-scoped `composer test` is
+**advisory**: it still runs and its result is recorded in `diagnostics.checks.full`, and a non-zero
+exit logs a warning, but it does not fail the job. The classification is keyed on the check *source*
+(the full set's test record), never on a global `composer test` argv predicate, so a targeted
+`composer test` stays blocking. The full CI run on the published PR is the authoritative test gate, and
+a red CI already drives a fix run via `CiController` (`regression`).
+
 ## Controller-only GitHub publication
 
 `Coder\Publication\PublicationController` is the only standalone coder GitHub write path. The worker
