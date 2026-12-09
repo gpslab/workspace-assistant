@@ -626,4 +626,7 @@ rely on. `wire.jsonl` is private and undocumented: any of this can change with a
 `composer validate --strict` and a QA matrix of those three on PHP 8.4 and 8.5 for pushes to `master` and PRs; the 8.5 job runs
 `composer test:coverage` (pcov), writes the coverage summary to the job summary and uploads
 `coverage.xml` as the `coverage` artifact.
+The coder worker's local full check (see [coder.md](coder.md)) runs `composer cs:check`, `composer stan` and a
+diff-scoped `composer test -- --filter=…`; `cs:check` and `stan` are blocking gates there, while the diff-scoped
+test is advisory — the full CI run on the published PR is the authoritative test gate.
 The flow tests (`QueueFlowTest`, `Epic\FlowTest`) drive `Bot` with fake `claude`, `opencode` and `kimi` shell scripts.

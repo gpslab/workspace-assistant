@@ -88,7 +88,7 @@ final class FakeCoderRunner implements AgentRunner
         if ($this->mode === 'forge_checks') {
             $this->forgeTargetedCheckReport($prompt);
         } elseif ($this->mode !== 'skip_checks' && !in_array($this->mode, ['expire', 'block', 'crash'], true)) {
-            $this->runTargetedChecks($prompt);
+            $this->runTargetedChecks($prompt, $this->mode === 'tolerate_targeted_failure');
             $checkLog = getenv('CODER_TEST_CHECK_LOG');
             if (is_string($checkLog) && $checkLog !== '') {
                 file_put_contents($checkLog, "engine_done\n", FILE_APPEND);
@@ -134,12 +134,15 @@ final class FakeCoderRunner implements AgentRunner
         }
     }
 
-    private function runTargetedChecks(string $prompt): void
+    private function runTargetedChecks(string $prompt, bool $tolerateFailure = false): void
     {
         /** @var array<string, string> $environment */
         $environment = getenv();
         $result = Process::run($this->targetedCheckArgv($prompt), $this->worktree, 30, $environment);
-        if ($result['exit'] !== 0) {
+        // ``tolerate_targeted_failure`` keeps the engine running past a failing helper so the worker
+        // reads the signed report with its non-zero exit and gates it itself, instead of the engine
+        // failing first. The report is still written by the broker before the helper exits.
+        if ($result['exit'] !== 0 && !$tolerateFailure) {
             throw new \RuntimeException('The fake engine targeted checks failed: '.$result['stderr']);
         }
     }

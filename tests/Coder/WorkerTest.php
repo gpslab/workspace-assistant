@@ -30,6 +30,7 @@ use GpsLab\WorkspaceAssistant\GitHooks;
 use GpsLab\WorkspaceAssistant\KimiRunner;
 use GpsLab\WorkspaceAssistant\OpencodeRunner;
 use GpsLab\WorkspaceAssistant\Tests\Coder\Publication\FakeGithubTransport;
+use GpsLab\WorkspaceAssistant\Tests\StderrCaptureFilter;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -285,6 +286,120 @@ final class WorkerTest extends TestCase
     {
         $this->expectException(\RuntimeException::class);
         CheckContract::targetedCommands([['composer', 'test', '--filter=ProcessTest', '--']]);
+    }
+
+    public function testFullCheckGateKeepsCsCheckAndStanBlockingButAdvisoryForTheDiffScopedTest(): void
+    {
+        $worker = $this->worker();
+        $gate = static function (array $records) use ($worker): void {
+            (new \ReflectionMethod(Worker::class, 'assertFullChecksPassed'))->invoke($worker, $records);
+        };
+        $record = static fn (array $argv, int $exit): array => [
+            'argv' => $argv, 'exit' => $exit, 'seconds' => 0.0, 'timed_out' => false,
+        ];
+
+        foreach ([['composer', 'cs:check'], ['composer', 'stan']] as $argv) {
+            try {
+                $gate([$record($argv, 1)]);
+                self::fail('The full check '.$argv[1].' must remain blocking.');
+            } catch (\RuntimeException $e) {
+                self::assertStringContainsString(implode(' ', $argv), $e->getMessage());
+            }
+        }
+
+        // The diff-scoped composer test is advisory: a non-zero exit logs a warning, never throws.
+        $log = $this->captureLog(static function () use ($gate, $record): void {
+            $gate([$record(['composer', 'test', '--', '--filter=FixtureTest'], 7)]);
+        });
+        self::assertStringContainsString('composer test', $log);
+        self::assertStringContainsString('(exit 7)', $log);
+    }
+
+    public function testTargetedCheckGateStillBlocksComposerTest(): void
+    {
+        $worker = $this->worker();
+        $gate = static function (array $records) use ($worker): void {
+            (new \ReflectionMethod(Worker::class, 'assertChecksPassed'))->invoke($worker, $records);
+        };
+        $record = static fn (array $argv, int $exit): array => [
+            'argv' => $argv, 'exit' => $exit, 'seconds' => 0.0, 'timed_out' => false,
+        ];
+
+        foreach ([['composer', 'cs:check'], ['composer', 'stan'], ['composer', 'test', '--', '--filter=FixtureTest']] as $argv) {
+            try {
+                $gate([$record($argv, 7)]);
+                self::fail('A targeted '.$argv[1].' must remain blocking.');
+            } catch (\RuntimeException $e) {
+                self::assertStringContainsString(implode(' ', $argv), $e->getMessage());
+            }
+        }
+    }
+
+    public function testFullCheckDiffScopedComposerTestIsAdvisoryNotBlocking(): void
+    {
+        mkdir($this->repository.'/tests', 0700, true);
+        file_put_contents($this->repository.'/tests/FixtureTest.php', "<?php\n");
+        file_put_contents($this->repository.'/test-check.php', "<?php exit(7);\n");
+        $this->writeComposerScriptsMap([
+            'cs:check' => '@php -r "exit(0);"',
+            'stan' => '@php -r "exit(0);"',
+            'test' => '@php test-check.php',
+        ]);
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Fixture failing test script']);
+        $id = $this->enqueue();
+
+        $result = null;
+        $log = $this->captureLog(function () use (&$result): void {
+            $result = $this->worker(mode: 'php')->runNext();
+        });
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $result->status, (string) ($result->details['error'] ?? ''));
+        self::assertSame($id, $result->jobId);
+
+        $full = $result->details['checks']['full'] ?? [];
+        self::assertCount(3, $full, 'A code diff must run cs:check + stan + the diff-scoped test.');
+        $test = null;
+        foreach ($full as $record) {
+            if (CheckContract::isFullTestRecord($record)) {
+                $test = $record;
+            }
+        }
+        self::assertNotNull($test, 'The full check must record the diff-scoped composer test.');
+        self::assertSame(['composer', 'test', '--', '--filter=FixtureTest'], $test['argv']);
+        self::assertSame(7, $test['exit'], 'The advisory failure is recorded, not masked.');
+        self::assertStringContainsString('composer test', $log);
+        self::assertStringContainsString('(exit 7)', $log);
+    }
+
+    public function testTargetedComposerTestFailureFailsTheJob(): void
+    {
+        file_put_contents($this->repository.'/test-check.php', "<?php exit(7);\n");
+        $this->writeComposerScriptsMap([
+            'cs:check' => '@php -r "exit(0);"',
+            'stan' => '@php -r "exit(0);"',
+            'test' => '@php test-check.php',
+        ]);
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Fixture failing test script']);
+        $id = $this->store->enqueue('example/repo', 'fixture', issueNumber: 1, diagnostics: [
+            'prompt' => 'Implement the fixture',
+            'targeted_checks' => [['composer', 'test', '--filter=FixtureTest']],
+        ]);
+
+        $result = $this->worker(mode: 'tolerate_targeted_failure')->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status);
+        self::assertStringContainsString(
+            'Local check failed: composer test -- --filter=FixtureTest (exit 7)',
+            (string) ($result->details['error'] ?? ''),
+            'The job must fail at the worker targeted gate, not the engine phase.',
+        );
+        self::assertNull($result->publicationRequest());
+        self::assertArrayNotHasKey('local_commit', $result->details);
+        self::assertSame(Store::FAILED, $this->store->job($id)['state'] ?? null);
     }
 
     public function testTargetedChecksRunInsideEngineBeforeOneFinalFullSet(): void
@@ -1814,6 +1929,32 @@ final class WorkerTest extends TestCase
         file_put_contents($this->repository.'/composer.json', json_encode([
             'scripts' => $scripts,
         ], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR)."\n");
+    }
+
+    /** @param array<string, string> $scripts */
+    private function writeComposerScriptsMap(array $scripts): void
+    {
+        file_put_contents($this->repository.'/composer.json', json_encode([
+            'scripts' => $scripts,
+        ], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR)."\n");
+    }
+
+    /** @param \Closure():void $run */
+    private function captureLog(\Closure $run): string
+    {
+        if (!in_array('stderr_capture', stream_get_filters(), true)) {
+            stream_filter_register('stderr_capture', StderrCaptureFilter::class);
+        }
+        StderrCaptureFilter::$buffer = '';
+        $filter = stream_filter_append(STDERR, 'stderr_capture', STREAM_FILTER_WRITE);
+        self::assertNotFalse($filter);
+        try {
+            $run();
+        } finally {
+            stream_filter_remove($filter);
+        }
+
+        return StderrCaptureFilter::$buffer;
     }
 
     /** @return resource */
