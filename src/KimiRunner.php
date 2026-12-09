@@ -950,6 +950,17 @@ final class KimiRunner implements AgentRunner, DeferredRunHome
                 : $this->locale->t('claude.no_output', ['code' => $exit]);
         }
 
+        // A stream/wire error alongside a final text must not mask the real reason: `text` keeps the
+        // final text (the chat path's summary), while `errorText` carries the engine error, so
+        // `ProcessSupervisor` records the real reason as `last_error`.
+        $errorText = null;
+        if ($stream->error !== null || ($wire?->isError() ?? false)) {
+            $errorText = $this->errorText($stream->error, $wire, $exit);
+            if ($errorText === '') {
+                $errorText = null;
+            }
+        }
+
         return new RunAnswer(
             isError: $isError,
             text: $text,
@@ -960,6 +971,7 @@ final class KimiRunner implements AgentRunner, DeferredRunHome
             exitedWithoutResult: $exitedWithoutResult,
             limitClass: $isError ? $class->limitClass() : null,
             errorClass: $isError ? $class->value : null,
+            errorText: $errorText,
         );
     }
 

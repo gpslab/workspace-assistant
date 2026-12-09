@@ -734,6 +734,58 @@ final class KimiRunnerTest extends TestCase
     }
 
     /**
+     * A stream `error` event after a final text: `text` keeps the summary (the chat path's reply)
+     * while `errorText` carries the real reason, so a diagnostic `last_error` never shows "All done!".
+     */
+    public function testAFinalTextNextToAStreamErrorCarriesTheErrorApartFromTheText(): void
+    {
+        $stdout = json_encode(['role' => 'meta', 'type' => 'system.version', 'version' => '2.7.2'])."\n"
+            .json_encode(['role' => 'assistant', 'content' => 'All done!'])."\n"
+            .json_encode(['type' => 'error', 'code' => 'provider.unknown', 'message' => 'The engine crashed.'])."\n";
+        $bin = $this->fakeKimi($stdout, '', 1);
+
+        $runner = $this->runner($bin);
+        $runner->start('hello', null);
+        self::assertSame(RunnerState::Done, $this->finish($runner));
+
+        $result = $runner->result();
+        self::assertTrue($result->isError);
+        self::assertSame('All done!', $result->text);
+        self::assertSame('The engine crashed.', $result->errorText);
+
+        $runner->purgeRunHome();
+    }
+
+    /**
+     * The same with a wire error (the real-world Kimi path: stdout carries no error event, the reason
+     * is the `turn.ended` of `wire.jsonl`): `errorText` carries the wire error, not the final text.
+     */
+    public function testAFinalTextNextToAWireErrorCarriesTheErrorApartFromTheText(): void
+    {
+        $sessionDir = $this->kimiHome.'/sessions/wd_test/session_'.str_repeat('2', 8).'-2222-2222-2222-222222222222';
+        $stdout = json_encode(['role' => 'meta', 'type' => 'system.version', 'version' => '2.7.2'])."\n"
+            .json_encode(['role' => 'assistant', 'content' => 'All done!'])."\n";
+        $bin = $this->fakeKimi(
+            $stdout,
+            $this->fixtureContent('run/30-mock-quota.stderr.txt'),
+            1,
+            'wire/30-mock-quota/main.jsonl',
+            $sessionDir,
+        );
+
+        $runner = $this->runner($bin);
+        $runner->start('hello', null);
+        self::assertSame(RunnerState::Done, $this->finish($runner));
+
+        $result = $runner->result();
+        self::assertTrue($result->isError);
+        self::assertSame('All done!', $result->text);
+        self::assertSame('You exceeded your current quota, please check your plan and billing details', $result->errorText);
+
+        $runner->purgeRunHome();
+    }
+
+    /**
      * @return iterable<string, array{string, ?string, string}>
      */
     public static function wireErrorScenarios(): iterable
