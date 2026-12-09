@@ -55,6 +55,8 @@ final class RemovalTest extends TestCase
     /**
      * scandir() needs read and search permission, so a 0000 directory reproduces the warning even in
      * a same-user test (a 0700 dir would not). The guard must return before scandir(): no warning.
+     * Under root (which bypasses DAC) the directory stays readable, so the check is skipped instead
+     * of passing vacuously.
      */
     public function testRemoveTreeRaisesNoWarningOnAnUnreadableDirectory(): void
     {
@@ -64,6 +66,9 @@ final class RemovalTest extends TestCase
         chmod($dir, 0000);
 
         try {
+            if (is_readable($dir)) {
+                self::markTestSkipped('The process bypasses DAC (root): a 0000 directory is still readable.');
+            }
             $warnings = $this->capturedWarnings(static function () use ($dir): void {
                 Removal::removeTree($dir);
             });
@@ -83,6 +88,10 @@ final class RemovalTest extends TestCase
     {
         $warnings = [];
         set_error_handler(static function (int $severity, string $message) use (&$warnings): bool {
+            if ((error_reporting() & $severity) === 0) {
+                // Suppressed by the @ operator; failOnWarning ignores it the same way.
+                return false;
+            }
             $warnings[] = $message;
 
             return true;
