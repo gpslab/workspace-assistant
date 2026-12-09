@@ -191,7 +191,7 @@ final class ProcessSupervisor
                 $status['phase'] = $answer->isError ? 'failed' : 'done';
                 $status['session_id'] = $answer->sessionId ?? $runner->sessionId();
                 $status['answer'] = $answer->text;
-                $status['error'] = $answer->isError ? $answer->text : null;
+                $status['error'] = $answer->isError ? ($answer->errorText ?? $answer->text) : null;
                 $status['progress'] = $runner->getProgressLines();
                 $status['diagnostics_path'] = $runner->diagnosticsPath();
             }

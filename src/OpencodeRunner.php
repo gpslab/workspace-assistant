@@ -779,12 +779,21 @@ final class OpencodeRunner implements AgentRunner
             $text = $this->locale->t('claude.no_output', ['code' => $exit]);
         }
 
+        $errorText = null;
+        if ($turn->isError()) {
+            $errorText = self::errorMessage($turn->error);
+            if ($errorText === '') {
+                $errorText = null;
+            }
+        }
+
         return new RunAnswer(
             isError: $isError,
             text: $text,
             sessionId: $turn->sessionId ?? $this->sessionId,
             exitedWithoutResult: $exitedWithoutResult,
             limitClass: $limitClass,
+            errorText: $errorText,
         );
     }
 
