@@ -690,6 +690,28 @@ final class OpencodeRunnerTest extends TestCase
         self::assertDirectoryExists($live);
     }
 
+    /**
+     * The startup purge must never sweep an entry it cannot positively identify as one of its own run
+     * dirs: the external opencode tool's per-user `opencode-pty-<uid>` dir (not a digit after the
+     * prefix, so outside the glob) and a foreign `opencode-1cache` (a digit, but not the run-dir
+     * shape) are both left alone.
+     */
+    public function testPurgeLeavesForeignOpencodeEntriesAlone(): void
+    {
+        foreach (['opencode-pty-997', 'opencode-1cache'] as $name) {
+            $dir = $this->root.'/state/'.$name;
+            mkdir($dir, 0700, true);
+            file_put_contents($dir.'/bait', 'keep me');
+        }
+
+        OpencodeRunner::purgeRunDirs($this->root.'/state');
+
+        foreach (['opencode-pty-997', 'opencode-1cache'] as $name) {
+            self::assertDirectoryExists($this->root.'/state/'.$name);
+            self::assertFileExists($this->root.'/state/'.$name.'/bait');
+        }
+    }
+
     /** @param list<string> $extraArgs */
     private function runner(
         string $bin,

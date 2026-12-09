@@ -862,6 +862,27 @@ final class KimiRunnerTest extends TestCase
     }
 
     /**
+     * A foreign `kimi-*` entry is left alone: `kimi-foreign` (not a digit after the prefix) is
+     * outside the sweep's glob, and `kimi-1foreign` (a digit, but not the run-home shape) is skipped
+     * by the shape check.
+     */
+    public function testTheStartupSweepLeavesForeignKimiEntriesAlone(): void
+    {
+        foreach (['kimi-foreign', 'kimi-1foreign'] as $name) {
+            $dir = $this->state.'/'.$name;
+            mkdir($dir, 0o700, true);
+            file_put_contents($dir.'/bait.txt', 'keep me');
+        }
+
+        KimiRunner::purgeRunHomes($this->state);
+
+        foreach (['kimi-foreign', 'kimi-1foreign'] as $name) {
+            self::assertDirectoryExists($this->state.'/'.$name);
+            self::assertFileExists($this->state.'/'.$name.'/bait.txt');
+        }
+    }
+
+    /**
      * The two formats of a run are checked one by one, and an unverified CLI version next to a
      * verified wire protocol is the CLI-version line alone: the fact that the guard does not know
      * the stream format says nothing about `wire.jsonl`. The verified value comes from the guard's
