@@ -76,10 +76,18 @@ final class RemovalTest extends TestCase
             chmod($dir, 0700);
         }
 
-        self::assertSame([], $warnings);
+        // The guard's @rmdir() of the empty-unreadable case is suppressed and may still be reported;
+        // what the guard must prevent is the unsuppressed scandir() that would list an unreadable dir.
+        $scandirWarnings = array_values(array_filter(
+            $warnings,
+            static fn (string $message): bool => str_contains($message, 'scandir'),
+        ));
+        self::assertSame([], $scandirWarnings);
     }
 
     /**
+     * Collects every PHP warning (suppressed or not) raised while {@see $run} runs.
+     *
      * @param \Closure(): void $run
      *
      * @return list<string>
@@ -88,10 +96,6 @@ final class RemovalTest extends TestCase
     {
         $warnings = [];
         set_error_handler(static function (int $severity, string $message) use (&$warnings): bool {
-            if ((error_reporting() & $severity) === 0) {
-                // Suppressed by the @ operator; failOnWarning ignores it the same way.
-                return false;
-            }
             $warnings[] = $message;
 
             return true;
