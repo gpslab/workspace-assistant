@@ -16,6 +16,7 @@ use GpsLab\WorkspaceAssistant\Coder\IntakeController;
 use GpsLab\WorkspaceAssistant\Coder\RoutingGuard;
 use GpsLab\WorkspaceAssistant\Coder\Store as CoderStore;
 use GpsLab\WorkspaceAssistant\Command\CancelCommand;
+use GpsLab\WorkspaceAssistant\Command\CoderStatusCommand;
 use GpsLab\WorkspaceAssistant\Command\CompactCommand;
 use GpsLab\WorkspaceAssistant\Command\EpicCommand;
 use GpsLab\WorkspaceAssistant\Command\HelpCommand;
@@ -121,6 +122,7 @@ final class Bot implements LoopControl
         ?KimiGateGuard $kimiGate = null,
         ?IntakeController $coderIntake = null,
         ?ControllerDriver $coderController = null,
+        private readonly ?string $coderStateDir = null,
     ) {
         $routingGuard = new RoutingGuard($config->coderIntake->routing, $db, $config->forgeOwners);
         $routingGuard->assertRoutingAllowed();
@@ -206,6 +208,7 @@ final class Bot implements LoopControl
         $router->register(new LangCommand($this->modeAndLang));
         $router->register(new EpicCommand($this->epicChat));
         $router->register(new RestartCommand($this->config, $this->tg, $this->locale, $this, $this->selfRepoPath ?? dirname(__DIR__)));
+        $router->register(new CoderStatusCommand($this->tg, $this->coderStateDir));
         $router->register(new HelpCommand($this->tg, $this->locale));
 
         return $router;
