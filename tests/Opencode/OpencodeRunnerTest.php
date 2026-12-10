@@ -560,6 +560,62 @@ final class OpencodeRunnerTest extends TestCase
         self::assertSame([], glob($this->root.'/state/'.FailedRunEvidence::DIR.'/*') ?: []);
     }
 
+    /**
+     * The progress line of each tool call matches the Claude shape, adapted to OpenCode 2.3.0's tool
+     * names and argument keys: `bash`/`shell` show the first meaningful command line, `read`/`edit`/
+     * `write` show the basename of `path` (`write` with the 📝 icon), `grep`/`glob` append the pattern,
+     * `subagent` keeps its description, and anything else falls back to `🔨 <tool>`.
+     */
+    public function testToolProgressLinesRenderPerToolIconsAndArguments(): void
+    {
+        $events = [
+            ['tool' => 'read', 'input' => ['path' => '/repo/src/Bot.php']],
+            ['tool' => 'edit', 'input' => ['path' => 'src/TelegramClient.php']],
+            ['tool' => 'write', 'input' => ['path' => 'notes.md']],
+            ['tool' => 'bash', 'input' => ['command' => "# prepare\ncd /repo && git status"]],
+            ['tool' => 'shell', 'input' => ['command' => 'ls -la']],
+            ['tool' => 'grep', 'input' => ['pattern' => 'function progressLine']],
+            ['tool' => 'glob', 'input' => ['pattern' => 'src/**/*.php']],
+            ['tool' => 'subagent', 'input' => ['description' => 'Run stage_a']],
+            ['tool' => 'todo_write', 'input' => ['todos' => '[]']],
+            ['tool' => 'read', 'input' => []],
+            ['tool' => 'read', 'input' => ['filePath' => '/repo/src/Bot.php']],
+        ];
+        $fixture = $this->root.'/progress-tools.ndjson';
+        $lines = '';
+        foreach ($events as $event) {
+            $lines .= json_encode([
+                'type' => 'tool_use',
+                'sessionID' => 'ses_progress',
+                'part' => ['tool' => $event['tool'], 'state' => ['input' => $event['input']]],
+            ], JSON_THROW_ON_ERROR)."\n";
+        }
+        file_put_contents($fixture, $lines);
+
+        $bin = $this->fake($fixture);
+        $runner = $this->runner($bin);
+
+        $runner->start('hello', null);
+        $this->waitDone($runner);
+
+        self::assertSame(
+            [
+                '📖 Bot.php',
+                '✏️ TelegramClient.php',
+                '📝 notes.md',
+                '🔧 cd /repo && git status',
+                '🔧 ls -la',
+                '🔨 function progressLine',
+                '🔨 src/**/*.php',
+                '🤖 Run stage_a',
+                '🔨 todo_write',
+                '📖 ?',
+                '📖 Bot.php',
+            ],
+            $runner->getProgressLines(),
+        );
+    }
+
     public function testAProviderQuotaErrorIsCarriedAsAQuotaLimit(): void
     {
         $bin = $this->fake(self::FIXTURES.'/error-provider-quota.ndjson', exitCode: 1);

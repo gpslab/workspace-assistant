@@ -679,10 +679,12 @@ final class OpencodeRunner implements AgentRunner
             : '';
 
         return match ($tool) {
-            'shell' => '🔧 '.self::clip($field('command')),
+            'bash', 'shell' => '🔧 '.self::firstRealBashLine($field('command')),
             'subagent' => '🤖 '.self::clip($field('description')),
-            'read' => '📖 '.self::baseName($field('filePath')),
-            'edit', 'write' => '✏️ '.self::baseName($field('filePath')),
+            'read' => '📖 '.self::baseName($field('path') ?: $field('filePath')),
+            'edit' => '✏️ '.self::baseName($field('path') ?: $field('filePath')),
+            'write' => '📝 '.self::baseName($field('path') ?: $field('filePath')),
+            'grep', 'glob' => '🔨 '.self::clip($field('pattern')),
             default => '🔨 '.($tool !== '' ? $tool : 'Tool'),
         };
     }
@@ -706,6 +708,23 @@ final class OpencodeRunner implements AgentRunner
         }
 
         return mb_strlen($s) > self::CLIP_LENGTH ? mb_substr($s, 0, self::CLIP_LENGTH).'…' : $s;
+    }
+
+    /**
+     * First non-comment line of a bash command (skipping # and blank ones).
+     * If the command consists only of comments, take the whole text as a fallback.
+     */
+    private static function firstRealBashLine(string $command): string
+    {
+        $lines = preg_split('/\r?\n/', $command) ?: [];
+        foreach ($lines as $line) {
+            $line = trim($line);
+            if ($line !== '' && !str_starts_with($line, '#')) {
+                return self::clip($line);
+            }
+        }
+
+        return self::clip($command);
     }
 
     /**
