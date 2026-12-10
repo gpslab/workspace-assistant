@@ -79,6 +79,9 @@ final class DiffGuardTest extends TestCase
         if (!$this->fsmonitorInvokesHook()) {
             self::markTestSkipped('This git does not invoke the external core.fsmonitor hook on this environment.');
         }
+        // The probe is the real positive control: it already proved that this git invokes the hook for
+        // this exact command, so this test can only pass or skip. It documents the trigger the diff
+        // guard must neutralize, rather than adding independent evidence.
         $this->git($this->worktree, ['config', 'core.fsmonitor', 'echo x >> '.$this->markers.'/fsmonitor; exit 0']);
 
         // The exact status subcommand the diff guard runs triggers the planted fsmonitor.
@@ -112,7 +115,8 @@ final class DiffGuardTest extends TestCase
         }
         $probe = $this->markers.'/fsmonitor-probe';
         $this->git($this->worktree, ['config', 'core.fsmonitor', 'echo x >> '.$probe.'; exit 0']);
-        Process::run(['git', 'status', '--porcelain'], $this->worktree, 30, $this->environment());
+        $result = Process::run(['git', 'status', '--porcelain'], $this->worktree, 30, $this->environment());
+        self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
         $this->fsmonitorInvokesHook = file_exists($probe);
         @unlink($probe);
 
