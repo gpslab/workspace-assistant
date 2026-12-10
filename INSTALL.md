@@ -486,6 +486,14 @@ client, never the reviewer, and the coder client is built in exactly one place �
 `CredentialProviders::coderClient()` — reused by `ControllerFactory::fromEnv()` and by the intake
 reactor that `bin/bot.php` composes next to the intake read path.
 
+The review loop reacts 👀 on each newly accepted inline review comment (`sourceType ===
+SOURCE_REVIEW_COMMENT`) only after `requestFixRun` succeeds. The reaction is fire-and-forget and
+best-effort: a failure is logged as a warning and never fails the loop, with no durable retry or dedup
+table, and an already-processed comment is never re-reacted. A `changes_requested` review object
+(`SOURCE_REVIEW`) is not reacted. The 👀 is the coder account's own reaction, so it only signals "took it
+into work" when the coder account differs from the comment author (`human == coder` makes it the author
+reacting on their own comment — harmless but meaningless).
+
 ### Standalone coder worker
 
 The coder worker is one explicitly invoked long-running command: `php bin/coder-worker.php <coder-env-file>`.

@@ -223,8 +223,16 @@ the coder client: `reactToIssue`, which POSTs `content=eyes` to
 `repos/{owner}/{repo}/pulls/comments/{id}/reactions`. The coder client is built in exactly one place —
 `CredentialProviders::coderClient()` — which `ControllerFactory::fromEnv()` and the intake reactor in
 `bin/bot.php` reuse; it never builds the reviewer pair. Standalone intake calls `reactToIssue` exactly
-when it creates a job, fire-and-forget (a failure is logged, never thrown, and intake proceeds); the
-review-side `reactToReviewComment` wiring lands in a later task.
+when it creates a job, fire-and-forget (a failure is logged, never thrown, and intake proceeds). The
+trusted review loop calls `reactToReviewComment`: after `requestFixRun` succeeds for freshly accepted
+findings, `ReviewController` reacts 👀 on each new inline review comment
+(`sourceType === SOURCE_REVIEW_COMMENT`). The reaction is fire-and-forget and best-effort — a failure is
+logged as a warning and never fails the loop — with no durable retry or dedup table, so a comment whose
+reaction failed is not retried later. A `changes_requested` review object (`SOURCE_REVIEW`) is never
+reacted, and an already-processed comment is never re-reacted. The 👀 is the coder account's own
+reaction, so it is a meaningful "took it into work" signal only when the coder account differs from the
+comment's author; `human == coder` makes it the author reacting on their own comment, harmless but
+meaningless.
 
 Immediately before every push, pull-request operation, readiness change, label operation and coder
 comment, the controller rechecks the exact controller lease token and worker, cancellation state, stored and

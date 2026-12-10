@@ -21,7 +21,7 @@ final class ReviewControllerTest extends PublicationTestCase
     private const string A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
     private const string B = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
-    private function reviewController(int $maxDisputes = 3, ?ReviewTrust $trust = null): ReviewController
+    private function reviewController(int $maxDisputes = 3, ?ReviewTrust $trust = null, ?\Closure $logger = null): ReviewController
     {
         return new ReviewController(
             $this->store,
@@ -33,6 +33,7 @@ final class ReviewControllerTest extends PublicationTestCase
             $trust ?? new ReviewTrust('human', 'reviewer', 'coder'),
             new Config($maxDisputes),
             fn (): int => $this->now,
+            $logger,
         );
     }
 
@@ -723,5 +724,87 @@ final class ReviewControllerTest extends PublicationTestCase
         // The job has moved to running; a further poll does not request another fix run.
         self::assertNull($this->reviewController()->poll($request));
         self::assertCount(1, $this->store->processedEventKeys($request->jobId));
+    }
+
+    public function testPollReactsOnEachAcceptedInlineReviewComment(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviewComments['acme/repo#70'] = [
+            self::reviewComment(43, 'reviewer', $request->head, 'Fix this comment.'),
+            self::reviewComment(44, 'reviewer', $request->head, 'And this one.'),
+        ];
+
+        self::assertSame(Store::RUNNING, $this->reviewController()->poll($request));
+
+        $reactions = $this->transport->writes('react_review_comment');
+        self::assertCount(2, $reactions);
+        self::assertSame(['43', '44'], array_map(
+            static fn (array $write): string => (string) $write['parameters']['id'],
+            $reactions,
+        ));
+        foreach ($reactions as $reaction) {
+            self::assertSame('coder', $reaction['actor']);
+        }
+    }
+
+    public function testPollDoesNotReactOnAReviewBodyFinding(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviews['acme/repo#70'] = [self::review(42, 'reviewer', $request->head, 'Fix this review.')];
+
+        self::assertSame(Store::RUNNING, $this->reviewController()->poll($request));
+
+        self::assertSame([], $this->transport->writes('react_review_comment'));
+        self::assertSame([], $this->transport->writes('react_issue'));
+    }
+
+    public function testPollDoesNotReReactAnAlreadyProcessedComment(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviewComments['acme/repo#70'] = [self::reviewComment(43, 'reviewer', $request->head, 'Fix this comment.')];
+        $this->store->recordProcessedEvent(
+            'acme/repo', 'review:finding:'.$request->jobId.':'.$request->head.':review_comment:43', $request->jobId, $this->now,
+        );
+
+        self::assertNull($this->reviewController()->poll($request));
+
+        self::assertSame([], $this->transport->writes('react_review_comment'));
+    }
+
+    public function testPollDoesNotReactWhenTheFixRunFailsToStart(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviewComments['acme/repo#70'] = [self::reviewComment(43, 'reviewer', $request->head, 'Fix this comment.')];
+        $token = $this->store->controllerLease($request->jobId, $request->workerId)['token']
+            ?? throw new \RuntimeException('The coder job is not owned by the controller.');
+        self::assertTrue($this->store->requestCancellation($request->jobId, $request->workerId, $token, 'cancelled', $this->now));
+
+        self::assertNull($this->reviewController()->poll($request));
+
+        self::assertSame([], $this->transport->writes('react_review_comment'));
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertFalse($job['fix_run_requested']);
+    }
+
+    public function testAReactionFailureIsLoggedAndDoesNotFailThePoll(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviewComments['acme/repo#70'] = [self::reviewComment(43, 'reviewer', $request->head, 'Fix this comment.')];
+        $this->transport->httpErrors['react_review_comment'] = 500;
+        $logs = [];
+        $controller = $this->reviewController(3, null, static function (string $message) use (&$logs): void {
+            $logs[] = $message;
+        });
+
+        self::assertSame(Store::RUNNING, $controller->poll($request));
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::RUNNING, $job['state']);
+        self::assertTrue($job['fix_run_requested']);
+        self::assertCount(1, $logs);
+        self::assertStringContainsString('react', $logs[0]);
+        self::assertStringContainsString('review_comment:43', $logs[0]);
     }
 }
