@@ -281,6 +281,22 @@ final class KimiStreamParserTest extends TestCase
     }
 
     /**
+     * A file tool without a usable `path` has no basename, so `?`: an absent path, a lone `/`
+     * (which `rtrim` reduces to empty) and a non-string path all fall back — the fallback coming
+     * from `baseName()` itself, not from the clip.
+     */
+    public function testAFileToolWithoutAPathFallsBackToAQuestionMark(): void
+    {
+        $stream = KimiStreamParser::parse([
+            '{"role":"assistant","tool_calls":[{"type":"function","id":"t1","function":{"name":"Read","arguments":"{}"}}]}',
+            '{"role":"assistant","tool_calls":[{"type":"function","id":"t2","function":{"name":"Edit","arguments":"{\"path\":\"/\"}"}}]}',
+            '{"role":"assistant","tool_calls":[{"type":"function","id":"t3","function":{"name":"Write","arguments":"{\"path\":123}"}}]}',
+        ]);
+
+        self::assertSame(['📖 ?', '✏️ ?', '📝 ?'], $stream->progressLines);
+    }
+
+    /**
      * The first line of a `Bash` command skips `#` comment lines and blank lines: the real command
      * is the first line of actual work.
      */
