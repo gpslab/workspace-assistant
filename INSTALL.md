@@ -396,6 +396,22 @@ startup, so restart it to pick up new code or a change to `coder.env` (or the un
 The secret-guard and pre-push hooks re-read `coder.env` on every engine run, so `SECRET_ENV_FILES`
 and `SECRET_SCAN_EXCLUDE` take effect without a restart.
 
+**Auto-start.** The template carries no `[Install]` section, so a copied-and-filled worker is `static`
+and stays down after a reboot until it is enabled. Add an install section to the deployed unit
+(`/etc/systemd/system/workspace-assistant-coder.service`) and enable it:
+
+```ini
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+systemctl enable workspace-assistant-coder.service
+```
+
+Leave the install section out of the checked-in template: the "disabled-by-default" guarantee is
+about the package (which never installs, enables or starts anything), not the deployed instance.
+
 GitHub gotchas, relevant only to the optional hardening above:
 
 - A fine-grained PAT cannot write to an organisation repository unless the organisation opts in to
