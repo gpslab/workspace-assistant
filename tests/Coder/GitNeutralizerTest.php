@@ -16,6 +16,7 @@ final class GitNeutralizerTest extends TestCase
     private string $root;
     private string $repository;
     private string $markers;
+    private ?bool $fsmonitorInvokesHook = null;
 
     protected function setUp(): void
     {
@@ -43,6 +44,9 @@ final class GitNeutralizerTest extends TestCase
 
     public function testFsmonitorIsNotRunByStatus(): void
     {
+        if (!$this->fsmonitorInvokesHook()) {
+            self::markTestSkipped('This git does not invoke the external core.fsmonitor hook on this environment.');
+        }
         $this->git($this->repository, ['config', 'core.fsmonitor', 'echo x >> '.$this->markers.'/fsmonitor; exit 0']);
 
         $result = Process::run(
@@ -57,6 +61,9 @@ final class GitNeutralizerTest extends TestCase
 
     public function testFsmonitorPositiveControl(): void
     {
+        if (!$this->fsmonitorInvokesHook()) {
+            self::markTestSkipped('This git does not invoke the external core.fsmonitor hook on this environment.');
+        }
         $this->git($this->repository, ['config', 'core.fsmonitor', 'echo x >> '.$this->markers.'/fsmonitor; exit 0']);
 
         $result = Process::run(['git', 'status', '--porcelain'], $this->repository, 30, $this->environment());
@@ -252,6 +259,26 @@ final class GitNeutralizerTest extends TestCase
 
         self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
         self::assertSame('', trim($result['stdout']));
+    }
+
+    /**
+     * Detect at runtime whether this git invokes the external `core.fsmonitor` hook for the trigger the
+     * fsmonitor tests use (`git status --porcelain`, the same command the diff guard runs). Whether the
+     * hook is invoked is environment-dependent (git build / runner configuration), not a function of
+     * the git version, so the fsmonitor tests probe it instead of guessing.
+     */
+    private function fsmonitorInvokesHook(): bool
+    {
+        if ($this->fsmonitorInvokesHook !== null) {
+            return $this->fsmonitorInvokesHook;
+        }
+        $probe = $this->markers.'/fsmonitor-probe';
+        $this->git($this->repository, ['config', 'core.fsmonitor', 'echo x >> '.$probe.'; exit 0']);
+        Process::run(['git', 'status', '--porcelain'], $this->repository, 30, $this->environment());
+        $this->fsmonitorInvokesHook = file_exists($probe);
+        @unlink($probe);
+
+        return $this->fsmonitorInvokesHook;
     }
 
     private function plantFilter(): void
