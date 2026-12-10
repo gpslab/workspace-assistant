@@ -181,7 +181,7 @@ final class KimiStreamParser
             'Edit' => '✏️ '.self::baseName(self::arg($args, 'path')),
             'Write' => '📝 '.self::baseName(self::arg($args, 'path')),
             'Bash' => '🔧 '.self::firstRealBashLine(self::arg($args, 'command')),
-            'Agent' => '🤖 '.self::agentSummary(self::arg($args, 'description'), self::arg($args, 'prompt')),
+            'Agent' => '🤖 '.self::agentSummary($args),
             default => self::fallbackLine($name, $args),
         };
     }
@@ -201,13 +201,20 @@ final class KimiStreamParser
 
     /**
      * The `Agent` summary: the description when it is present, otherwise the prompt (a resumed
-     * background agent carries `resume` + `prompt` and no `description`), otherwise `?`.
+     * background agent carries `resume` + `prompt` and no `description`), otherwise `?`. Only the
+     * key that is actually shown is masked, so a secret in a never-shown `prompt` is not logged as
+     * a masked outgoing value.
+     *
+     * @param array<mixed> $args the decoded `arguments` object of a call
      */
-    private static function agentSummary(string $description, string $prompt): string
+    private static function agentSummary(array $args): string
     {
+        $description = self::arg($args, 'description');
         if (trim($description) !== '') {
             return self::clip($description);
         }
+
+        $prompt = self::arg($args, 'prompt');
         if (trim($prompt) !== '') {
             return self::clip($prompt);
         }

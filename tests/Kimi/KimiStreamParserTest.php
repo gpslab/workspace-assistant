@@ -327,6 +327,22 @@ final class KimiStreamParserTest extends TestCase
     }
 
     /**
+     * A secret in an `Agent` `prompt` that is never shown (the `description` is shown instead) is
+     * not masked: masking it would log a finding for a value that never leaves, so only the shown
+     * key is masked.
+     */
+    public function testAnAgentDoesNotMaskAPromptItDoesNotShow(): void
+    {
+        $stream = $this->parseOneCall('Agent', [
+            'description' => 'review this',
+            'prompt' => 'look at '.self::TOKEN,
+        ]);
+
+        self::assertSame('🤖 review this', $stream->progressLines[0]);
+        self::assertStringNotContainsString('secrets: masked', StderrCaptureFilter::$buffer);
+    }
+
+    /**
      * The clip boundary is Kimi's own 80 characters (never Claude's 60): a `Bash` first line of
      * exactly 80 characters appears in full, and an 81st character is clipped.
      */
