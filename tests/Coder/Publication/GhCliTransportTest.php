@@ -237,6 +237,7 @@ final class GhCliTransportTest extends TestCase
     {
         yield 'issue reaction' => ['react_issue', ['number' => 7], 'repos/acme/right/issues/7/reactions'];
         yield 'review comment reaction' => ['react_review_comment', ['id' => 9], 'repos/acme/right/pulls/comments/9/reactions'];
+        yield 'issue comment reaction' => ['react_issue_comment', ['id' => 9], 'repos/acme/right/issues/comments/9/reactions'];
     }
 
     /** @param array<string, mixed> $parameters */

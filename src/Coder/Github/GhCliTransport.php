@@ -47,6 +47,7 @@ final readonly class GhCliTransport implements GithubTransport
             'comment' => ['gh', 'api', '-X', 'POST', "repos/{$repo}/issues/{$number}/comments", '-f', 'body='.(string) $parameters['body']],
             'react_issue' => ['gh', 'api', '-X', 'POST', "repos/{$repo}/issues/{$number}/reactions", '-f', 'content=eyes'],
             'react_review_comment' => ['gh', 'api', '-X', 'POST', "repos/{$repo}/pulls/comments/".(int) $parameters['id'].'/reactions', '-f', 'content=eyes'],
+            'react_issue_comment' => ['gh', 'api', '-X', 'POST', "repos/{$repo}/issues/comments/".(int) $parameters['id'].'/reactions', '-f', 'content=eyes'],
             'check_runs' => ['gh', 'api', '--paginate', '--slurp', "repos/{$repo}/commits/".rawurlencode((string) $parameters['head']).'/check-runs?per_page=100'],
             'workflow_runs' => ['gh', 'api', '--paginate', '--slurp', "repos/{$repo}/actions/runs?head_sha=".rawurlencode((string) $parameters['head']).'&per_page=100'],
             'workflow_run' => ['gh', 'api', "repos/{$repo}/actions/runs/".(int) $parameters['run_id']],

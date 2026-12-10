@@ -225,6 +225,11 @@ final class NamedGithubClient implements GithubClient
         return self::object($this->call('react_review_comment', $repository, ['id' => $commentId]));
     }
 
+    public function reactToIssueComment(string $repository, int $commentId): array
+    {
+        return self::object($this->call('react_issue_comment', $repository, ['id' => $commentId]));
+    }
+
     /** @param array<string, mixed>|list<array<string, mixed>> $response
      * @return array<string, mixed>
      */

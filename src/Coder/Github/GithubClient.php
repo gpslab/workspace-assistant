@@ -76,4 +76,7 @@ interface GithubClient
 
     /** @return array<string, mixed> */
     public function reactToReviewComment(string $repository, int $commentId): array;
+
+    /** @return array<string, mixed> */
+    public function reactToIssueComment(string $repository, int $commentId): array;
 }
