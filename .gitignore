@@ -3,6 +3,8 @@
 
 # Bot state (SQLite, locks, temporary files)
 state/
+# Standalone coder state (worker SQLite, run dirs, locks)
+coder-state/
 *.sqlite
 *.sqlite-journal
 
