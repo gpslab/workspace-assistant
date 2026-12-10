@@ -579,6 +579,7 @@ final class OpencodeRunnerTest extends TestCase
             ['tool' => 'subagent', 'input' => ['description' => 'Run stage_a']],
             ['tool' => 'todo_write', 'input' => ['todos' => '[]']],
             ['tool' => 'read', 'input' => []],
+            ['tool' => 'read', 'input' => ['filePath' => '/repo/src/Bot.php']],
         ];
         $fixture = $this->root.'/progress-tools.ndjson';
         $lines = '';
@@ -609,6 +610,7 @@ final class OpencodeRunnerTest extends TestCase
                 '🤖 Run stage_a',
                 '🔨 todo_write',
                 '📖 ?',
+                '📖 Bot.php',
             ],
             $runner->getProgressLines(),
         );

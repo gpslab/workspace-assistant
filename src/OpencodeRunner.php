@@ -681,9 +681,9 @@ final class OpencodeRunner implements AgentRunner
         return match ($tool) {
             'bash', 'shell' => '🔧 '.self::firstRealBashLine($field('command')),
             'subagent' => '🤖 '.self::clip($field('description')),
-            'read' => '📖 '.self::baseName($field('path')),
-            'edit' => '✏️ '.self::baseName($field('path')),
-            'write' => '📝 '.self::baseName($field('path')),
+            'read' => '📖 '.self::baseName($field('path') ?: $field('filePath')),
+            'edit' => '✏️ '.self::baseName($field('path') ?: $field('filePath')),
+            'write' => '📝 '.self::baseName($field('path') ?: $field('filePath')),
             'grep', 'glob' => '🔨 '.self::clip($field('pattern')),
             default => '🔨 '.($tool !== '' ? $tool : 'Tool'),
         };
