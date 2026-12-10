@@ -621,6 +621,13 @@ nine states, and the last few terminal jobs. It never renders a lease token. The
 `coder.sqlite` — no GitHub credential, no `.env`, no engine — and takes the state directory from
 `--state-dir` or `CODER_STATE_DIR`.
 
+The same report is reachable from Telegram as `/coder-status` (`CoderStatusCommand`, registered in
+`Bot::buildCommandRouter()`). It holds only the coder state directory path and opens
+`Store::readOnly()` lazily in `execute()`, sends `Coder\Status::report()` as one Telegram message, and
+fails closed with the same `no coder state` / `coder state unreadable: <reason>` texts without throwing
+into the Bot loop. It adds no authorization gate: `/coder-status` is gated by the same
+`Config::isAllowed` allowlist as every other command.
+
 Liveness is decidable from the store only for a job that holds a lease. An idle worker has no lease,
 so the store cannot prove its process is alive: the report marks it `idle` with an explicit
 "liveness unknown" note and points at `systemctl status workspace-assistant-coder.service`.

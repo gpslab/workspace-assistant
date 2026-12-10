@@ -16,6 +16,7 @@ use GpsLab\WorkspaceAssistant\Coder\IntakeController;
 use GpsLab\WorkspaceAssistant\Coder\RoutingGuard;
 use GpsLab\WorkspaceAssistant\Coder\Store as CoderStore;
 use GpsLab\WorkspaceAssistant\Command\CancelCommand;
+use GpsLab\WorkspaceAssistant\Command\CoderStatusCommand;
 use GpsLab\WorkspaceAssistant\Command\CompactCommand;
 use GpsLab\WorkspaceAssistant\Command\EpicCommand;
 use GpsLab\WorkspaceAssistant\Command\HelpCommand;
@@ -121,6 +122,7 @@ final class Bot implements LoopControl
         ?KimiGateGuard $kimiGate = null,
         ?IntakeController $coderIntake = null,
         ?ControllerDriver $coderController = null,
+        private readonly string $coderStateDir = '',
     ) {
         $routingGuard = new RoutingGuard($config->coderIntake->routing, $db, $config->forgeOwners);
         $routingGuard->assertRoutingAllowed();
@@ -200,6 +202,7 @@ final class Bot implements LoopControl
         $router->register(new CancelCommand($this->db, $this->tg, $this->delivery, $this->locale, $this->jobRunner, $this->queueTexts, $this->dirtyTree));
         $router->register(new QueueCommand($this->tg, $this->locale, $this->queueScheduler, $this->jobRunner, $this->queueTexts));
         $router->register(new StatsCommand($this->db, $this->tg, $this->locale, $this->queueScheduler, $this->jobRunner, new ModelChoice($this->config, $this->db)));
+        $router->register(new CoderStatusCommand($this->coderStateDir, $this->tg));
         $router->register(new VerboseCommand($this->db, $this->tg, $this->locale));
         $router->register(new ModeCommand($this->modeAndLang));
         $router->register(new ModelCommand($this->modelSwitcher));

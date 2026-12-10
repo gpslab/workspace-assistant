@@ -98,6 +98,7 @@
     "claude.recovered_unusable": "Claude yakuniy natijasiz tugadi; javobdan bu yerda foydalanib bo'lmaydi.",
     "claude.recovered_note": "⚠️ Claude yakuniy natijasiz tugadi; bu oxirgi xabar, u to'liq bo'lmasligi mumkin.",
     "command.cancel": "To'xtatish va navbatni tozalash",
+    "command.coder-status": "Koder holati",
     "command.compact": "Sessiyani siqish",
     "command.epic": "Epik: boshlash, pauza, holat",
     "command.help": "Yordam",

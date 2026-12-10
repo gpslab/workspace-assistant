@@ -98,6 +98,7 @@
     "claude.recovered_unusable": "Claude가 최종 결과 없이 끝났습니다. 이 답변은 여기서 사용할 수 없습니다.",
     "claude.recovered_note": "⚠️ Claude가 최종 결과 없이 끝났습니다. 마지막 메시지이며 불완전할 수 있습니다.",
     "command.cancel": "중지 및 대기열 비우기",
+    "command.coder-status": "Coder 상태",
     "command.compact": "세션 압축",
     "command.epic": "에픽: 시작, 일시정지, 상태",
     "command.help": "도움말",

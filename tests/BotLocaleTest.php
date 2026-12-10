@@ -230,7 +230,7 @@ final class BotLocaleTest extends TestCase
     private static function expectedCommands(array $texts, array $english): array
     {
         $expected = [];
-        $emoji = ['new' => '🆕', 'compact' => '🗜️', 'cancel' => '⛔', 'queue' => '📋', 'stats' => '📊', 'verbose' => '🔍',
+        $emoji = ['new' => '🆕', 'compact' => '🗜️', 'cancel' => '⛔', 'queue' => '📋', 'stats' => '📊', 'coder-status' => '🩺', 'verbose' => '🔍',
             'role' => '🎭', 'model' => '🤖', 'lang' => '🌐', 'epic' => '🗺️', 'restart' => '🔄', 'help' => '❓'];
         foreach ($emoji as $command => $icon) {
             $expected[] = ['command' => $command, 'description' => $icon.' '.($texts["command.{$command}"] ?? $english["command.{$command}"])];

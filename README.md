@@ -395,6 +395,7 @@ and `SECRET_SCAN_EXCLUDE` take effect without a restart. `php bin/coder-status.p
 prints a read-only report of the coder store (workers, per-job state/progress/lease, counts, terminal
 jobs) without writing to it or leaving `-wal`/`-shm` side files — it never creates a missing store or
 applies a pending migration, and an idle worker's process liveness is not decidable from the store.
+The same report is available in the chat as `/coder-status`.
 
 The full `.env` keys, the controller-pass disable behaviour and the GitHub gotchas of the optional
 review gate (fine-grained PAT limits, a ruleset's "Required reviewers" accepting only teams, and what
