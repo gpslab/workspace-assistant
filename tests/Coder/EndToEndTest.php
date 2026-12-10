@@ -22,6 +22,7 @@ use GpsLab\WorkspaceAssistant\Coder\Publication\LabelReconciler;
 use GpsLab\WorkspaceAssistant\Coder\Publication\LifecycleController;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 use GpsLab\WorkspaceAssistant\Coder\Review\Config as ReviewConfig;
+use GpsLab\WorkspaceAssistant\Coder\Review\MentionReactor;
 use GpsLab\WorkspaceAssistant\Coder\Review\ReviewController;
 use GpsLab\WorkspaceAssistant\Coder\Review\ReviewTrust;
 use GpsLab\WorkspaceAssistant\Coder\Routing;
@@ -116,8 +117,8 @@ final class EndToEndTest extends TestCase
         self::assertNotNull($request);
         self::assertNotNull($this->store->controllerLease($id, $first->workerId));
 
-        // Draft PR: the controller driver publishes the first head.
-        self::assertSame(1, $this->driver($clock)->poll());
+        // Draft PR: the controller driver publishes the first head (and the mention pass visits the new PR).
+        self::assertSame(2, $this->driver($clock)->poll());
         $job = $this->store->job($id);
         self::assertSame(Store::WAITING_CI_REVIEW, $job['state'] ?? null);
         self::assertIsInt($job['pull_request_number'] ?? null);
@@ -188,6 +189,7 @@ final class EndToEndTest extends TestCase
         );
         $ci = new CiController($this->store, $this->clients, $publication, new CheckClassifier(), new CiConfig(), $clock);
         $review = new ReviewController($this->store, $this->clients, $publication, new ReviewTrust('human', 'reviewer', 'coder'), new ReviewConfig(), $clock);
+        $mentions = new MentionReactor($this->store, $this->clients, new ReviewTrust('human', 'reviewer', 'coder'), $clock);
         $labels = new LabelReconciler($this->store, $this->clients, new Routing([self::REPOSITORY => 'coder']), $clock);
 
         return new ControllerDriver(
@@ -198,6 +200,7 @@ final class EndToEndTest extends TestCase
             $lifecycle,
             $ci,
             $review,
+            $mentions,
             $labels,
             $clock,
         );

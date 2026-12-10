@@ -15,6 +15,7 @@ use GpsLab\WorkspaceAssistant\Coder\Publication\LifecycleController;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationRefused;
 use GpsLab\WorkspaceAssistant\Coder\Review\Config as ReviewConfig;
+use GpsLab\WorkspaceAssistant\Coder\Review\MentionReactor;
 use GpsLab\WorkspaceAssistant\Coder\Review\ReviewController;
 use GpsLab\WorkspaceAssistant\Coder\Review\ReviewTrust;
 use GpsLab\WorkspaceAssistant\Coder\Routing;
@@ -40,6 +41,7 @@ final class ControllerDriverTest extends PublicationTestCase
             new LifecycleController($this->store, $this->clients, $publication, new CleanupScheduler($this->store, $this->root.'/managed', $this->worktreeRoot), fn (): int => $this->now),
             new CiController($this->store, $this->clients, $publication, new CheckClassifier(), new CiConfig(), fn (): int => $this->now),
             new ReviewController($this->store, $this->clients, $publication, new ReviewTrust('human', 'reviewer', 'coder'), new ReviewConfig(), fn (): int => $this->now),
+            new MentionReactor($this->store, $this->clients, new ReviewTrust('human', 'reviewer', 'coder'), fn (): int => $this->now),
             new LabelReconciler($this->store, $this->clients, $routing, fn (): int => $this->now),
             fn (): int => $this->now,
         );
@@ -64,7 +66,7 @@ final class ControllerDriverTest extends PublicationTestCase
     public function testPublishesPendingJobAndMovesToWaitingCiReview(): void
     {
         $request = $this->job();
-        self::assertSame(1, $this->driver()->poll());
+        self::assertSame(2, $this->driver()->poll());
 
         $job = $this->store->job($request->jobId);
         self::assertNotNull($job);
@@ -79,7 +81,7 @@ final class ControllerDriverTest extends PublicationTestCase
     public function testPublishesEngineSummaryInTheBody(): void
     {
         $request = $this->job(extraDiagnostics: ['answer' => "Refactored the controller pass.\n"]);
-        self::assertSame(1, $this->driver()->poll());
+        self::assertSame(2, $this->driver()->poll());
 
         $job = $this->store->job($request->jobId);
         self::assertNotNull($job);
@@ -100,7 +102,7 @@ final class ControllerDriverTest extends PublicationTestCase
         $this->store->enqueue('acme/repo', 'coder/job-2', 8, diagnostics: ['prompt' => 'Second'], now: 104);
         self::assertNotNull($this->store->assign(1, 300, 104));
 
-        self::assertSame(1, $this->driver()->poll());
+        self::assertSame(2, $this->driver()->poll());
 
         $job = $this->store->job($request->jobId);
         self::assertNotNull($job);
@@ -111,7 +113,7 @@ final class ControllerDriverTest extends PublicationTestCase
     public function testKeepsTheBoilerplateWhenThereIsNoAnswer(): void
     {
         $request = $this->job();
-        self::assertSame(1, $this->driver()->poll());
+        self::assertSame(2, $this->driver()->poll());
 
         $job = $this->store->job($request->jobId);
         self::assertNotNull($job);
@@ -122,7 +124,7 @@ final class ControllerDriverTest extends PublicationTestCase
     public function testOversizedAnswerIsTruncatedAndStillPublishes(): void
     {
         $request = $this->job(extraDiagnostics: ['answer' => str_repeat('x', 70 * 1024)]);
-        self::assertSame(1, $this->driver()->poll());
+        self::assertSame(2, $this->driver()->poll());
 
         $job = $this->store->job($request->jobId);
         self::assertNotNull($job);
@@ -137,7 +139,7 @@ final class ControllerDriverTest extends PublicationTestCase
     {
         $token = 'ghp_'.str_repeat('A', 40);
         $request = $this->job(extraDiagnostics: ['answer' => "Leaked token: {$token}\n"]);
-        self::assertSame(1, $this->driver()->poll());
+        self::assertSame(2, $this->driver()->poll());
 
         $job = $this->store->job($request->jobId);
         self::assertNotNull($job);
@@ -149,7 +151,7 @@ final class ControllerDriverTest extends PublicationTestCase
     public function testEngineClosingTrailerIsNotDuplicated(): void
     {
         $request = $this->job(extraDiagnostics: ['answer' => "Implemented the fixture.\n\nCloses #7\n"]);
-        self::assertSame(1, $this->driver()->poll());
+        self::assertSame(2, $this->driver()->poll());
 
         $job = $this->store->job($request->jobId);
         self::assertNotNull($job);
@@ -161,7 +163,7 @@ final class ControllerDriverTest extends PublicationTestCase
     public function testEngineClosingKeywordsAndMentionsAreNeutralised(): void
     {
         $request = $this->job(extraDiagnostics: ['answer' => "Resolves #12 and fixes gpslab/other#45. @johndoe please review.\n"]);
-        self::assertSame(1, $this->driver()->poll());
+        self::assertSame(2, $this->driver()->poll());
 
         $job = $this->store->job($request->jobId);
         self::assertNotNull($job);
@@ -182,7 +184,7 @@ final class ControllerDriverTest extends PublicationTestCase
             'first_run_answer' => "Full original summary.\n",
             'answer' => "Scanty fix.\n",
         ]);
-        self::assertSame(1, $this->driver()->poll());
+        self::assertSame(2, $this->driver()->poll());
 
         $job = $this->store->job($request->jobId);
         self::assertNotNull($job);
@@ -296,7 +298,7 @@ final class ControllerDriverTest extends PublicationTestCase
         $this->now = 500; // past the controller lease established at now=103 (+300 s)
         $driver = $this->driver();
 
-        self::assertSame(1, $driver->poll());
+        self::assertSame(2, $driver->poll());
 
         $job = $this->store->job($request->jobId);
         self::assertNotNull($job);
@@ -458,6 +460,26 @@ final class ControllerDriverTest extends PublicationTestCase
         } finally {
             exec('rm -rf '.escapeshellarg($dir));
         }
+    }
+
+    public function testMentionPassReactsToATrustedCommentOnThePublishedPr(): void
+    {
+        $request = $this->job();
+        $driver = $this->driver();
+        self::assertSame(2, $driver->poll()); // publish -> waiting_ci_review
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        $number = $job['pull_request_number'];
+        self::assertIsInt($number);
+
+        $this->transport->comments['acme/repo#'.$number] = [
+            ['id' => 42, 'user' => ['login' => 'human'], 'body' => '@coder resolve the conflicts'],
+        ];
+        $this->now += 10;
+        $driver->poll();
+
+        self::assertCount(1, $this->transport->writes('react_issue_comment'));
+        self::assertSame('coder', $this->transport->writes('react_issue_comment')[0]['actor']);
     }
 
     public function testTerminalJobWithoutPrHasItsDoItLabelRemovedOnTheNextPass(): void

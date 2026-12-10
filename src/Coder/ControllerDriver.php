@@ -10,6 +10,7 @@ use GpsLab\WorkspaceAssistant\Coder\Publication\LabelReconciler;
 use GpsLab\WorkspaceAssistant\Coder\Publication\LifecycleController;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationRefused;
+use GpsLab\WorkspaceAssistant\Coder\Review\MentionReactor;
 use GpsLab\WorkspaceAssistant\Coder\Review\ReviewController;
 use GpsLab\WorkspaceAssistant\Env;
 use GpsLab\WorkspaceAssistant\Log;
@@ -70,6 +71,7 @@ final class ControllerDriver
         private readonly LifecycleController $lifecycle,
         private readonly CiController $ci,
         private readonly ReviewController $review,
+        private readonly MentionReactor $mentions,
         private readonly LabelReconciler $labels,
         ?\Closure $clock = null,
     ) {
@@ -107,6 +109,7 @@ final class ControllerDriver
             $controllers['lifecycle'],
             $controllers['ci'],
             $controllers['review'],
+            $controllers['mentions'],
             $controllers['labels'],
         );
     }
@@ -163,6 +166,21 @@ final class ControllerDriver
                 $this->labels->reconcile($job);
             } catch (\Throwable $e) {
                 Log::line("warning: coder label reconciliation job {$job['id']} failed: ".$e->getMessage());
+            }
+        }
+        // Trusted @mention acknowledgement: a lease-free pass over every active job with a PR, including
+        // the worker-owned `running`/`starting`/`reconciling` states controllerJobs() never sees, so a
+        // trusted commenter's `@coder` ping on the PR is acknowledged with a 👀 reaction even while the
+        // fix-run is in flight. The durable comment-reacted marker makes the pass idempotent across polls.
+        foreach ($this->store->reactionCandidates() as $job) {
+            if ($processed >= $this->config->maxJobs || ($this->clock)() >= $deadline) {
+                break;
+            }
+            ++$processed;
+            try {
+                $this->mentions->react($job);
+            } catch (\Throwable $e) {
+                Log::line("warning: coder mention reaction job {$job['id']} failed: ".$e->getMessage());
             }
         }
 
