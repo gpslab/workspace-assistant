@@ -37,4 +37,7 @@ RestartSec=5s
 # Enforceable CPU and memory limits live in a drop-in (see
 # workspace-assistant-coder.service.d/10-resources.conf.dist), not inline.
 
-# Deliberately no [Install] section: the unit is a template and must not auto-start.
+# Deliberately no [Install] section here: the package never installs, enables or starts this unit
+# (a maintainer copies it and fills the placeholders as an M1 operation). The deployed instance,
+# once copied and filled, must be enabled to start automatically after a reboot — see INSTALL.md
+# ("Minimal coder setup") for the exact [Install] wiring and the systemctl enable step.
