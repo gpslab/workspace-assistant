@@ -16,6 +16,7 @@ final class GitNeutralizerTest extends TestCase
     private string $root;
     private string $repository;
     private string $markers;
+    private ?bool $fsmonitorInvokesHook = null;
 
     protected function setUp(): void
     {
@@ -43,6 +44,9 @@ final class GitNeutralizerTest extends TestCase
 
     public function testFsmonitorIsNotRunByStatus(): void
     {
+        if (!$this->fsmonitorInvokesHook()) {
+            self::markTestSkipped('This git does not invoke the external core.fsmonitor hook on this environment.');
+        }
         $this->git($this->repository, ['config', 'core.fsmonitor', 'echo x >> '.$this->markers.'/fsmonitor; exit 0']);
 
         $result = Process::run(
@@ -57,11 +61,37 @@ final class GitNeutralizerTest extends TestCase
 
     public function testFsmonitorPositiveControl(): void
     {
+        if (!$this->fsmonitorInvokesHook()) {
+            self::markTestSkipped('This git does not invoke the external core.fsmonitor hook on this environment.');
+        }
+        // The probe is the real positive control: it already proved that this git invokes the hook for
+        // this exact command, so this test can only pass or skip. It documents the trigger the
+        // neutralizer must block, rather than adding independent evidence.
         $this->git($this->repository, ['config', 'core.fsmonitor', 'echo x >> '.$this->markers.'/fsmonitor; exit 0']);
 
         $result = Process::run(['git', 'status', '--porcelain'], $this->repository, 30, $this->environment());
         self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
         self::assertFileExists($this->markers.'/fsmonitor');
+    }
+
+    /**
+     * The behavioural fsmonitor tests above skip where this git does not invoke the external hook, so
+     * they cannot be the only guard over the `core.fsmonitor`/`core.fsmonitorHookPath` pins. This test
+     * checks the pins themselves under the neutralized environment and always runs.
+     */
+    public function testNeutralizedEnvironmentPinsFsmonitorOff(): void
+    {
+        $this->git($this->repository, ['config', 'core.fsmonitor', 'echo x >> '.$this->markers.'/fsmonitor; exit 0']);
+        $this->git($this->repository, ['config', 'core.fsmonitorHookPath', '/planted/fsmonitor-hook']);
+        $environment = GitNeutralizer::environment($this->environment(), $this->repository);
+
+        $fsmonitor = Process::run(['git', 'config', '--get', 'core.fsmonitor'], $this->repository, 30, $environment);
+        self::assertSame(0, $fsmonitor['exit'], $fsmonitor['stderr'].$fsmonitor['stdout']);
+        self::assertSame('false', trim($fsmonitor['stdout']));
+
+        $hookPath = Process::run(['git', 'config', '--get', 'core.fsmonitorHookPath'], $this->repository, 30, $environment);
+        self::assertSame(0, $hookPath['exit'], $hookPath['stderr'].$hookPath['stdout']);
+        self::assertSame('', trim($hookPath['stdout']));
     }
 
     public function testCleanFilterIsNotRunByStatusOrDiff(): void
@@ -252,6 +282,27 @@ final class GitNeutralizerTest extends TestCase
 
         self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
         self::assertSame('', trim($result['stdout']));
+    }
+
+    /**
+     * Detect at runtime whether this git invokes the external `core.fsmonitor` hook for the trigger the
+     * fsmonitor tests use (`git status --porcelain`, the same command the diff guard runs). Whether the
+     * hook is invoked is environment-dependent (git build / runner configuration), not a function of
+     * the git version, so the fsmonitor tests probe it instead of guessing.
+     */
+    private function fsmonitorInvokesHook(): bool
+    {
+        if ($this->fsmonitorInvokesHook !== null) {
+            return $this->fsmonitorInvokesHook;
+        }
+        $probe = $this->markers.'/fsmonitor-probe';
+        $this->git($this->repository, ['config', 'core.fsmonitor', 'echo x >> '.$probe.'; exit 0']);
+        $result = Process::run(['git', 'status', '--porcelain'], $this->repository, 30, $this->environment());
+        self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
+        $this->fsmonitorInvokesHook = file_exists($probe);
+        @unlink($probe);
+
+        return $this->fsmonitorInvokesHook;
     }
 
     private function plantFilter(): void
