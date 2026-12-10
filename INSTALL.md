@@ -479,12 +479,15 @@ controller lease, so a controller-owned job cannot hold the single worker slot p
 `CODER_LEASE_SECONDS`. A configuration or startup-validation failure disables only this pass with a
 warning and leaves the rest of the Bot running.
 
-The coder client exposes two `eyes` reaction methods, `reactToIssue` (an issue) and
-`reactToReviewComment` (an inline review comment), which POST `content=eyes` to the issue- and
-pull-request-comment reaction endpoints. The `REACT` action that selects them always routes to the coder
-client, never the reviewer, and the coder client is built in exactly one place —
-`CredentialProviders::coderClient()` — reused by `ControllerFactory::fromEnv()` and by the intake
-reactor that `bin/bot.php` composes next to the intake read path.
+The coder client exposes three `eyes` reaction methods, `reactToIssue` (an issue),
+`reactToReviewComment` (an inline review comment) and `reactToIssueComment` (an issue comment), which
+POST `content=eyes` to the issue-, pull-request-comment and issue-comment reaction endpoints. The `REACT`
+action that selects them always routes to the coder client, never the reviewer, and the coder client is
+built in exactly one place — `CredentialProviders::coderClient()` — reused by `ControllerFactory::fromEnv()`
+and by the intake reactor that `bin/bot.php` composes next to the intake read path. A lease-free
+mention-reaction pass reads each active job's PR issue comments and posts `reactToIssueComment` exactly
+once per trusted `@coder` mention, gated by a durable comment-reacted marker written only after a
+successful POST.
 
 ### Standalone coder worker
 

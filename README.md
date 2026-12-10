@@ -381,10 +381,12 @@ ruleset, team or separate OS user. The minimal setup splits the knobs into three
   team), a separate coder OS user, resource limits, `CODER_BASE_BRANCH` (default `master`) and
   `CODER_STATE_DIR`.
 
-The coder client also exposes two `eyes` reaction methods — `reactToIssue` (an issue) and
-`reactToReviewComment` (an inline review comment) — routed to the coder identity only. When intake
-admits an issue it reacts 👀 on the issue (best-effort; skipped when the coder credential is absent),
-so the author can see the pickup before any commit or pull request lands.
+The coder client also exposes three `eyes` reaction methods — `reactToIssue` (an issue),
+`reactToReviewComment` (an inline review comment) and `reactToIssueComment` (an issue comment) — routed
+to the coder identity only. When intake admits an issue it reacts 👀 on the issue (best-effort; skipped
+when the coder credential is absent), so the author can see the pickup before any commit or pull request
+lands. A trusted `@coder` mention in an issue comment on a coder pull request is acknowledged with a
+single 👀 reaction, never a text reply.
 
 **Restarting.** `/restart` (and `bin/ctl.sh restart`) restarts the Bot only. The coder worker
 (`bin/coder-worker.php`) runs as a separate unit, copied from the disabled-by-default

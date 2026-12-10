@@ -217,14 +217,17 @@ which is only logged); a failure never disables the lane. The capability is read
 a change to the coder token's scopes is picked up only after a bot restart.
 
 `Coder\Github\IdentityRouter` also names a `REACT` action that, like every other coder write, always
-selects the coder client and can never select the reviewer. It backs two coder-only reaction methods on
+selects the coder client and can never select the reviewer. It backs three coder-only reaction methods on
 the coder client: `reactToIssue`, which POSTs `content=eyes` to
-`repos/{owner}/{repo}/issues/{n}/reactions`, and `reactToReviewComment`, which POSTs `content=eyes` to
-`repos/{owner}/{repo}/pulls/comments/{id}/reactions`. The coder client is built in exactly one place —
+`repos/{owner}/{repo}/issues/{n}/reactions`, `reactToReviewComment`, which POSTs `content=eyes` to
+`repos/{owner}/{repo}/pulls/comments/{id}/reactions`, and `reactToIssueComment`, which POSTs `content=eyes` to
+`repos/{owner}/{repo}/issues/comments/{id}/reactions`. The coder client is built in exactly one place —
 `CredentialProviders::coderClient()` — which `ControllerFactory::fromEnv()` and the intake reactor in
 `bin/bot.php` reuse; it never builds the reviewer pair. Standalone intake calls `reactToIssue` exactly
-when it creates a job, fire-and-forget (a failure is logged, never thrown, and intake proceeds); the
-review-side `reactToReviewComment` wiring lands in a later task.
+when it creates a job, fire-and-forget (a failure is logged, never thrown, and intake proceeds). A
+lease-free mention-reaction pass (`Coder\Review\MentionReactor`, next to the `LabelReconciler` pass)
+reads each active job's PR issue comments and posts `reactToIssueComment` exactly once per trusted
+`@coder` mention, gated by a durable comment-reacted marker written only after the POST succeeds.
 
 Immediately before every push, pull-request operation, readiness change, label operation and coder
 comment, the controller rechecks the exact controller lease token and worker, cancellation state, stored and
