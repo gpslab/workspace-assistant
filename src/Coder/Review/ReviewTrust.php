@@ -101,4 +101,14 @@ final readonly class ReviewTrust
     {
         return strcasecmp(trim($author), $this->humanLogin) === 0;
     }
+
+    /**
+     * A commenter whose issue-comment @mention the coder acknowledges with a 👀 reaction. This is the
+     * 👀-trust set and is deliberately narrower than finding trust: it is the trusted humans plus the
+     * human author, and never the machine identities (`claude[bot]` / the reviewer service user).
+     */
+    public function isTrustedCommenter(string $author): bool
+    {
+        return $this->isTrustedHuman($author) || $this->isHumanAuthor($author);
+    }
 }

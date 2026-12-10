@@ -1205,6 +1205,50 @@ final class Store
     }
 
     /**
+     * Active jobs with an associated pull request, oldest first. Unlike {@see self::jobs()} filtered by
+     * the controller states, this includes the worker-owned `starting`, `running` and `reconciling`
+     * states (which `ControllerDriver::controllerJobs()` never sees), so a trusted @mention on a coder
+     * PR is acknowledged even while the fix-run is in flight.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function reactionCandidates(): array
+    {
+        $stmt = $this->connection()->prepare(
+            "SELECT * FROM coder_jobs WHERE pull_request_number IS NOT NULL AND state IN ('starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action') ORDER BY id"
+        );
+        $stmt->execute();
+
+        return array_values(array_map(self::jobRow(...), $stmt->fetchAll()));
+    }
+
+    /** True when the immutable comment id already carries a durable reacted marker. */
+    public function commentReacted(string $repository, int $commentId): bool
+    {
+        $stmt = $this->connection()->prepare(
+            'SELECT 1 FROM coder_processed_events WHERE repository = :repository AND event_key = :key'
+        );
+        $stmt->execute(['repository' => $repository, 'key' => self::commentReactedKey($commentId)]);
+
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /** Record the durable comment-reacted marker after a successful reaction POST. */
+    public function markCommentReacted(string $repository, int $commentId, ?int $jobId = null, ?int $now = null): bool
+    {
+        if ($commentId < 1) {
+            throw new \InvalidArgumentException('A comment id must be positive.');
+        }
+
+        return $this->recordProcessedEvent($repository, self::commentReactedKey($commentId), $jobId, $now);
+    }
+
+    private static function commentReactedKey(int $commentId): string
+    {
+        return 'react:comment:'.$commentId;
+    }
+
+    /**
      * Record an explicit retry without changing the job state. A later, deliberate queue operation
      * must decide whether retrying is valid; polling cannot resurrect work by writing this event.
      *

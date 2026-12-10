@@ -1087,6 +1087,53 @@ final class StoreTest extends TestCase
         self::assertNull($this->job($queued)['do_it_label_resolved_at']);
     }
 
+    public function testReactionCandidatesAreOnlyActiveJobsWithAPullRequest(): void
+    {
+        $this->store->registerWorker(11, 10);
+        $this->store->registerWorker(22, 10);
+        // A job with a PR, and an issue-only job, both moved into an active state.
+        $pr = $this->store->enqueue('example/repo', 'coder/pr', issueNumber: 1, pullRequestNumber: 70, now: 20);
+        $issueOnly = $this->store->enqueue('example/repo', 'coder/issue', issueNumber: 2, now: 20);
+
+        $prLease = $this->store->assign(11, 60, 30);
+        self::assertNotNull($prLease);
+        self::assertSame($pr, $prLease['job_id']);
+        self::assertTrue($this->store->transition($pr, Store::RUNNING, 11, $prLease['lease_token'], 33));
+
+        $issueLease = $this->store->assign(22, 60, 40);
+        self::assertNotNull($issueLease);
+        self::assertSame($issueOnly, $issueLease['job_id']);
+        self::assertTrue($this->store->transition($issueOnly, Store::RUNNING, 22, $issueLease['lease_token'], 43));
+
+        $ids = array_column($this->store->reactionCandidates(), 'id');
+
+        self::assertSame([$pr], $ids);
+        self::assertNotContains($issueOnly, $ids, 'An issue-only job (no PR) is never a candidate.');
+
+        // A worker-owned active state (`running`) is a candidate; controllerJobs() never sees it.
+        self::assertSame(Store::RUNNING, $this->job($pr)['state']);
+
+        // A terminal job with a PR is not active, so never a candidate.
+        self::assertTrue($this->store->cancel($pr, 50));
+        self::assertSame([], array_column($this->store->reactionCandidates(), 'id'));
+    }
+
+    public function testCommentReactedMarkerIsDurableAndIdempotent(): void
+    {
+        $id = $this->store->enqueue('example/repo', 'coder/pr', issueNumber: 1, pullRequestNumber: 70, now: 100);
+
+        self::assertFalse($this->store->commentReacted('example/repo', 42));
+        self::assertTrue($this->store->markCommentReacted('example/repo', 42, $id, 110));
+        self::assertTrue($this->store->commentReacted('example/repo', 42));
+        self::assertFalse($this->store->markCommentReacted('example/repo', 42, $id, 111), 'The marker is written exactly once.');
+
+        // The marker is keyed by the comment id: a different comment is distinct.
+        self::assertFalse($this->store->commentReacted('example/repo', 43));
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->store->markCommentReacted('example/repo', 0);
+    }
+
     /** @return array<string, mixed> */
     private function job(int $id): array
     {
