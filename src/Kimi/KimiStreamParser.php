@@ -25,8 +25,8 @@ use GpsLab\WorkspaceAssistant\SecretScanner;
  *   run, so any text that a tool call follows is dropped ({@see parse()}).
  *
  * The lines of the answer are the raw text of the engine: the caller masks them before they reach a
- * Telegram message. The argument of a tool call is masked here, before the clip, because a secret
- * cut in the middle matches neither a shape pattern nor a known value any more.
+ * Telegram message. The argument of a tool call is masked here, before it is shaped and clipped,
+ * because a secret cut in the middle matches neither a shape pattern nor a known value any more.
  */
 final class KimiStreamParser
 {
@@ -157,8 +157,9 @@ final class KimiStreamParser
     }
 
     /**
-     * The progress line of one tool call: the tool name and a short summary of its arguments
-     * (`Read a.txt`, `Bash echo ready`, `Agent Critique claim`).
+     * The progress line of one tool call: a per-tool icon and a short summary of its arguments,
+     * shaped like {@see \GpsLab\WorkspaceAssistant\ClaudeRunner::formatToolUse} but on Kimi's
+     * argument keys (`📖 a.txt`, `🔧 echo ready`, `🤖 Critique claim`, `🔨 Glob *.php`).
      *
      * @param array<mixed> $call one item of a `tool_calls` list of an `assistant` message
      */
@@ -168,36 +169,133 @@ final class KimiStreamParser
         $name = $function['name'] ?? null;
         $name = is_string($name) && $name !== '' ? $name : 'Tool';
 
-        $summary = self::summary($function['arguments'] ?? null);
+        $arguments = $function['arguments'] ?? null;
+        $args = is_string($arguments) ? json_decode($arguments, true) : null;
+        $args = is_array($args) ? $args : [];
 
-        return $summary === '' ? $name : $name.' '.$summary;
+        // The raw argument is masked before any shaping (basename / first line / clip), as
+        // ClaudeRunner::formatToolUse does it: a secret cut in the middle of a token matches
+        // neither a shape pattern nor a known value any more.
+        return match ($name) {
+            'Read' => '📖 '.self::baseName(self::arg($args, 'path')),
+            'Edit' => '✏️ '.self::baseName(self::arg($args, 'path')),
+            'Write' => '📝 '.self::baseName(self::arg($args, 'path')),
+            'Bash' => '🔧 '.self::firstRealBashLine(self::arg($args, 'command')),
+            'Agent' => '🤖 '.self::agentSummary($args),
+            default => self::fallbackLine($name, $args),
+        };
     }
 
     /**
-     * A short summary of the arguments of a call: the value of the first {@see SUMMARY_KEYS} key
-     * the arguments carry (`arguments` is a JSON string of the engine), masked and clipped to one
-     * line. An unreadable or unrecognised argument object has no summary.
+     * The masked value of one argument key, or an empty string when the argument is absent or not
+     * a string. Masked here, before the caller shapes it (basename / first line / clip).
      *
-     * Masked before the clip, as {@see \GpsLab\WorkspaceAssistant\ClaudeRunner::formatToolUse} and
-     * {@see \GpsLab\WorkspaceAssistant\OpencodeRunner} do it: a secret cut in the middle of a token
-     * matches neither a shape pattern nor a known value, so the send-time mask of the caller would
-     * let the tail through.
+     * @param array<mixed> $args the decoded `arguments` object of a call
      */
-    private static function summary(mixed $arguments): string
+    private static function arg(array $args, string $key): string
     {
-        $args = is_string($arguments) ? json_decode($arguments, true) : null;
-        if (!is_array($args)) {
-            return '';
+        $value = $args[$key] ?? null;
+
+        return is_string($value) ? SecretScanner::shared()->mask($value) : '';
+    }
+
+    /**
+     * The `Agent` summary: the description when it is present, otherwise the prompt (a resumed
+     * background agent carries `resume` + `prompt` and no `description`), otherwise `?`. Only the
+     * key that is actually shown is masked, so a secret in a never-shown `prompt` is not logged as
+     * a masked outgoing value.
+     *
+     * @param array<mixed> $args the decoded `arguments` object of a call
+     */
+    private static function agentSummary(array $args): string
+    {
+        $description = self::arg($args, 'description');
+        if (trim($description) !== '') {
+            return self::clip($description);
         }
 
+        $prompt = self::arg($args, 'prompt');
+        if (trim($prompt) !== '') {
+            return self::clip($prompt);
+        }
+
+        return '?';
+    }
+
+    /**
+     * The line of a tool without a dedicated icon: `🔨 <name> <summary>`, with the summary of
+     * {@see summary()}. An unrecognised argument object yields no summary, so the line is the bare
+     * name (`🔨 TaskList`, `🔨 Tool`).
+     *
+     * @param array<mixed> $args the decoded `arguments` object of a call
+     */
+    private static function fallbackLine(string $name, array $args): string
+    {
+        $summary = self::summary($args);
+
+        return '🔨 '.$name.($summary === '' ? '' : ' '.$summary);
+    }
+
+    /**
+     * A short summary of the arguments of a call with no dedicated icon: the value of the first
+     * {@see SUMMARY_KEYS} key the arguments carry, masked and clipped to one line. A `path` value
+     * is reduced to its basename first, so `ReadMediaFile`/`Skill` and any other path-only tool do
+     * not show a full absolute path. An unreadable or unrecognised argument object has no summary.
+     *
+     * Masked before the shaping, as {@see \GpsLab\WorkspaceAssistant\ClaudeRunner::formatToolUse}
+     * and {@see \GpsLab\WorkspaceAssistant\OpencodeRunner} do it: a secret cut in the middle of a
+     * token matches neither a shape pattern nor a known value, so the send-time mask of the caller
+     * would let the tail through.
+     *
+     * @param array<mixed> $args the decoded `arguments` object of a call
+     */
+    private static function summary(array $args): string
+    {
         foreach (self::SUMMARY_KEYS as $key) {
             $value = $args[$key] ?? null;
-            if (is_string($value) && trim($value) !== '') {
-                return self::clip(SecretScanner::shared()->mask($value));
+            if (!is_string($value) || trim($value) === '') {
+                continue;
             }
+            $masked = SecretScanner::shared()->mask($value);
+
+            return $key === 'path' ? self::baseName($masked) : self::clip($masked);
         }
 
         return '';
+    }
+
+    /**
+     * The basename of a path, clipped to one line: `Read`/`Edit`/`Write` and any `path`-keyed
+     * summary show the file, not the whole absolute path. An empty path has no file, so `?`.
+     */
+    private static function baseName(string $path): string
+    {
+        $path = rtrim($path, '/');
+        if ($path === '') {
+            return '?';
+        }
+        $pos = strrpos($path, '/');
+        $name = $pos === false ? $path : substr($path, $pos + 1);
+
+        return self::clip($name);
+    }
+
+    /**
+     * The first non-comment, non-blank line of a bash command, clipped to one line (skipping `#`
+     * and blank ones). A command that is only comments keeps the whole text as a fallback; an
+     * empty or unparseable command has no line, so `?`.
+     */
+    private static function firstRealBashLine(string $command): string
+    {
+        $lines = preg_split('/\r?\n/', $command) ?: [];
+        foreach ($lines as $line) {
+            $line = trim($line);
+            if ($line !== '' && !str_starts_with($line, '#')) {
+                return self::clip($line);
+            }
+        }
+
+        return trim($command) === '' ? '?' : self::clip($command);
     }
 
     /** One line of at most {@see CLIP_LENGTH} characters: a multi-line argument must not break the message. */

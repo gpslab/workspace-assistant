@@ -23,7 +23,7 @@ final class KimiStreamParserTest extends TestCase
         $stream = $this->parseRun('02-tool');
 
         self::assertSame('2.7.2', $stream->version);
-        self::assertSame(['Read a.txt'], $stream->progressLines);
+        self::assertSame(['📖 a.txt'], $stream->progressLines);
         self::assertSame('hello', $stream->finalText);
         self::assertSame('session_d83400d1-2a14-469a-af85-a7b2cc4e8d0b', $stream->sessionId);
         self::assertNull($stream->error);
@@ -95,7 +95,7 @@ final class KimiStreamParserTest extends TestCase
         self::assertSame('MARK-hook-exit1', $stream->finalText);
         self::assertStringNotContainsString('failed to execute', $stream->finalText);
         // The call is printed twice (before and after the notice), the notice itself is no progress.
-        self::assertSame(['Bash echo MARK-hook-exit1', 'Bash echo MARK-hook-exit1'], $stream->progressLines);
+        self::assertSame(['🔧 echo MARK-hook-exit1', '🔧 echo MARK-hook-exit1'], $stream->progressLines);
     }
 
     public function testDeniedCallYieldsTheAnswerAfterTheDeniedCall(): void
@@ -104,7 +104,7 @@ final class KimiStreamParserTest extends TestCase
 
         // No notice here (the hook exited 2 with a reason): the only text without a call is the answer.
         self::assertSame('denied by the probe', $stream->finalText);
-        self::assertSame(['Bash echo MARK-hook-deny'], $stream->progressLines);
+        self::assertSame(['🔧 echo MARK-hook-deny'], $stream->progressLines);
         self::assertSame('session_325bd6a3-66e9-494b-8a01-7a954130d161', $stream->sessionId);
     }
 
@@ -123,7 +123,7 @@ final class KimiStreamParserTest extends TestCase
         );
         self::assertStringNotContainsString('status: completed', $stream->finalText);
         self::assertCount(2, $stream->progressLines);
-        self::assertSame('Agent Critique grass color claim', $stream->progressLines[0]);
+        self::assertSame('🤖 Critique grass color claim', $stream->progressLines[0]);
         self::assertSame('session_3129066e-f426-4ed3-a232-8fbdecc195eb', $stream->sessionId);
     }
 
@@ -203,12 +203,13 @@ final class KimiStreamParserTest extends TestCase
             .']}',
         ]);
 
-        self::assertSame(['Glob .agents/**/*', 'Grep runbook', 'CronCreate noop'], $stream->progressLines);
+        self::assertSame(['🔨 Glob .agents/**/*', '🔨 Grep runbook', '🔨 CronCreate noop'], $stream->progressLines);
     }
 
     /**
-     * A call whose arguments the summary does not know is printed by its name alone: the line never
-     * becomes a dump of the raw arguments, and a long argument stays one short line.
+     * A call whose arguments the summary does not know is printed by its name alone (with the
+     * generic `🔨` icon): the line never becomes a dump of the raw arguments, and a long argument
+     * stays one short line. An unparseable `Bash` command has no first line, so `?`.
      */
     public function testProgressLineFallsBackToTheToolNameAndClipsALongArgument(): void
     {
@@ -220,24 +221,143 @@ final class KimiStreamParserTest extends TestCase
             '{"role":"assistant","tool_calls":[{"type":"function","id":"tool_4"}]}',
         ]);
 
-        self::assertSame('TaskList', $stream->progressLines[0]);
-        self::assertSame('Bash', $stream->progressLines[1]);
-        // 80 characters of the argument, the ellipsis and "Read " before them.
-        self::assertSame('Read '.str_repeat('a', 80).'…', $stream->progressLines[2]);
-        self::assertSame('Tool', $stream->progressLines[3]);
+        self::assertSame('🔨 TaskList', $stream->progressLines[0]);
+        self::assertSame('🔧 ?', $stream->progressLines[1]);
+        // 80 characters of the argument, the ellipsis and "📖 " before them.
+        self::assertSame('📖 '.str_repeat('a', 80).'…', $stream->progressLines[2]);
+        self::assertSame('🔨 Tool', $stream->progressLines[3]);
     }
 
     /**
-     * A multi-line or double-spaced argument is collapsed to one line of single spaces: a raw line
-     * break (a heredoc, or `cd x\nmake`) must not break the progress line.
+     * A multi-line command is reduced to its first non-comment, non-blank line: the leading
+     * `cd /work` is kept and the rest (`make test`) is dropped, so a raw line break (a heredoc, or
+     * `cd x\nmake`) must not break the progress line.
      */
-    public function testProgressLineCollapsesWhitespaceToOneLine(): void
+    public function testProgressLineKeepsTheFirstLineOfACommand(): void
     {
         $stream = KimiStreamParser::parse([
             '{"role":"assistant","tool_calls":[{"type":"function","id":"tool_1","function":{"name":"Bash","arguments":"{\"command\":\"cd /work\\\\n\\\\n  make   test\"}"}}]}',
         ]);
 
-        self::assertSame('Bash cd /work make test', $stream->progressLines[0]);
+        self::assertSame('🔧 cd /work', $stream->progressLines[0]);
+    }
+
+    /**
+     * Each tool has its own icon, matching {@see \GpsLab\WorkspaceAssistant\ClaudeRunner::formatToolUse}
+     * (`Read → 📖`, `Edit → ✏️`, `Write → 📝`, `Bash → 🔧`, `Agent → 🤖`), and every other tool
+     * carries the generic `🔨`.
+     */
+    public function testEachToolHasItsIcon(): void
+    {
+        $stream = KimiStreamParser::parse([
+            '{"role":"assistant","tool_calls":['
+            .'{"type":"function","id":"t1","function":{"name":"Read","arguments":"{\"path\":\"a.txt\"}"}},'
+            .'{"type":"function","id":"t2","function":{"name":"Edit","arguments":"{\"path\":\"a.txt\"}"}},'
+            .'{"type":"function","id":"t3","function":{"name":"Write","arguments":"{\"path\":\"a.txt\"}"}},'
+            .'{"type":"function","id":"t4","function":{"name":"Bash","arguments":"{\"command\":\"ls\"}"}},'
+            .'{"type":"function","id":"t5","function":{"name":"Agent","arguments":"{\"description\":\"review\"}"}},'
+            .'{"type":"function","id":"t6","function":{"name":"Glob","arguments":"{\"pattern\":\"*.php\"}"}}'
+            .']}',
+        ]);
+
+        self::assertSame(
+            ['📖 a.txt', '✏️ a.txt', '📝 a.txt', '🔧 ls', '🤖 review', '🔨 Glob *.php'],
+            $stream->progressLines,
+        );
+    }
+
+    /**
+     * A `path` argument is reduced to its basename, both for the file tools with a dedicated icon
+     * and for a path-only tool under the generic `🔨` (e.g. `ReadMediaFile`).
+     */
+    public function testAPathArgumentIsReducedToItsBasename(): void
+    {
+        $stream = KimiStreamParser::parse([
+            '{"role":"assistant","tool_calls":[{"type":"function","id":"t1","function":{"name":"Read","arguments":"{\"path\":\"/work/proj/src/Bot.php\"}"}}]}',
+            '{"role":"assistant","tool_calls":[{"type":"function","id":"t2","function":{"name":"ReadMediaFile","arguments":"{\"path\":\"/work/proj/img.png\"}"}}]}',
+        ]);
+
+        self::assertSame(['📖 Bot.php', '🔨 ReadMediaFile img.png'], $stream->progressLines);
+    }
+
+    /**
+     * A file tool without a usable `path` has no basename, so `?`: an absent path, a lone `/`
+     * (which `rtrim` reduces to empty) and a non-string path all fall back — the fallback coming
+     * from `baseName()` itself, not from the clip.
+     */
+    public function testAFileToolWithoutAPathFallsBackToAQuestionMark(): void
+    {
+        $stream = KimiStreamParser::parse([
+            '{"role":"assistant","tool_calls":[{"type":"function","id":"t1","function":{"name":"Read","arguments":"{}"}}]}',
+            '{"role":"assistant","tool_calls":[{"type":"function","id":"t2","function":{"name":"Edit","arguments":"{\"path\":\"/\"}"}}]}',
+            '{"role":"assistant","tool_calls":[{"type":"function","id":"t3","function":{"name":"Write","arguments":"{\"path\":123}"}}]}',
+        ]);
+
+        self::assertSame(['📖 ?', '✏️ ?', '📝 ?'], $stream->progressLines);
+    }
+
+    /**
+     * The first line of a `Bash` command skips `#` comment lines and blank lines: the real command
+     * is the first line of actual work.
+     */
+    public function testABashCommandSkipsCommentAndBlankLines(): void
+    {
+        $stream = KimiStreamParser::parse([
+            '{"role":"assistant","tool_calls":[{"type":"function","id":"t1","function":{"name":"Bash","arguments":"{\"command\":\"# preamble\\\\n\\\\necho done\"}"}}]}',
+        ]);
+
+        self::assertSame('🔧 echo done', $stream->progressLines[0]);
+    }
+
+    /**
+     * An `Agent` call without a `description` falls back to its `prompt` (a resumed background
+     * agent carries `resume` + `prompt` and no `description`); with neither, the line is `?`.
+     */
+    public function testAnAgentFallsBackToThePromptWithoutADescription(): void
+    {
+        $stream = KimiStreamParser::parse([
+            '{"role":"assistant","tool_calls":[{"type":"function","id":"t1","function":{"name":"Agent","arguments":"{\"prompt\":\"grass is blue\"}"}}]}',
+        ]);
+        self::assertSame('🤖 grass is blue', $stream->progressLines[0]);
+
+        $stream = KimiStreamParser::parse([
+            '{"role":"assistant","tool_calls":[{"type":"function","id":"t2","function":{"name":"Agent","arguments":"{\"resume\":\"agent-0\"}"}}]}',
+        ]);
+        self::assertSame('🤖 ?', $stream->progressLines[0]);
+    }
+
+    /**
+     * A secret in an `Agent` `prompt` that is never shown (the `description` is shown instead) is
+     * not masked: masking it would log a finding for a value that never leaves, so only the shown
+     * key is masked.
+     */
+    public function testAnAgentDoesNotMaskAPromptItDoesNotShow(): void
+    {
+        $stream = $this->parseOneCall('Agent', [
+            'description' => 'review this',
+            'prompt' => 'look at '.self::TOKEN,
+        ]);
+
+        self::assertSame('🤖 review this', $stream->progressLines[0]);
+        self::assertStringNotContainsString('secrets: masked', StderrCaptureFilter::$buffer);
+    }
+
+    /**
+     * The clip boundary is Kimi's own 80 characters (never Claude's 60): a `Bash` first line of
+     * exactly 80 characters appears in full, and an 81st character is clipped.
+     */
+    public function testABashFirstLineIsClippedAtEightyCharacters(): void
+    {
+        $first = str_repeat('x', 80);
+        $stream = KimiStreamParser::parse([
+            '{"role":"assistant","tool_calls":[{"type":"function","id":"t1","function":{"name":"Bash","arguments":"{\"command\":\"'.$first.'\\\\necho tail\"}"}}]}',
+        ]);
+        self::assertSame('🔧 '.$first, $stream->progressLines[0]);
+
+        $stream = KimiStreamParser::parse([
+            '{"role":"assistant","tool_calls":[{"type":"function","id":"t2","function":{"name":"Bash","arguments":"{\"command\":\"'.str_repeat('x', 81).'\"}"}}]}',
+        ]);
+        self::assertSame('🔧 '.str_repeat('x', 80).'…', $stream->progressLines[0]);
     }
 
     /**
