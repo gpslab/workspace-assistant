@@ -1339,7 +1339,9 @@ final class WorkerTest extends TestCase
         self::assertSame($first->head, $job['diagnostics']['merge_conflict']['pre_merge_head'] ?? null);
 
         // The controller publishes the merge head: the job returns to waiting_ci_review with CI to run.
-        $published = $this->publicationController($clock)->publish($second->publicationRequest(), 'Title', 'Body');
+        $request = $second->publicationRequest();
+        self::assertNotNull($request);
+        $published = $this->publicationController($clock)->publish($request, 'Title', 'Body');
         self::assertSame(70, $published['pull_request']['number']);
         self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($id)['state'] ?? null);
     }

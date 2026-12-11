@@ -516,7 +516,9 @@ final class CiControllerTest extends PublicationTestCase
 
         self::assertSame(Store::RUNNING, $this->ci()->poll($request));
         self::assertSame('merge_conflict', $this->store->job($request->jobId)['diagnostics']['ci']['classification'] ?? null);
-        self::assertTrue($this->store->job($request->jobId)['fix_run_requested']);
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertTrue($job['fix_run_requested']);
     }
 
     public function testCleanPullRequestKeepsWaiting(): void
@@ -597,7 +599,9 @@ final class CiControllerTest extends PublicationTestCase
 
         self::assertSame(Store::AWAITING_ACTION, $this->ci($config)->poll($request));
         self::assertSame('merge_conflict_ceiling', $this->store->job($request->jobId)['diagnostics']['ci']['classification'] ?? null);
-        self::assertFalse($this->store->job($request->jobId)['fix_run_requested']);
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertFalse($job['fix_run_requested']);
     }
 
     public function testMarkReadyRechecksMergeabilityAgainstBaseMove(): void
