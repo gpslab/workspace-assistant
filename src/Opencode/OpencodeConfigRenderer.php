@@ -146,11 +146,11 @@ final class OpencodeConfigRenderer
         // review commit hook of a run with a gate kind.
         $data = ['agents' => (object) $agents, 'plugins' => [$this->pluginDir]];
         if ($this->disableWebTools) {
-            // The coder works from local code and test output, never the web. `websearch: false` removes
-            // the search tool so the model cannot trigger OpenCode's interactive "select a provider"
-            // prompt (which a headless --standalone run cancels as a run-level error), and the top-level
-            // deny removes `webfetch`. The deny is config-first: it beats OpenCode's built-in
-            // {action:"webfetch",resource:"*",effect:"allow"} default (see permission-denied-explicit-config.ndjson).
+            // The coder works from local code and test output, not the web. `websearch: false` removes the
+            // search tool so the model cannot trigger OpenCode's interactive "select a provider" prompt
+            // (which a headless --standalone run cancels as a run-level error), and the top-level deny
+            // removes `webfetch` (and denies the `fetch` action). Verified on OpenCode 2.3.0: see
+            // tests/fixtures/opencode/run/web-tools-disabled.ndjson.
             $data['websearch'] = false;
             $data['permissions'] = [['action' => 'webfetch', 'resource' => '*', 'effect' => 'deny']];
         }

@@ -530,6 +530,13 @@ its parser and its environment rely on.
   `OPENCODE_DISABLE_PROJECT_CONFIG=1` the explicit `deny` holds and the model sees `Permission denied: shell`.
   `OPENCODE_CONFIG_DIR` replaces `~/.config/opencode`. `.claude` directories are read only for skills and are
   disabled by `OPENCODE_DISABLE_CLAUDE_CODE=1`; `~/.agents` is read and has no switch.
+- **Web tools off (coder):** `websearch: false` in the explicit config removes the `websearch` tool from the
+  primary agent (the model no longer sees it), so the "select a web search provider" input request cannot be
+  triggered. A top-level `permissions` deny `{"action":"webfetch","resource":"*","effect":"deny"}` removes the
+  `webfetch` tool and denies the `fetch` network action (`fetch` inside the `execute` runtime): the attempt
+  surfaces as `Permission denied: webfetch` on the tool call — a tool-level error, not a run-level `error`
+  event — and the run continues (exit 0; see `run/web-tools-disabled.ndjson`). Both keys are accepted (no
+  `ConfigInvalidError`).
 - **Plugins:** a plugin is a directory (`package.json` + `index.js`, ES module, no build step) listed in `plugins` of the
   explicit config; it loads under `OPENCODE_DISABLE_PROJECT_CONFIG=1`. `import { Plugin } from "@opencode/plugin"` is
   resolved by OpenCode. `ctx.permission.hook("evaluate", e => …)` receives `action` (`shell`), `resources` (the

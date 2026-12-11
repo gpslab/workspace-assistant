@@ -193,15 +193,17 @@ The standalone coder picks its engine from `CODER_ENGINE`, else `ENGINE` in the 
 claude (see `Coder\Config`). When it runs `ENGINE=opencode`, the coder run disables the two built-in
 web tools — `websearch` and `webfetch` — so a headless `--standalone` run can never trigger OpenCode's
 interactive "select a web search provider" prompt (which a `--standalone` run cancels as a run-level
-`error` and lands the job in `failed` despite the work being done) and never fetches from the web: the
-coder works from local code and test output. `disableWebTools` is set only on the opencode params the
-coder builds (`Coder\Worker::runner()`), so this is **opencode-only** — the assistant's (bot) chat path
-keeps `websearch`/`webfetch`, and a Kimi or Claude coder run is unaffected (their web-search tools are
-not disabled). The flag is threaded `EngineRunnerParams` → `EngineRunnerFactory` → `OpencodeRunner` →
+`error` and lands the job in `failed` despite the work being done) and so the model cannot call
+`webfetch`/`fetch` directly. `disableWebTools` is set only on the opencode params the coder builds
+(`Coder\Worker::runner()`), so this is **opencode-only** — the assistant's (bot) chat path keeps
+`websearch`/`webfetch`, and a Kimi or Claude coder run is unaffected (their web-search tools are not
+disabled). The flag is threaded `EngineRunnerParams` → `EngineRunnerFactory` → `OpencodeRunner` →
 `OpencodeConfigRenderer`, and only touches `explicit.json`: it adds `websearch: false` plus a top-level
 `permissions` deny `{"action":"webfetch","resource":"*","effect":"deny"}`; `opencode.json` still renders
-only `instructions`. The deny is config-first and wins over OpenCode's built-in
-`webfetch: *` allow (evidenced by `tests/fixtures/opencode/run/permission-denied-explicit-config.ndjson`).
+only `instructions`. Both keys are accepted by OpenCode 2.3.0, and the deny turns a `webfetch`/`fetch`
+attempt into a tool-level `Permission denied: webfetch` that does not drop the run (verified in
+`tests/fixtures/opencode/run/web-tools-disabled.ndjson`, see internals.md "OpenCode (verified facts)").
+The `shell` tool stays available, so this disables the web *tools*, not all outbound network access.
 
 ## Controller-only GitHub publication
 
