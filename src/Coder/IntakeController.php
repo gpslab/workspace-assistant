@@ -16,6 +16,7 @@ final class IntakeController
     private const int ISSUE_PAGE_SIZE = 50;
     private const int MAX_ISSUE_PAGES = 20;
     private const string LABEL_DO_IT = 'openronin:do-it';
+    private const int TIMEOUT_FLOOR = 2;
 
     private float $lastPollAt = 0.0;
     /** @var \Closure():float */
@@ -223,6 +224,9 @@ final class IntakeController
         if ($this->reactor === null) {
             return;
         }
+        // This threshold shares `requestTimeoutSeconds` with the GitHub read timeout, so raising the
+        // default 5 -> 10 also widens when a reaction may run near the tick deadline. That side effect
+        // is accepted, not reverted.
         if (floor($deadline - ($this->clock)()) < $this->config->requestTimeoutSeconds) {
             Log::line("warning: coder intake reaction skipped for {$repository}#{$number}: the time budget is exhausted.");
 
@@ -312,6 +316,11 @@ final class IntakeController
             throw new \RuntimeException('The coder intake time budget is exhausted.');
         }
 
-        return min($this->config->requestTimeoutSeconds, $remaining);
+        // The floor stops `remaining` from collapsing to ~1 s as the tick deadline approaches, which made
+        // a fast `gh` call (~0.9 s) time out on variance. It deliberately lets a single request overshoot
+        // the tick deadline by at most TIMEOUT_FLOOR - 1 seconds: an accepted trade-off against the
+        // "bounded intake" guarantee. The floor never exceeds the configured ceiling, so
+        // `requestTimeoutSeconds = 1` still yields 1.
+        return min($this->config->requestTimeoutSeconds, max(self::TIMEOUT_FLOOR, $remaining));
     }
 }
