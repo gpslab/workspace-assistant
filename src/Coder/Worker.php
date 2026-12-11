@@ -20,6 +20,8 @@ final class Worker
 {
     /** @var \Closure(string):AgentRunner */
     private readonly \Closure $runnerFactory;
+    /** @var \Closure(string):AgentRunner */
+    private readonly \Closure $diagnosisRunnerFactory;
     /** @var \Closure():int */
     private readonly \Closure $clock;
     private readonly Worktree $worktrees;
@@ -28,6 +30,7 @@ final class Worker
     private readonly CleanupScheduler $cleanup;
     private readonly ?ResourceAdmission $admission;
     private readonly FailureHandler $failures;
+    private readonly FailureRetry $retry;
     /** @var \Closure():bool|null set by the signal handlers; a stop is never a job failure */
     private readonly ?\Closure $stopFlag;
     private int $workerId = 0;
@@ -36,7 +39,8 @@ final class Worker
 
     /**
      * @param \Closure(string):AgentRunner|null $runnerFactory
-     * @param \Closure():bool|null              $stopFlag      external stop flag set by the signal handlers
+     * @param \Closure(string):AgentRunner|null $diagnosisRunnerFactory
+     * @param \Closure():bool|null              $stopFlag               external stop flag set by the signal handlers
      */
     public function __construct(
         private readonly Config $config,
@@ -49,6 +53,8 @@ final class Worker
         ?\Closure $clock = null,
         ?int $workerId = null,
         ?\Closure $stopFlag = null,
+        ?\Closure $diagnosisRunnerFactory = null,
+        ?FailureRetry $retry = null,
     ) {
         if ($workerId !== null && $workerId < 1) {
             throw new \InvalidArgumentException('A worker id must be positive.');
@@ -60,11 +66,13 @@ final class Worker
         ExecutionEnvironment::apply();
         $this->clock = $clock ?? time(...);
         $this->runnerFactory = $runnerFactory ?? fn (string $worktree): AgentRunner => $this->runner($worktree);
+        $this->diagnosisRunnerFactory = $diagnosisRunnerFactory ?? $this->runnerFactory;
         $this->worktrees = new Worktree($config->repository, $config->worktreeDir, $config->authorName, $config->authorEmail, $config->commitTrailers);
         $this->supervisor = $supervisor ?? new ProcessSupervisor();
         $this->checks = $checks ?? new CheckRunner($config->checkTimeout);
         $this->admission = $admission;
         $this->failures = new FailureHandler();
+        $this->retry = $retry ?? new FailureRetry($config->maxRetries);
         $this->cleanup = $cleanup ?? new CleanupScheduler($store, $config->repository, $config->worktreeDir);
         $this->stopFlag = $stopFlag;
         $this->workerId = $workerId ?? 0;
@@ -394,13 +402,18 @@ final class Worker
             $diagnostics['error'] = $e->getMessage();
             // A worker-side failure (a git/composer/check error before or after the engine) carries no
             // engine signal, so it is classified from the message text alone. An environmental failure
-            // self-heals; everything else stays terminal.
+            // self-heals; a code/unknown failure is diagnosed and bounded-retried.
             $failure = Failure::classify($this->config->engine, null, null, $e->getMessage(), new ClaudeErrorText(new Locale()));
             $diagnostics['failure'] = ['class' => $failure->class];
             $action = $this->failures->action($failure, $this->config->engine, ($this->clock)());
             if ($action->kind === FailureAction::SELF_HEAL) {
                 return $this->selfHealFailure(
                     $job, $lease, $diagnostics, $runId, $branch, $path, $head, $sessionId, self::issueNumber($job), $tick,
+                );
+            }
+            if ($action->kind === FailureAction::DIAGNOSE) {
+                return $this->handleDiagnosableFailure(
+                    $job, $lease, $diagnostics, $failure, $e->getMessage(), $runId, $branch, $path, $head, $sessionId, $tick,
                 );
             }
             if ($this->store->fail($jobId, $this->workerId, $lease['lease_token'], $e->getMessage(), $diagnostics, ($this->clock)())) {
@@ -459,12 +472,205 @@ final class Worker
             $diagnostics['failure']['reason'] = $action->reason;
         }
 
+        if ($action->kind === FailureAction::DIAGNOSE) {
+            return $this->handleDiagnosableFailure($job, $lease, $diagnostics, $failure, $errorText ?? '', $runId, $branch, $path, $head, $sessionId, $tick);
+        }
+
         return match ($action->kind) {
             FailureAction::TERMINAL => $this->terminalFailure($job, $lease, $diagnostics, $action, $runId, $branch, $path, $head, $sessionId),
             FailureAction::PARK => $this->parkFailure($job, $lease, $diagnostics, $action, $runId, $branch, $path, $head, $sessionId),
             FailureAction::SELF_HEAL => $this->selfHealFailure($job, $lease, $diagnostics, $runId, $branch, $path, $head, $sessionId, $issueNumber, $tick),
             default => throw new \RuntimeException((string) ($diagnostics['error'] ?? 'The coder engine failed.')),
         };
+    }
+
+    /**
+     * Diagnose a `code`/`unknown` failure with one single-shot engine call, then apply the bounded
+     * resume-retry rule: requeue (continuing the same session and worktree) unless the same signature
+     * repeated (plateau) or the retry ceiling is exhausted — either stop is terminal with a Telegram
+     * request. A limit hit during the diagnosis is re-classified and handled by the rule layer, never as
+     * a `code` retry.
+     *
+     * @param array<string, mixed>                                                                         $job
+     * @param array{job_id:int,worker_id:int,lease_token:string,lease_generation:int,lease_expires_at:int} $lease
+     * @param array<string, mixed>                                                                         $diagnostics
+     * @param \Closure():void                                                                              $tick
+     */
+    private function handleDiagnosableFailure(
+        array $job,
+        array $lease,
+        array $diagnostics,
+        Failure $failure,
+        string $errorText,
+        string $runId,
+        string $branch,
+        string $path,
+        ?string $head,
+        ?string $sessionId,
+        \Closure $tick,
+    ): LocalResult {
+        $jobId = $job['id'];
+        $now = ($this->clock)();
+
+        $diagnosis = $this->runDiagnosis($job, $lease, $errorText, $diagnostics, $path, $runId);
+
+        // A cancellation (or lease loss) during the diagnosis is never a failure to diagnose.
+        if (($diagnosis['phase'] ?? null) === 'cancelled') {
+            return $this->interruptedResult($jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
+        }
+
+        // A failed diagnosis is re-classified from its own error. A limit (quota/window/rate) goes back
+        // through the rule layer — fail-closed, never a code retry — while a non-limit diagnosis error
+        // fails closed with no retry and no recursion into another diagnosis.
+        if (($diagnosis['phase'] ?? null) === 'failed') {
+            $diagnosisError = self::nullableString($diagnosis['error_text'] ?? null)
+                ?? self::nullableString($diagnosis['error'] ?? null);
+            $limit = Failure::classify(
+                $this->config->engine,
+                self::nullableString($diagnosis['limit_class'] ?? null),
+                self::nullableString($diagnosis['error_class'] ?? null),
+                $diagnosisError,
+                new ClaudeErrorText(new Locale()),
+            );
+            if (!in_array($limit->class, [Failure::CODE, Failure::UNKNOWN], true)) {
+                $carry = ($diagnostics['failure']['class'] ?? null) === $limit->class ? $diagnostics['failure'] : [];
+                $action = $this->failures->action($limit, $this->config->engine, $now, $carry);
+                $diagnostics['failure'] = array_merge(['class' => $limit->class, 'diagnosis_failed' => true], $action->state);
+
+                return $this->applyRuleAction($job, $lease, $diagnostics, $action, $runId, $branch, $path, $head, $sessionId);
+            }
+            $diagnostics['failure']['diagnosis_failed'] = true;
+            $this->store->recordNotification(
+                $jobId, 'code', $this->codeNotificationText($job, $diagnosisError ?? $errorText, null, false), $now,
+            );
+
+            return $this->terminalFailure(
+                $job, $lease, $diagnostics,
+                new FailureAction(FailureAction::TERMINAL, reason: 'diagnosis_failed'),
+                $runId, $branch, $path, $head, $sessionId,
+            );
+        }
+
+        $parsed = ($diagnosis['phase'] ?? null) === 'done' && is_string($diagnosis['answer'] ?? null)
+            ? FailureDiagnosis::parse((string) $diagnosis['answer'])
+            : null;
+        if ($parsed === null) {
+            $diagnostics['failure']['diagnosis_failed'] = true;
+            $this->store->recordNotification($jobId, 'code', $this->codeNotificationText($job, $errorText, null, false), $now);
+
+            return $this->terminalFailure(
+                $job, $lease, $diagnostics,
+                new FailureAction(FailureAction::TERMINAL, reason: 'diagnosis_failed'),
+                $runId, $branch, $path, $head, $sessionId,
+            );
+        }
+
+        $diagnostics['failure']['diagnosis'] = [
+            'reason' => $parsed->reason, 'verdict' => $parsed->verdict, 'fix' => $parsed->fixHint,
+        ];
+
+        // A not_retryable verdict stops immediately and says why; no retry is attempted.
+        if ($parsed->verdict === Diagnosis::NOT_RETRYABLE) {
+            $diagnostics['failure']['reason'] = 'not_retryable';
+            $this->store->recordNotification($jobId, 'code', $this->codeNotificationText($job, $parsed->reason, null, false), $now);
+
+            return $this->terminalFailure(
+                $job, $lease, $diagnostics,
+                new FailureAction(FailureAction::TERMINAL, reason: 'not_retryable'),
+                $runId, $branch, $path, $head, $sessionId,
+            );
+        }
+
+        // Retryable: compare normalized signatures (never the class) against the previous attempt.
+        $signature = FailureSignature::compute($errorText, $parsed->reason);
+        $previous = $this->store->lastAttempt($jobId);
+        $retriesDone = $this->store->attemptCount($jobId);
+        $attemptNumber = $retriesDone + 1;
+        $decision = $this->retry->decide($previous['signature'] ?? null, $signature, $retriesDone);
+
+        $diagnostics['failure']['diagnosis'] += ['signature' => $signature, 'attempt' => $attemptNumber];
+
+        if ($decision->kind === FailureRetryDecision::RETRY) {
+            if ($this->store->retryFailure(
+                $jobId, $this->workerId, $lease['lease_token'], $attemptNumber, $signature, $failure->class, $parsed->reason, $diagnostics, $now, $sessionId,
+            )) {
+                return new LocalResult(LocalResult::RETRIED, $jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
+            }
+
+            return $this->interruptedResult($jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
+        }
+
+        // Plateau or ceiling: terminal, with the attempt recorded as durable provenance.
+        $this->store->recordAttempt($jobId, $attemptNumber, $signature, $failure->class, $parsed->reason, $now);
+        $diagnostics['failure']['reason'] = $decision->kind;
+        $previousReason = $decision->kind === FailureRetryDecision::PLATEAU ? ($previous['reason'] ?? null) : null;
+        $this->store->recordNotification(
+            $jobId, 'code', $this->codeNotificationText($job, $parsed->reason, $previousReason, true), $now,
+        );
+
+        return $this->terminalFailure(
+            $job, $lease, $diagnostics,
+            new FailureAction(FailureAction::TERMINAL, reason: $decision->kind),
+            $runId, $branch, $path, $head, $sessionId,
+        );
+    }
+
+    /**
+     * Run the single-shot diagnosis engine call. It uses a fresh, one-shot session (never the job
+     * session and never a transcript replay) and returns the supervisor status array.
+     *
+     * @param array<string, mixed>                                                                         $job
+     * @param array{job_id:int,worker_id:int,lease_token:string,lease_generation:int,lease_expires_at:int} $lease
+     * @param array<string, mixed>                                                                         $diagnostics
+     *
+     * @return array<string, mixed>
+     */
+    private function runDiagnosis(array $job, array $lease, string $errorText, array $diagnostics, string $path, string $runId): array
+    {
+        $jobId = $job['id'];
+        $directory = $this->config->stateDir.'/coder-runs/'.$runId.'-diagnosis';
+        $prompt = FailureDiagnosis::prompt($errorText, $diagnostics);
+        $nextHeartbeat = 0.0;
+
+        return $this->supervisor->run(
+            fn (): AgentRunner => ($this->diagnosisRunnerFactory)($path),
+            $prompt,
+            null,
+            $runId.'-diagnosis',
+            $directory,
+            Config::DIAGNOSIS_TIMEOUT,
+            static function (array $update): void {
+            },
+            function () use ($jobId, $lease, &$nextHeartbeat): bool {
+                return $this->shouldStop($jobId, $lease, $nextHeartbeat);
+            },
+            fn () => $this->releaseInheritedJobLock(),
+        );
+    }
+
+    /**
+     * Apply a rule-layer action to a failure (used when the diagnosis call itself hit a limit). The
+     * limit classes are terminal or park only; a self-heal cannot arise from a diagnosis, so anything
+     * else fails closed.
+     *
+     * @param array<string, mixed>                                                                         $job
+     * @param array{job_id:int,worker_id:int,lease_token:string,lease_generation:int,lease_expires_at:int} $lease
+     * @param array<string, mixed>                                                                         $diagnostics
+     */
+    private function applyRuleAction(array $job, array $lease, array $diagnostics, FailureAction $action, string $runId, string $branch, string $path, ?string $head, ?string $sessionId): LocalResult
+    {
+        if ($action->kind === FailureAction::TERMINAL) {
+            return $this->terminalFailure($job, $lease, $diagnostics, $action, $runId, $branch, $path, $head, $sessionId);
+        }
+        if ($action->kind === FailureAction::PARK) {
+            return $this->parkFailure($job, $lease, $diagnostics, $action, $runId, $branch, $path, $head, $sessionId);
+        }
+
+        return $this->terminalFailure(
+            $job, $lease, $diagnostics,
+            new FailureAction(FailureAction::TERMINAL, reason: 'diagnosis_failed'),
+            $runId, $branch, $path, $head, $sessionId,
+        );
     }
 
     /**
@@ -573,9 +779,7 @@ final class Worker
      */
     private function notificationText(array $job, string $kind): string
     {
-        $repository = (string) $job['repository'];
-        $issue = $job['issue_number'];
-        $task = is_int($issue) && $issue > 0 ? $repository.'#'.$issue : $repository;
+        $task = $this->taskLabel($job);
 
         return match ($kind) {
             Failure::QUOTA => "The coder task {$task} hit a provider quota/budget limit. Top up the balance to resume.",
@@ -585,6 +789,36 @@ final class Worker
             Failure::ENVIRONMENTAL => "The coder task {$task} could not self-heal its environment and was stopped.",
             default => throw new \InvalidArgumentException("Unknown coder notification kind '{$kind}'."),
         };
+    }
+
+    /**
+     * The Telegram body of a diagnosed `code`/`unknown` stop. The plateau carries the two-part shape:
+     * the first sentence names the first failure, and the second (present only when a retry was actually
+     * attempted and also failed) names the retry that failed the same way. The ceiling and the
+     * not_retryable stop carry a single sentence.
+     *
+     * @param array<string, mixed> $job
+     */
+    private function codeNotificationText(array $job, string $reason, ?string $previousReason, bool $retryAttempted): string
+    {
+        $task = $this->taskLabel($job);
+        if ($retryAttempted && $previousReason !== null) {
+            return "The coder task {$task} failed: {$previousReason}. A retry with context failed for the same reason: {$reason}.";
+        }
+        if ($retryAttempted) {
+            return "The coder task {$task} kept failing with different errors and reached the retry ceiling. Last failure: {$reason}.";
+        }
+
+        return "The coder task {$task} stopped: {$reason}.";
+    }
+
+    /** @param array<string, mixed> $job */
+    private function taskLabel(array $job): string
+    {
+        $repository = (string) $job['repository'];
+        $issue = $job['issue_number'];
+
+        return is_int($issue) && $issue > 0 ? $repository.'#'.$issue : $repository;
     }
 
     private function recoverExpired(): void

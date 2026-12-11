@@ -13,6 +13,9 @@ final readonly class Config
     public const int BASH_DEFAULT_TIMEOUT_MS = 600000;
     public const int BASH_MAX_TIMEOUT_MS = 1200000;
 
+    /** Timeout of the single-shot failure diagnosis engine call. */
+    public const int DIAGNOSIS_TIMEOUT = 300;
+
     /** @param list<string> $claudeExtraArgs
      * @param array<string, string> $providerEnv
      * @param list<string>          $commitTrailers
@@ -45,6 +48,8 @@ final readonly class Config
         public string $kimiHome = '',
         /** Model alias of a Kimi run (`KIMI_MODEL`); '' = the model the engine picks. */
         public string $kimiModel = '',
+        /** Ceiling on the bounded resume-retry of a diagnosed `code`/`unknown` failure (`CODER_MAX_RETRIES`). */
+        public int $maxRetries = 3,
     ) {
         if ($runTimeout < 1 || $leaseSeconds < 1 || $checkTimeout < 1) {
             throw new \InvalidArgumentException('Coder timeouts and leases must be positive.');
@@ -102,6 +107,7 @@ final readonly class Config
             kimiBin: trim((string) $env->get('KIMI_BIN', 'kimi')) ?: 'kimi',
             kimiHome: $kimiHome,
             kimiModel: trim((string) $env->get('KIMI_MODEL', '')),
+            maxRetries: max(1, (int) $env->get('CODER_MAX_RETRIES', '3')),
         );
     }
 
