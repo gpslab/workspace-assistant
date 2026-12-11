@@ -88,6 +88,7 @@ final class EngineRunnerFactory
             opencodeModel: $p->model,
             failedRunEvidenceDays: $p->failedRunEvidenceDays,
             memory: $p->memory,
+            disableWebTools: $p->disableWebTools,
         );
     }
 

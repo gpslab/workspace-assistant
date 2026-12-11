@@ -919,6 +919,7 @@ final class Worker
                 mode: SystemPrompt::MODE_ARCH,
                 stateDir: $this->config->stateDir,
                 withAgents: false,
+                disableWebTools: true,
                 homeDir: '',
                 model: $this->config->opencodeModel,
             ),

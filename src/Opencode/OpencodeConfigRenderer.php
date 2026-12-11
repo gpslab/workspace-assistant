@@ -37,6 +37,9 @@ final class OpencodeConfigRenderer
      * @param string              $pluginDir        directory of the bot's plugin (`opencode-plugin/`), listed
      *                                              in `plugins` of every run: gated (a `pm` or `review` mode
      *                                              run, which covers the epic runs) or not (`arch`, `/compact`)
+     * @param bool                $disableWebTools  render `websearch: false` and a top-level `webfetch` deny
+     *                                              into `explicit.json` (the coder works offline; the assistant
+     *                                              keeps web search)
      */
     public function __construct(
         private readonly string $systemPrompt,
@@ -47,6 +50,7 @@ final class OpencodeConfigRenderer
         private readonly bool $hasClaudeMd,
         private readonly bool $hasAgentsMd,
         private readonly string $pluginDir,
+        private readonly bool $disableWebTools = false,
     ) {
     }
 
@@ -140,7 +144,18 @@ final class OpencodeConfigRenderer
         // OpenCode has no command hooks, so every run lists the plugin: it starts the same PHP hooks as
         // Claude Code (no logic in JS), running the secret guard on every run and the PM gate and the
         // review commit hook of a run with a gate kind.
-        return $this->json(['agents' => (object) $agents, 'plugins' => [$this->pluginDir]]);
+        $data = ['agents' => (object) $agents, 'plugins' => [$this->pluginDir]];
+        if ($this->disableWebTools) {
+            // The coder works from local code and test output, never the web. `websearch: false` removes
+            // the search tool so the model cannot trigger OpenCode's interactive "select a provider"
+            // prompt (which a headless --standalone run cancels as a run-level error), and the top-level
+            // deny removes `webfetch`. The deny is config-first: it beats OpenCode's built-in
+            // {action:"webfetch",resource:"*",effect:"allow"} default (see permission-denied-explicit-config.ndjson).
+            $data['websearch'] = false;
+            $data['permissions'] = [['action' => 'webfetch', 'resource' => '*', 'effect' => 'deny']];
+        }
+
+        return $this->json($data);
     }
 
     private function agentMarkdown(OpencodeAgent $agent): string
