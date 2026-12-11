@@ -16,6 +16,18 @@ final readonly class DiffGuard
         '.github/workflows/*', '.env', '.env.*', '*.pem', '*.key', '*credentials*',
     ];
 
+    /**
+     * Committed env templates the coder may legitimately update: they are tracked in git, hold no
+     * secrets and are exempt from the `.env.*` protection above, which exists to stop a secret env
+     * file (`.env.local`, `.env.production`, …) from being committed. A real secret placed inside
+     * one of these templates is still caught by the patch secret scan below.
+     *
+     * @var list<string>
+     */
+    private const array ENV_TEMPLATES = [
+        '.env.dist',
+    ];
+
     /** @param list<string> $protectedPaths */
     public function __construct(private array $protectedPaths = [])
     {
@@ -42,6 +54,9 @@ final readonly class DiffGuard
         $raw = $this->git($worktree, $environment, ['diff', '--name-only', '--no-renames', '-z', $baseHead, $expectedHead], false);
         $paths = array_values(array_filter(explode("\0", $raw), static fn (string $path): bool => $path !== ''));
         foreach ($paths as $path) {
+            if (in_array($path, self::ENV_TEMPLATES, true)) {
+                continue;
+            }
             foreach ([...self::ALWAYS_PROTECTED, ...$this->protectedPaths] as $pattern) {
                 if (fnmatch($pattern, $path)) {
                     throw new PublicationRefused("Coder publication rejected: protected path '{$path}' changed.", PublicationRefused::PROTECTED_PATH);
