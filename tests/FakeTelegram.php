@@ -17,7 +17,7 @@ final class FakeTelegram extends TelegramClient
     /** @var list<array{chat: int, text: string, markup: array<string, mixed>|null, thread: int, id: int, silent: bool}> */
     public array $sent = [];
 
-    /** @var list<array{chat: int, thread: int, name: string}> */
+    /** @var list<array{chat: int, thread: int, name: string, markup: array<string, mixed>|null}> */
     public array $files = [];
 
     /** Called by sendFile before it returns, e.g. to look at the original file while the copy is sent. */
@@ -150,7 +150,10 @@ final class FakeTelegram extends TelegramClient
         $this->answers[] = $text;
     }
 
-    public function sendFile(int $chatId, string $path, string $caption, string $mimeType, int $threadId = 0, ?string $filename = null): void
+    /**
+     * @param array<string, mixed>|null $replyMarkup
+     */
+    public function sendFile(int $chatId, string $path, string $caption, string $mimeType, int $threadId = 0, ?string $filename = null, ?array $replyMarkup = null): void
     {
         if ($this->fileFails) {
             throw new TelegramApiException('sendDocument', 'Bad Request: boom');
@@ -159,7 +162,7 @@ final class FakeTelegram extends TelegramClient
             ($this->onSendFile)();
         }
         $this->fileContents[] = ['path' => $path, 'content' => (string) @file_get_contents($path)];
-        $this->files[] = ['chat' => $chatId, 'thread' => $threadId, 'name' => $filename ?? basename($path)];
+        $this->files[] = ['chat' => $chatId, 'thread' => $threadId, 'name' => $filename ?? basename($path), 'markup' => $replyMarkup];
     }
 
     public function getFilePath(string $fileId): string

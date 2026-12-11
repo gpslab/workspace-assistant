@@ -98,8 +98,33 @@ class TelegramClient
                 $params[$field] = $this->scanner()->mask($params[$field]);
             }
         }
+        // Button labels and callback_data are model output too (fork labels), so they go through the
+        // same outgoing mask; a token in a label must not reach Telegram unmasked.
+        if (isset($params['reply_markup']) && is_array($params['reply_markup'])) {
+            $params['reply_markup'] = $this->maskMarkup($params['reply_markup']);
+        }
 
         return $this->request($method, $params, $timeout);
+    }
+
+    /**
+     * Masks every string of an inline keyboard (button labels and callback_data), recursively.
+     *
+     * @param array<array-key, mixed> $markup
+     *
+     * @return array<array-key, mixed>
+     */
+    private function maskMarkup(array $markup): array
+    {
+        foreach ($markup as $key => $value) {
+            if (is_string($value)) {
+                $markup[$key] = $this->scanner()->mask($value);
+            } elseif (is_array($value)) {
+                $markup[$key] = $this->maskMarkup($value);
+            }
+        }
+
+        return $markup;
     }
 
     /**
@@ -239,13 +264,13 @@ class TelegramClient
         // of length. The $overflowCaption note applies only if the reply also
         // did not fit by length: a table by itself does not violate the chat limit.
         if ($this->markdown->hasTable($text)) {
-            $this->sendMarkdownFile($chatId, $text, ($tooLong ? $overflowCaption : null) ?? $this->locale->t('tg.table_caption'), $threadId);
+            $this->sendMarkdownFile($chatId, $text, ($tooLong ? $overflowCaption : null) ?? $this->locale->t('tg.table_caption'), $threadId, $replyMarkup);
 
             return 0;
         }
 
         if ($tooLong) {
-            $this->sendMarkdownFile($chatId, $text, $overflowCaption ?? $this->locale->t('tg.full_caption'), $threadId);
+            $this->sendMarkdownFile($chatId, $text, $overflowCaption ?? $this->locale->t('tg.full_caption'), $threadId, $replyMarkup);
 
             return 0;
         }
@@ -283,7 +308,10 @@ class TelegramClient
         return (int) ($this->call('sendMessage', $params)['message_id'] ?? 0);
     }
 
-    public function sendMarkdownFile(int $chatId, string $content, ?string $caption = null, int $threadId = 0): void
+    /**
+     * @param array<string, mixed>|null $replyMarkup
+     */
+    public function sendMarkdownFile(int $chatId, string $content, ?string $caption = null, int $threadId = 0, ?array $replyMarkup = null): void
     {
         $caption ??= $this->locale->t('tg.full_caption');
         $tmp = tempnam(sys_get_temp_dir(), 'tg_') ?: sys_get_temp_dir().'/tg_'.uniqid('', true);
@@ -292,7 +320,7 @@ class TelegramClient
         file_put_contents($file, $this->scanner()->mask($content));
 
         try {
-            $this->sendFile($chatId, $file, $caption, 'text/markdown', $threadId, 'response.md');
+            $this->sendFile($chatId, $file, $caption, 'text/markdown', $threadId, 'response.md', $replyMarkup);
         } finally {
             @unlink($file);
         }
@@ -307,8 +335,10 @@ class TelegramClient
      * $filename is the name under which the recipient sees the file; defaults
      * to basename($path) (for temp files with a random on-disk name it must be
      * given explicitly, see sendMarkdownFile).
+     *
+     * @param array<string, mixed>|null $replyMarkup
      */
-    public function sendFile(int $chatId, string $path, string $caption, string $mimeType, int $threadId = 0, ?string $filename = null): void
+    public function sendFile(int $chatId, string $path, string $caption, string $mimeType, int $threadId = 0, ?string $filename = null, ?array $replyMarkup = null): void
     {
         $isImage = self::isImageMimeType($mimeType);
         $method = $isImage ? 'sendPhoto' : 'sendDocument';
@@ -321,6 +351,9 @@ class TelegramClient
         ];
         if ($threadId > 0) {
             $params['message_thread_id'] = $threadId;
+        }
+        if ($replyMarkup !== null) {
+            $params['reply_markup'] = $replyMarkup;
         }
         $this->call($method, $params, self::UPLOAD_TIMEOUT);
     }

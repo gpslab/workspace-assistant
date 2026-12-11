@@ -16,7 +16,7 @@ use GpsLab\WorkspaceAssistant\TelegramClient;
 final readonly class ForkHandler implements Handler
 {
     /**
-     * @param \Closure(int, int, int, string): void $enqueue enqueues the tapped label: (chatId, threadId, userId, text)
+     * @param \Closure(int, int, int, int, string): void $enqueue enqueues the tapped label: (chatId, threadId, messageId, userId, text)
      */
     public function __construct(
         private TelegramClient $tg,
@@ -38,10 +38,12 @@ final readonly class ForkHandler implements Handler
             return;
         }
 
-        // The synthetic message_id (<= 0) is not deduplicated by the queue, so a repeat tap would
-        // enqueue a second run: remove the keyboard before answering, then enqueue the label.
-        $this->tg->editMessageReplyMarkup($chatId, (int) ($message['message_id'] ?? 0), Keyboards::remove()->markup);
+        $messageId = (int) ($message['message_id'] ?? 0);
+        // Remove the keyboard before answering so a repeat tap cannot trigger a second run; the
+        // enqueue below additionally keys the item by this message_id, so two taps that land in the
+        // same getUpdates batch (before the edit takes effect) still dedupe in the queue.
+        $this->tg->editMessageReplyMarkup($chatId, $messageId, Keyboards::remove()->markup);
         $this->tg->answerCallback($callbackId);
-        ($this->enqueue)($chatId, $parsed['thread_id'], $userId, $parsed['label']);
+        ($this->enqueue)($chatId, $parsed['thread_id'], $messageId, $userId, $parsed['label']);
     }
 }

@@ -34,14 +34,18 @@ final class RunResult implements DecisionHost
         $text = $claude->text !== '' ? $claude->text : $this->t('result.empty');
 
         // A PM reply that needs the author to pick one option ends with a `fork` block (see
-        // role_pm.md.dist). Parse it before warnings/links are glued on, strip it from the visible
-        // text and render its labels as inline buttons. Zero blocks, or more than one, → no keyboard.
+        // role_pm.md.dist). Only PM parses it: an arch/review reply that quotes a ```fork block
+        // (a doc excerpt, an explanation of this feature) must keep it as text, not turn it into
+        // live buttons. Parse before warnings/links are glued on, strip the block and render its
+        // labels as inline buttons. Zero blocks, or more than one, → no keyboard.
         $replyMarkup = null;
-        $fork = Fork::parseBlock($text);
-        if ($fork !== null) {
-            $text = $fork['text'] !== '' ? $fork['text'] : $this->t('result.empty');
-            $keyboard = Keyboards::fork($threadId, $fork['labels']);
-            $replyMarkup = $keyboard->isEmpty() ? null : $keyboard->markup;
+        if ($mode === SystemPrompt::MODE_PM) {
+            $fork = Fork::parseBlock($text);
+            if ($fork !== null) {
+                $text = $fork['text'] !== '' ? $fork['text'] : $this->t('result.empty');
+                $keyboard = Keyboards::fork($threadId, $fork['labels']);
+                $replyMarkup = $keyboard->isEmpty() ? null : $keyboard->markup;
+            }
         }
 
         foreach ($promptWarnings as $warning) {

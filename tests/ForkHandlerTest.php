@@ -21,17 +21,17 @@ final class ForkHandlerTest extends TestCase
         self::assertFalse($handler->supports('mode:pm:0'));
     }
 
-    public function testTapEnqueuesLabelAndPassesUserId(): void
+    public function testTapEnqueuesLabelAndPassesMessageAndUserIds(): void
     {
         $tg = new FakeTelegram();
         $enqueued = [];
-        $handler = new ForkHandler($tg, function (int $chatId, int $threadId, int $userId, string $text) use (&$enqueued): void {
-            $enqueued[] = [$chatId, $threadId, $userId, $text];
+        $handler = new ForkHandler($tg, function (int $chatId, int $threadId, int $messageId, int $userId, string $text) use (&$enqueued): void {
+            $enqueued[] = [$chatId, $threadId, $messageId, $userId, $text];
         });
 
         $handler->handle('cb1', 42, 100, ['message_id' => 555], 'fork:7:A');
 
-        self::assertSame([[100, 7, 42, 'A']], $enqueued);
+        self::assertSame([[100, 7, 555, 42, 'A']], $enqueued);
         self::assertSame([['chat' => 100, 'message_id' => 555, 'markup' => Keyboards::remove()->markup]], $tg->markupEdits);
         self::assertSame([''], $tg->answers);
     }
@@ -39,7 +39,7 @@ final class ForkHandlerTest extends TestCase
     public function testLabelWithColonsRoundTrips(): void
     {
         $enqueued = [];
-        $handler = new ForkHandler(new FakeTelegram(), function (int $chatId, int $threadId, int $userId, string $text) use (&$enqueued): void {
+        $handler = new ForkHandler(new FakeTelegram(), function (int $chatId, int $threadId, int $messageId, int $userId, string $text) use (&$enqueued): void {
             $enqueued[] = $text;
         });
 
@@ -52,7 +52,7 @@ final class ForkHandlerTest extends TestCase
     {
         $tg = new FakeTelegram();
         $enqueued = [];
-        $handler = new ForkHandler($tg, function (int $chatId, int $threadId, int $userId, string $text) use (&$enqueued): void {
+        $handler = new ForkHandler($tg, function (int $chatId, int $threadId, int $messageId, int $userId, string $text) use (&$enqueued): void {
             $enqueued[] = $text;
         });
 

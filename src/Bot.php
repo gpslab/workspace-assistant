@@ -152,15 +152,15 @@ final class Bot implements LoopControl
         $this->dirtyTree = new DirtyTreeDecision($config, $db, $tg, $git, $this->delivery, $this->locale, $this->queueTexts, $this->runResult, $this->secretBlocker);
         // The fork handler enqueues the tapped label through a closure bound to enqueueMessage: the
         // queue scheduler is created after this list, so the handler cannot hold it directly. The
-        // synthetic message_id 0 is not deduplicated by the queue (a repeat tap is stopped by the
-        // keyboard removal in ForkHandler instead).
+        // item is keyed by the fork message's own message_id, so two taps of the same button in one
+        // batch dedupe in the queue (queueHasMessage) even before the keyboard is removed.
         $this->callbackHandlers = [
             new ModeHandler($this->modeAndLang),
             new ModelHandler($this->modelSwitcher),
             new LangHandler($this->modeAndLang),
             new EpicHandler($this->epicChat),
-            new ForkHandler($tg, function (int $chatId, int $threadId, int $userId, string $text): void {
-                $this->enqueueMessage($chatId, $threadId, 0, [['message_id' => 0, 'text' => $text, 'files' => []]], $userId);
+            new ForkHandler($tg, function (int $chatId, int $threadId, int $messageId, int $userId, string $text): void {
+                $this->enqueueMessage($chatId, $threadId, $messageId, [['message_id' => $messageId, 'text' => $text, 'files' => []]], $userId);
             }),
             $this->dirtyTree,
         ];
