@@ -194,6 +194,11 @@ final class ProcessSupervisor
                 $status['error'] = $answer->isError ? ($answer->errorText ?? $answer->text) : null;
                 $status['progress'] = $runner->getProgressLines();
                 $status['diagnostics_path'] = $runner->diagnosticsPath();
+                // The engine's structured limit signals, kept for the failure classifier; without them a
+                // clean engine failure degrades to an unclassified `errorText`-only terminal stop.
+                $status['limit_class'] = $answer->limitClass;
+                $status['error_class'] = $answer->errorClass;
+                $status['error_text'] = $answer->errorText;
             }
             self::writeStatus($statusPath, $status);
         } catch (\Throwable $e) {

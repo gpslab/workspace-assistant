@@ -14,6 +14,7 @@ use GpsLab\WorkspaceAssistant\Coder\Review\ReviewController;
 use GpsLab\WorkspaceAssistant\Env;
 use GpsLab\WorkspaceAssistant\Log;
 use GpsLab\WorkspaceAssistant\SecretScanner;
+use GpsLab\WorkspaceAssistant\TelegramClient;
 
 /**
  * Bounded standalone controller pass, driven by the Bot loop.
@@ -77,6 +78,7 @@ final class ControllerDriver
         private readonly CiController $ci,
         private readonly ReviewController $review,
         private readonly LabelReconciler $labels,
+        private readonly ?NotificationDispatcher $notifications = null,
         ?\Closure $clock = null,
     ) {
         $this->clock = $clock ?? time(...);
@@ -87,7 +89,7 @@ final class ControllerDriver
      * configuration/startup-validation failure disables the pass. A failure is logged as an
      * operator-visible warning and never stops the rest of the Bot.
      */
-    public static function fromEnv(Env $env, string $repository, string $stateDirectory, string $coderStateDirectory, string $worktreeDirectory): ?self
+    public static function fromEnv(Env $env, string $repository, string $stateDirectory, string $coderStateDirectory, string $worktreeDirectory, ?TelegramClient $telegram = null, int $chatId = 0): ?self
     {
         $routing = Routing::fromEnv($env);
         if ($routing->coderRepositories() === []) {
@@ -104,6 +106,9 @@ final class ControllerDriver
 
             return null;
         }
+        $notifications = $telegram !== null && $chatId > 0
+            ? new NotificationDispatcher($store, $telegram, $chatId)
+            : null;
 
         return new self(
             $store,
@@ -114,6 +119,7 @@ final class ControllerDriver
             $controllers['ci'],
             $controllers['review'],
             $controllers['labels'],
+            $notifications,
         );
     }
 
@@ -169,6 +175,22 @@ final class ControllerDriver
                 $this->labels->reconcile($job);
             } catch (\Throwable $e) {
                 Log::line("warning: coder label reconciliation job {$job['id']} failed: ".$e->getMessage());
+            }
+        }
+        // Durable Telegram notifications: the worker records requests, never sends. This lease-free pass
+        // sends each unsent request and marks it sent only after success, so a failed send retries on the
+        // next pass and a re-run never duplicates a sent request.
+        if ($this->notifications !== null) {
+            foreach ($this->notifications->unsent() as $notification) {
+                if ($processed >= $this->config->maxJobs || ($this->clock)() >= $deadline) {
+                    break;
+                }
+                ++$processed;
+                try {
+                    $this->notifications->dispatch($notification);
+                } catch (\Throwable $e) {
+                    Log::line("warning: coder notification {$notification['id']} failed: ".$e->getMessage());
+                }
             }
         }
 

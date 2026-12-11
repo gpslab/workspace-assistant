@@ -1,0 +1,100 @@
+<?php
+
+declare(strict_types=1);
+
+namespace GpsLab\WorkspaceAssistant\Coder;
+
+use GpsLab\WorkspaceAssistant\Config as BotConfig;
+
+/**
+ * The rule layer: maps a classified {@see Failure} to a {@see FailureAction} without ever invoking an
+ * LLM. The `quota`/`window`/`long_limit`/`rate`/`environmental` classes are all handled by fixed rules
+ * (terminal, park or self-heal); only `code`/`unknown` fall through to `DIAGNOSE`.
+ *
+ * The tunables are constructor parameters so a test can lower a ceiling (the "after N consecutive
+ * rate" threshold) without waiting for the production defaults.
+ */
+final class FailureHandler
+{
+    public const int RATE_NOTIFY_AFTER = 3;
+    public const int RATE_COOLDOWN_SEC = 300;
+    public const int WINDOW_RETRY_SEC = 1800;
+    public const int WINDOW_FALLBACK_SEC = 3600;
+
+    public function __construct(
+        private readonly int $rateNotifyAfter = self::RATE_NOTIFY_AFTER,
+        private readonly int $rateCooldownSeconds = self::RATE_COOLDOWN_SEC,
+        private readonly int $windowRetrySeconds = self::WINDOW_RETRY_SEC,
+        private readonly int $windowFallbackSeconds = self::WINDOW_FALLBACK_SEC,
+    ) {
+    }
+
+    /**
+     * @param array<string, mixed> $state the persisted failure state (`diagnostics.failure`)
+     */
+    public function action(Failure $failure, string $engine, ?int $now = null, array $state = []): FailureAction
+    {
+        $now ??= time();
+
+        return match ($failure->class) {
+            Failure::QUOTA => new FailureAction(
+                FailureAction::TERMINAL,
+                reason: 'budget_exhausted',
+                notifyKind: Failure::QUOTA,
+            ),
+            Failure::LONG_LIMIT => new FailureAction(
+                FailureAction::TERMINAL,
+                reason: 'long_term_limit',
+                notifyKind: Failure::LONG_LIMIT,
+            ),
+            Failure::WINDOW => $this->windowAction($failure, $engine, $now, $state),
+            Failure::RATE => $this->rateAction($failure, $now, $state),
+            Failure::ENVIRONMENTAL => new FailureAction(FailureAction::SELF_HEAL),
+            default => new FailureAction(FailureAction::DIAGNOSE),
+        };
+    }
+
+    /**
+     * @param array<string, mixed> $state
+     */
+    private function windowAction(Failure $failure, string $engine, int $now, array $state): FailureAction
+    {
+        if ($engine === BotConfig::DEFAULT_ENGINE_FINGERPRINT) {
+            // Claude: the error text carries the reset moment; park until it (fallback pause otherwise).
+            return new FailureAction(
+                FailureAction::PARK,
+                parkUntil: $failure->resetTimestamp ?? $now + $this->windowFallbackSeconds,
+            );
+        }
+
+        // Kimi: no reset timestamp. Park for the retry interval, repeating until the rolling window
+        // elapses (windowSec from the first-seen error).
+        $windowSeconds = $failure->windowSeconds ?? Failure::WINDOW_SEC_DEFAULT;
+        $firstSeen = (int) ($state['window_first_seen_at'] ?? $now);
+        if ($now - $firstSeen >= $windowSeconds) {
+            $firstSeen = $now;
+        }
+
+        return new FailureAction(
+            FailureAction::PARK,
+            parkUntil: $now + $this->windowRetrySeconds,
+            state: ['window_first_seen_at' => $firstSeen, 'window_seconds' => $windowSeconds],
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $state
+     */
+    private function rateAction(Failure $failure, int $now, array $state): FailureAction
+    {
+        $count = (int) ($state['rate_count'] ?? 0) + 1;
+        $parkUntil = $now + ($failure->retryAfterSeconds ?? $this->rateCooldownSeconds);
+
+        return new FailureAction(
+            FailureAction::PARK,
+            parkUntil: $parkUntil,
+            notifyKind: $count >= $this->rateNotifyAfter ? Failure::RATE : null,
+            state: ['rate_count' => $count],
+        );
+    }
+}

@@ -228,6 +228,19 @@ final class Store
         11 => <<<'SQL'
             ALTER TABLE coder_jobs ADD COLUMN do_it_label_resolved_at INTEGER;
             SQL,
+        12 => <<<'SQL'
+            ALTER TABLE coder_jobs ADD COLUMN retry_after INTEGER;
+            CREATE TABLE IF NOT EXISTS coder_notifications (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id     INTEGER NOT NULL REFERENCES coder_jobs(id) ON DELETE CASCADE,
+                kind       TEXT NOT NULL CHECK (kind IN ('quota', 'long_limit', 'rate', 'environmental')),
+                text       TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                sent_at    INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS coder_notifications_unsent ON coder_notifications(sent_at, id);
+            CREATE UNIQUE INDEX IF NOT EXISTS coder_notifications_one_per_job_kind ON coder_notifications(job_id, kind);
+            SQL,
     ];
 
     private ?\PDO $pdo = null;
@@ -428,10 +441,12 @@ final class Store
             if ($worker === null) {
                 return null;
             }
-            $jobId = $this->query(
-                $pdo,
-                "SELECT id FROM coder_jobs WHERE state = 'queued' AND cancellation_requested = 0 ORDER BY id LIMIT 1"
-            )->fetchColumn();
+            $select = $pdo->prepare(
+                "SELECT id FROM coder_jobs WHERE state = 'queued' AND cancellation_requested = 0
+                   AND (retry_after IS NULL OR retry_after <= :now) ORDER BY id LIMIT 1"
+            );
+            $select->execute(['now' => $now]);
+            $jobId = $select->fetchColumn();
             if ($jobId === false) {
                 return null;
             }
@@ -444,7 +459,7 @@ final class Store
                    SET state = 'starting', worker_id = :worker, lease_token = :token,
                        lease_generation = lease_generation + 1, leased_at = :now,
                        heartbeat_at = :now, lease_expires_at = :expires, updated_at = :now,
-                       completed_at = NULL
+                       completed_at = NULL, retry_after = NULL
                  WHERE id = :job AND state = 'queued' AND worker_id IS NULL AND cancellation_requested = 0
                 SQL
             );
@@ -614,6 +629,38 @@ final class Store
 
         return $stmt->execute(['now' => $now, 'expires' => $now + $leaseSeconds, 'job' => $jobId, 'worker' => $workerId, 'token' => $leaseToken])
             && $stmt->rowCount() === 1;
+    }
+
+    /**
+     * Park a running (or starting) job back on the queue until `$parkUntil`, releasing the worker
+     * slot. Unlike `releaseLease()` it works from the engine-run `running` state and records the
+     * moment the job may next be assigned (`retry_after`), which `assign()` honours. A parked job
+     * never counts against the retry ceiling: the wait is a limit cooldown, not a fix attempt.
+     */
+    public function park(int $jobId, int $workerId, string $leaseToken, int $parkUntil, ?int $now = null): bool
+    {
+        $now ??= time();
+
+        return $this->transaction(function (\PDO $pdo) use ($jobId, $workerId, $leaseToken, $parkUntil, $now): bool {
+            $stmt = $pdo->prepare(
+                <<<'SQL'
+                UPDATE coder_jobs
+                   SET state = 'queued', worker_id = NULL, lease_token = NULL,
+                       leased_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL,
+                       retry_after = :park, updated_at = :now
+                 WHERE id = :job AND worker_id = :worker AND lease_token = :token
+                   AND state IN ('starting', 'running') AND lease_expires_at > :now AND cancellation_requested = 0
+                SQL
+            );
+            $stmt->execute(['park' => $parkUntil, 'now' => $now, 'job' => $jobId, 'worker' => $workerId, 'token' => $leaseToken]);
+            if ($stmt->rowCount() !== 1) {
+                return false;
+            }
+            $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE id = :worker AND active_job_id = :job')
+                ->execute(['now' => $now, 'worker' => $workerId, 'job' => $jobId]);
+
+            return true;
+        });
     }
 
     /** Return a freshly assigned job to the queue when its local run lock is temporarily busy. */
@@ -1369,6 +1416,53 @@ final class Store
     }
 
     /**
+     * Record a durable Telegram notification request, idempotently per (job, kind). The worker only
+     * records the request; the controller sends it and marks it sent after success.
+     */
+    public function recordNotification(int $jobId, string $kind, string $text, ?int $now = null): int
+    {
+        if (!in_array($kind, ['quota', 'long_limit', 'rate', 'environmental'], true)) {
+            throw new \InvalidArgumentException("Unknown coder notification kind '{$kind}'.");
+        }
+        $now ??= time();
+        $this->connection()->prepare(
+            'INSERT OR IGNORE INTO coder_notifications (job_id, kind, text, created_at) VALUES (:job, :kind, :text, :now)'
+        )->execute(['job' => $jobId, 'kind' => $kind, 'text' => $text, 'now' => $now]);
+        $stmt = $this->connection()->prepare('SELECT id FROM coder_notifications WHERE job_id = :job AND kind = :kind');
+        $stmt->execute(['job' => $jobId, 'kind' => $kind]);
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    /** @return list<array{id:int, job_id:int, kind:string, text:string, created_at:int, sent_at:?int}> */
+    public function unsentNotifications(): array
+    {
+        $rows = $this->query($this->connection(), 'SELECT * FROM coder_notifications WHERE sent_at IS NULL ORDER BY id')->fetchAll();
+        $notifications = [];
+        foreach ($rows as $row) {
+            $notifications[] = [
+                'id' => (int) $row['id'],
+                'job_id' => (int) $row['job_id'],
+                'kind' => (string) $row['kind'],
+                'text' => (string) $row['text'],
+                'created_at' => (int) $row['created_at'],
+                'sent_at' => $row['sent_at'] === null ? null : (int) $row['sent_at'],
+            ];
+        }
+
+        return $notifications;
+    }
+
+    /** Mark a notification sent only once; a repeated mark is a no-op. */
+    public function markNotificationSent(int $id, ?int $now = null): bool
+    {
+        $stmt = $this->connection()->prepare('UPDATE coder_notifications SET sent_at = :now WHERE id = :id AND sent_at IS NULL');
+        $stmt->execute(['now' => $now ?? time(), 'id' => $id]);
+
+        return $stmt->rowCount() === 1;
+    }
+
+    /**
      * Read a job only while the exact controller lease, head and publication state are still valid.
      * Terminal cleanup may observe a cancellation request; ordinary publication may not.
      *
@@ -2047,7 +2141,7 @@ final class Store
      */
     private static function jobRow(array $row): array
     {
-        foreach (['id', 'issue_number', 'pull_request_number', 'worker_id', 'controller_worker_id', 'leased_at', 'heartbeat_at', 'lease_expires_at', 'controller_lease_expires_at', 'cancellation_requested_at', 'cancelled_at', 'completed_at', 'cursor_closed_at', 'cleanup_scheduled_at', 'cleanup_completed_at', 'do_it_label_resolved_at'] as $key) {
+        foreach (['id', 'issue_number', 'pull_request_number', 'worker_id', 'controller_worker_id', 'leased_at', 'heartbeat_at', 'lease_expires_at', 'controller_lease_expires_at', 'cancellation_requested_at', 'cancelled_at', 'completed_at', 'cursor_closed_at', 'cleanup_scheduled_at', 'cleanup_completed_at', 'do_it_label_resolved_at', 'retry_after'] as $key) {
             $row[$key] = $row[$key] === null ? null : (int) $row[$key];
         }
         foreach (['lease_generation', 'retry_count', 'dispute_count', 'created_at', 'updated_at', 'fix_run_base_generation'] as $key) {
