@@ -54,7 +54,7 @@ final class PromptFilesTest extends TestCase
         'prompt_arch_dir' => 'f0418868048d57fb94128286aa81abdd13de9eb83db3e84398d87d502b6a5aa5',
         'prompt_review' => '2da2e8ce2a55352509b2da4da3dbc2543e69d8939ab95e4c4dcd03ab0c5acbde',
         'prompt_review_dir' => 'cfdd44a2913ad8cbd47b15858208a63c48abf9a19283a48f36d6718a8689f64c',
-        'prompt_pm' => '1b2058e33a61a35221f255e8a6774df23e0f8671a4c3442613c4e12ce2c21c36',
+        'prompt_pm' => '08e545d2c17c68f4bcd0317519659d7ffcdce856b44bf706cb80b93b275e4c4b',
         'prompt_pm_dir' => 'f833469e528c736dee939a8f094e5eee8c0b2612c4018919e3ea26144af0aaa4',
         'lang_en' => '041abac3c59dfa51c46afb98e6bf7c8d54c2b012b9f836d79e4057d15da4f65c',
         'compact_summarize' => 'bd3113eb06a70e558bed972cf8d3da85edafa6aaafc9ad57756f8acd3575e327',
