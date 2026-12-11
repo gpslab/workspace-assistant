@@ -18,9 +18,10 @@ final readonly class DiffGuard
 
     /**
      * Committed env templates the coder may legitimately update: they are tracked in git, hold no
-     * secrets and are exempt from the `.env.*` protection above, which exists to stop a secret env
-     * file (`.env.local`, `.env.production`, …) from being committed. A real secret placed inside
-     * one of these templates is still caught by the patch secret scan below.
+     * secrets and are exempt only from the built-in `.env.*` protection above, which exists to stop
+     * a secret env file (`.env.local`, `.env.production`, …) from being committed. An operator's
+     * `CODER_PROTECTED_PATHS` globs still apply to these templates unchanged, and a token-shaped or
+     * known secret placed inside one of them is still caught by the patch secret scan below.
      *
      * @var list<string>
      */
@@ -54,10 +55,13 @@ final readonly class DiffGuard
         $raw = $this->git($worktree, $environment, ['diff', '--name-only', '--no-renames', '-z', $baseHead, $expectedHead], false);
         $paths = array_values(array_filter(explode("\0", $raw), static fn (string $path): bool => $path !== ''));
         foreach ($paths as $path) {
-            if (in_array($path, self::ENV_TEMPLATES, true)) {
-                continue;
+            $isEnvTemplate = in_array($path, self::ENV_TEMPLATES, true);
+            foreach (self::ALWAYS_PROTECTED as $pattern) {
+                if (!$isEnvTemplate && fnmatch($pattern, $path)) {
+                    throw new PublicationRefused("Coder publication rejected: protected path '{$path}' changed.", PublicationRefused::PROTECTED_PATH);
+                }
             }
-            foreach ([...self::ALWAYS_PROTECTED, ...$this->protectedPaths] as $pattern) {
+            foreach ($this->protectedPaths as $pattern) {
                 if (fnmatch($pattern, $path)) {
                     throw new PublicationRefused("Coder publication rejected: protected path '{$path}' changed.", PublicationRefused::PROTECTED_PATH);
                 }

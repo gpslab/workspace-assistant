@@ -142,6 +142,34 @@ final class DiffGuardTest extends TestCase
         }
     }
 
+    public function testOperatorProtectedPathStillAppliesToEnvDist(): void
+    {
+        file_put_contents($this->worktree.'/.env.dist', "CODER_FOO=1\n");
+        $this->git($this->worktree, ['add', '-A']);
+        $this->git($this->worktree, ['commit', '-q', '-m', 'Add env.dist template']);
+
+        try {
+            (new DiffGuard(['.env.dist']))->validate($this->worktree, $this->base, $this->git($this->worktree, ['rev-parse', 'HEAD']));
+            self::fail('An operator-protected .env.dist must still reject publication.');
+        } catch (PublicationRefused $e) {
+            self::assertSame(PublicationRefused::PROTECTED_PATH, $e->reason);
+        }
+    }
+
+    public function testTokenShapedSecretInEnvDistIsStillRefused(): void
+    {
+        file_put_contents($this->worktree.'/.env.dist', 'ghp_'.str_repeat('A', 36)."\n");
+        $this->git($this->worktree, ['add', '-A']);
+        $this->git($this->worktree, ['commit', '-q', '-m', 'Add token to env.dist']);
+
+        try {
+            (new DiffGuard())->validate($this->worktree, $this->base, $this->git($this->worktree, ['rev-parse', 'HEAD']));
+            self::fail('A token-shaped secret in .env.dist must reject publication.');
+        } catch (PublicationRefused $e) {
+            self::assertSame(PublicationRefused::SECRET, $e->reason);
+        }
+    }
+
     /**
      * Detect at runtime whether this git invokes the external `core.fsmonitor` hook for the trigger the
      * fsmonitor tests use (`git status --porcelain`, the same command the diff guard runs). Whether the
