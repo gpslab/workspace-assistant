@@ -761,6 +761,83 @@ final class WorkerTest extends TestCase
         self::assertStringContainsString('retry ceiling', $notifications[0]['text']);
     }
 
+    public function testFullCheckFailureIsRetriedAndNeverPublished(): void
+    {
+        // A PHP change whose full `stan` gate fails (the targeted cs:check still passes, so the engine
+        // completes and the failure is the blocking full check).
+        $this->writeComposerScriptsMap([
+            'cs:check' => '@php -r "exit(0);"',
+            'stan' => '@php -r "exit(1);"',
+            'test' => '@php -r "exit(0);"',
+        ]);
+        $this->git($this->repository, ['add', 'composer.json']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Failing stan gate']);
+        $id = $this->enqueue();
+        $diagnosis = $this->retryableDiagnosis('type error');
+
+        $first = $this->worker(mode: 'php', diagnosis: $diagnosis)->runNext();
+
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::RETRIED, $first->status, (string) ($first->details['error'] ?? ''));
+        self::assertNull($first->publicationRequest(), 'A full-check failure must not publish.');
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertArrayNotHasKey('engine_complete', $job['diagnostics'], 'The retry must not skip the engine.');
+        self::assertArrayNotHasKey('checks', $job['diagnostics'], 'The retry must not skip the checks.');
+        self::assertArrayNotHasKey('local_commit', $job['diagnostics'], 'The failed attempt must not leave a commit marker.');
+
+        // The retry re-runs the engine and the full checks, and still fails → plateau, never published.
+        $second = $this->worker(mode: 'php', diagnosis: $diagnosis)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::FAILED, $second->status, (string) ($second->details['error'] ?? ''));
+        self::assertNull($second->publicationRequest(), 'The retry must not publish while the full checks still fail.');
+        $sessions = file($this->logDir.'/sessions.log', FILE_IGNORE_NEW_LINES) ?: [];
+        self::assertCount(2, $sessions, 'The retry re-runs the engine instead of skipping it.');
+        self::assertSame('plateau', $this->store->job($id)['diagnostics']['failure']['reason'] ?? null);
+    }
+
+    public function testRetryPromptCarriesTheDiagnosisReasonAndFixHint(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = $this->retryableDiagnosis('a missing import');
+
+        $first = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::RETRIED, $first->status);
+
+        $second = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::FAILED, $second->status, (string) ($second->details['error'] ?? ''));
+
+        $sessions = file($this->logDir.'/sessions.log', FILE_IGNORE_NEW_LINES) ?: [];
+        self::assertCount(2, $sessions, 'The retry re-runs the engine.');
+        $resumed = json_decode($sessions[1], true, 512, JSON_THROW_ON_ERROR);
+        self::assertStringContainsString('a missing import', $resumed['prompt'], 'The resumed prompt carries the failure reason.');
+        self::assertStringContainsString('add the import', $resumed['prompt'], 'The resumed prompt carries the fix hint.');
+    }
+
+    public function testDiagnosisRunsInAScratchDirectoryNotTheJobWorktree(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = function (string $worktree): AgentRunner {
+            file_put_contents($this->logDir.'/diagnosis-worktree.txt', $worktree);
+
+            return new RecordingDiagnosisRunner(
+                $this->logDir,
+                new RunAnswer(false, "Reason: a missing import\nVerdict: retryable\nFix: add the import\n", null),
+            );
+        };
+
+        $result = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::RETRIED, $result->status, (string) ($result->details['error'] ?? ''));
+        $worktree = (string) file_get_contents($this->logDir.'/diagnosis-worktree.txt');
+        self::assertNotSame($this->worktreeDir.'/job-'.$id, $worktree, 'The diagnosis must not run in the job worktree.');
+        self::assertStringEndsWith('diagnosis/scratch', $worktree, 'The diagnosis runs in an isolated scratch directory.');
+    }
+
     public function testExistingSessionIsPassedToResumedEngine(): void
     {
         $id = $this->store->enqueue(

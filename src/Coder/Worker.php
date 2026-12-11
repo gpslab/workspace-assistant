@@ -512,7 +512,7 @@ final class Worker
         $jobId = $job['id'];
         $now = ($this->clock)();
 
-        $diagnosis = $this->runDiagnosis($job, $lease, $errorText, $diagnostics, $path, $runId);
+        $diagnosis = $this->runDiagnosis($job, $lease, $errorText, $diagnostics, $runId);
 
         // A cancellation (or lease loss) during the diagnosis is never a failure to diagnose.
         if (($diagnosis['phase'] ?? null) === 'cancelled') {
@@ -582,7 +582,7 @@ final class Worker
         }
 
         // Retryable: compare normalized signatures (never the class) against the previous attempt.
-        $signature = FailureSignature::compute($errorText, $parsed->reason);
+        $signature = FailureSignature::compute($errorText, $failure->class);
         $previous = $this->store->lastAttempt($jobId);
         $retriesDone = $this->store->attemptCount($jobId);
         $attemptNumber = $retriesDone + 1;
@@ -591,6 +591,10 @@ final class Worker
         $diagnostics['failure']['diagnosis'] += ['signature' => $signature, 'attempt' => $attemptNumber];
 
         if ($decision->kind === FailureRetryDecision::RETRY) {
+            // Clear the completion markers so the retry really re-runs the engine and every gate (it
+            // never publishes code that failed a blocking check), and carry the diagnosis reason + fix
+            // hint into the resumed prompt so the retry is guided.
+            $diagnostics = $this->resetForDiagnosisRetry($diagnostics, $parsed->reason, $parsed->fixHint);
             if ($this->store->retryFailure(
                 $jobId, $this->workerId, $lease['lease_token'], $attemptNumber, $signature, $failure->class, $parsed->reason, $diagnostics, $now, $sessionId,
             )) {
@@ -619,21 +623,29 @@ final class Worker
      * Run the single-shot diagnosis engine call. It uses a fresh, one-shot session (never the job
      * session and never a transcript replay) and returns the supervisor status array.
      *
+     * The prompt carries untrusted failure text, so the diagnosis runs in an empty scratch directory
+     * (never the job worktree): a prompt-injected tool call cannot change the files or commits the
+     * retry would then resume over, and `reconcile()` never has to undo it.
+     *
      * @param array<string, mixed>                                                                         $job
      * @param array{job_id:int,worker_id:int,lease_token:string,lease_generation:int,lease_expires_at:int} $lease
      * @param array<string, mixed>                                                                         $diagnostics
      *
      * @return array<string, mixed>
      */
-    private function runDiagnosis(array $job, array $lease, string $errorText, array $diagnostics, string $path, string $runId): array
+    private function runDiagnosis(array $job, array $lease, string $errorText, array $diagnostics, string $runId): array
     {
         $jobId = $job['id'];
         $directory = $this->config->stateDir.'/coder-runs/'.$runId.'-diagnosis';
+        $scratch = $directory.'/scratch';
+        if (!is_dir($scratch) && !mkdir($scratch, 0700, true) && !is_dir($scratch)) {
+            throw new \RuntimeException('Unable to create the diagnosis scratch directory.');
+        }
         $prompt = FailureDiagnosis::prompt($errorText, $diagnostics);
         $nextHeartbeat = 0.0;
 
         return $this->supervisor->run(
-            fn (): AgentRunner => ($this->diagnosisRunnerFactory)($path),
+            fn (): AgentRunner => ($this->diagnosisRunnerFactory)($scratch),
             $prompt,
             null,
             $runId.'-diagnosis',
@@ -646,6 +658,38 @@ final class Worker
             },
             fn () => $this->releaseInheritedJobLock(),
         );
+    }
+
+    /**
+     * Clear the completion markers of the failed attempt so a diagnosis-guided retry really re-runs the
+     * engine, the targeted and full checks and the local commit — it never publishes code that failed a
+     * blocking gate. The original prompt is captured once (so repeated retries append only the latest
+     * diagnosis), and the resumed prompt carries the failure reason and fix hint.
+     *
+     * @param array<string, mixed> $diagnostics
+     *
+     * @return array<string, mixed>
+     */
+    private function resetForDiagnosisRetry(array $diagnostics, string $reason, string $fixHint): array
+    {
+        // Capture the original prompt once, so repeated retries append only the latest diagnosis
+        // instead of stacking the whole failure history into the prompt.
+        $basePrompt = array_key_exists('retry_base_prompt', $diagnostics) && is_string($diagnostics['retry_base_prompt'])
+            ? $diagnostics['retry_base_prompt']
+            : (is_string($diagnostics['prompt'] ?? null) ? (string) $diagnostics['prompt'] : '');
+        $diagnostics['retry_base_prompt'] = $basePrompt;
+        $diagnostics['prompt'] = FailureDiagnosis::retryPrompt($basePrompt, $reason, $fixHint);
+
+        unset(
+            $diagnostics['engine_complete'],
+            $diagnostics['local_commit'],
+            $diagnostics['local_result'],
+            $diagnostics['process_groups'],
+            $diagnostics['checks'],
+            $diagnostics['phase'],
+        );
+
+        return $diagnostics;
     }
 
     /**

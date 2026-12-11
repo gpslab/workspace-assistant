@@ -8,10 +8,11 @@ namespace GpsLab\WorkspaceAssistant\Coder;
  * Normalizes the signature of a `code`/`unknown` failure for the plateau rule.
  *
  * The signature is deliberately NOT the 6-class taxonomy: two attempts that share a class but fail a
- * different check (or produce a different diagnosis) have different signatures and keep retrying. A
- * local check failure contributes the failing check name plus its exit code (for example
- * `composer stan exit 1`); every other failure contributes the normalized one-line LLM diagnosis, or
- * the normalized error text when no diagnosis line is available.
+ * different check (or carry a different error) have different signatures and keep retrying. It is also
+ * deliberately deterministic — a local check failure contributes the failing check name plus its exit
+ * code (for example `composer stan exit 1`), and every other failure contributes the failure class
+ * plus the first line of the error text. It never uses the LLM's one-line diagnosis: two diagnosis
+ * calls on the same failure almost never repeat the same wording, which would defeat the plateau.
  */
 final class FailureSignature
 {
@@ -36,18 +37,30 @@ final class FailureSignature
     }
 
     /** The normalized signature of one failure attempt. */
-    public static function compute(string $errorText, ?string $diagnosisReason): string
+    public static function compute(string $errorText, ?string $failureClass): string
     {
         $local = self::localCheck($errorText);
         if ($local !== null) {
             return $local;
         }
 
-        $reason = self::normalize((string) $diagnosisReason);
-        if ($reason !== '') {
-            return $reason;
+        $class = self::normalize((string) $failureClass);
+        $firstLine = self::firstLine($errorText);
+        if ($class !== '' && $firstLine !== '') {
+            return $class.' '.$firstLine;
+        }
+        if ($firstLine !== '') {
+            return $firstLine;
         }
 
-        return self::normalize($errorText);
+        return $class;
+    }
+
+    /** The first line of the error text, normalized (deterministic, unlike the LLM's paraphrase). */
+    private static function firstLine(string $errorText): string
+    {
+        $lines = explode("\n", $errorText);
+
+        return self::normalize($lines[0]);
     }
 }

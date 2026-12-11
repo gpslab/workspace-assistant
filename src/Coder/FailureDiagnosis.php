@@ -28,6 +28,23 @@ final class FailureDiagnosis
             ."Run diagnostics (JSON):\n{$json}\n";
     }
 
+    /**
+     * The prompt of a resumed run: the original goal plus the previous attempt's reason and fix hint,
+     * so the retry is guided by the diagnosis instead of blindly repeating the same failure.
+     */
+    public static function retryPrompt(string $prompt, string $reason, string $fixHint): string
+    {
+        $context = 'Your previous attempt failed. Fix the failure and re-run every check before finishing.';
+        if ($reason !== '') {
+            $context .= "\nFailure reason: {$reason}";
+        }
+        if ($fixHint !== '') {
+            $context .= "\nSuggested fix: {$fixHint}";
+        }
+
+        return trim($prompt)."\n\n".$context;
+    }
+
     /** @return Diagnosis|null null when the answer is not a parseable diagnosis (fail closed). */
     public static function parse(string $answer): ?Diagnosis
     {

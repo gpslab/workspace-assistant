@@ -21,6 +21,24 @@ final class FailureDiagnosisTest extends TestCase
         self::assertStringContainsString('"phase":"engine"', $prompt);
     }
 
+    public function testRetryPromptCarriesTheReasonAndFixHint(): void
+    {
+        $prompt = FailureDiagnosis::retryPrompt('Implement the fixture', 'a missing import', 'add the import');
+
+        self::assertStringStartsWith('Implement the fixture', $prompt);
+        self::assertStringContainsString('a missing import', $prompt);
+        self::assertStringContainsString('add the import', $prompt);
+    }
+
+    public function testRetryPromptOmitsEmptyReasonAndFixHint(): void
+    {
+        $prompt = FailureDiagnosis::retryPrompt('Implement the fixture', '', '');
+
+        self::assertStringStartsWith('Implement the fixture', $prompt);
+        self::assertStringNotContainsString('Failure reason:', $prompt);
+        self::assertStringNotContainsString('Suggested fix:', $prompt);
+    }
+
     public function testParseReadsReasonVerdictAndFix(): void
     {
         $diagnosis = FailureDiagnosis::parse("Reason: a missing import\nVerdict: retryable\nFix: add the import\n");
