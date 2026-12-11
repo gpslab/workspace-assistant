@@ -187,6 +187,22 @@ exit logs a warning, but it does not fail the job. The classification is keyed o
 `composer test` stays blocking. The full CI run on the published PR is the authoritative test gate, and
 a red CI already drives a fix run via `CiController` (`regression`).
 
+## Coder engine and web tools
+
+The standalone coder picks its engine from `CODER_ENGINE`, else `ENGINE` in the coder env file, else
+claude (see `Coder\Config`). When it runs `ENGINE=opencode`, the coder run disables the two built-in
+web tools — `websearch` and `webfetch` — so a headless `--standalone` run can never trigger OpenCode's
+interactive "select a web search provider" prompt (which a `--standalone` run cancels as a run-level
+`error` and lands the job in `failed` despite the work being done) and never fetches from the web: the
+coder works from local code and test output. `disableWebTools` is set only on the opencode params the
+coder builds (`Coder\Worker::runner()`), so this is **opencode-only** — the assistant's (bot) chat path
+keeps `websearch`/`webfetch`, and a Kimi or Claude coder run is unaffected (their web-search tools are
+not disabled). The flag is threaded `EngineRunnerParams` → `EngineRunnerFactory` → `OpencodeRunner` →
+`OpencodeConfigRenderer`, and only touches `explicit.json`: it adds `websearch: false` plus a top-level
+`permissions` deny `{"action":"webfetch","resource":"*","effect":"deny"}`; `opencode.json` still renders
+only `instructions`. The deny is config-first and wins over OpenCode's built-in
+`webfetch: *` allow (evidenced by `tests/fixtures/opencode/run/permission-denied-explicit-config.ndjson`).
+
 ## Controller-only GitHub publication
 
 `Coder\Publication\PublicationController` is the only standalone coder GitHub write path. The worker
