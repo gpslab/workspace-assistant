@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Tests\Coder;
 
+use GpsLab\WorkspaceAssistant\AgentRunner;
 use GpsLab\WorkspaceAssistant\ClaudeRunner;
 use GpsLab\WorkspaceAssistant\Coder\CheckContract;
 use GpsLab\WorkspaceAssistant\Coder\CheckRunner;
@@ -29,6 +30,7 @@ use GpsLab\WorkspaceAssistant\Coder\Worktree;
 use GpsLab\WorkspaceAssistant\GitHooks;
 use GpsLab\WorkspaceAssistant\KimiRunner;
 use GpsLab\WorkspaceAssistant\OpencodeRunner;
+use GpsLab\WorkspaceAssistant\RunAnswer;
 use GpsLab\WorkspaceAssistant\Tests\Coder\Publication\FakeGithubTransport;
 use GpsLab\WorkspaceAssistant\Tests\StderrCaptureFilter;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -588,6 +590,175 @@ final class WorkerTest extends TestCase
         self::assertNotNull($job);
         self::assertSame(Store::FAILED, $job['state'], 'A timeout after a rate park must fail, not re-park.');
         self::assertNotSame('rate', $job['diagnostics']['failure']['class'] ?? null, 'The stale rate class must be cleared.');
+    }
+
+    public function testCodeFailureIsDiagnosedAndRequeued(): void
+    {
+        $id = $this->enqueue();
+
+        $result = $this->worker(mode: 'code', diagnosis: $this->retryableDiagnosis())->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::RETRIED, $result->status, (string) ($result->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::QUEUED, $job['state'], 'A diagnosed code failure is requeued, not failed.');
+        self::assertSame('coder-session-1', $job['session_id'] ?? null, 'The retry keeps the session.');
+        self::assertNull($job['retry_after'], 'A retry is not a rate-limit cooldown.');
+        self::assertSame(1, $this->store->attemptCount($id));
+        self::assertSame('a missing import', $this->store->lastAttempt($id)['reason'] ?? null);
+        // Positive control: the diagnosis pass really ran (removing it would leave the job terminal).
+        self::assertFileExists($this->logDir.'/diagnosis-prompts.log');
+        self::assertSame([], $this->store->unsentNotifications(), 'A retry never notifies.');
+    }
+
+    public function testDiagnosisLimitReclassifiesAndNeverFallsThroughToACodeRetry(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = fn (string $worktree): AgentRunner => new RecordingDiagnosisRunner(
+            $this->logDir,
+            new RunAnswer(true, 'Engine finished.', null, limitClass: 'quota', errorText: 'You exceeded your current quota.'),
+        );
+
+        $result = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state'], 'A diagnosis limit fails closed, never a code retry.');
+        self::assertSame('quota', $job['diagnostics']['failure']['class'] ?? null, 'The diagnosis limit is re-classified as quota.');
+        self::assertSame(0, $this->store->attemptCount($id), 'No attempt is recorded for a diagnosis limit.');
+    }
+
+    public function testDiagnosisNotRetryableStopsAndNotifies(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = fn (string $worktree): AgentRunner => new RecordingDiagnosisRunner(
+            $this->logDir,
+            new RunAnswer(false, "Reason: cannot be fixed\nVerdict: not_retryable\nFix: none\n", null),
+        );
+
+        $result = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status);
+        self::assertSame(Store::FAILED, $this->store->job($id)['state'] ?? null);
+        $notifications = $this->store->unsentNotifications();
+        self::assertCount(1, $notifications);
+        self::assertSame('code', $notifications[0]['kind']);
+        self::assertStringContainsString('cannot be fixed', $notifications[0]['text']);
+    }
+
+    public function testRetryContinuesTheSameSessionAndWorktreeWithoutTranscriptReplay(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = $this->retryableDiagnosis();
+
+        $first = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::RETRIED, $first->status, (string) ($first->details['error'] ?? ''));
+        self::assertSame('coder-session-1', $this->store->job($id)['session_id'] ?? null);
+
+        // The retry resumes the same session and worktree; a second identical failure stops (plateau).
+        $second = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::FAILED, $second->status, (string) ($second->details['error'] ?? ''));
+        self::assertSame('coder-session-1', $this->store->job($id)['session_id'] ?? null, 'The retry keeps the same session.');
+
+        // The main engine ran exactly twice: first with a null session, then resuming the same session.
+        $sessions = file($this->logDir.'/sessions.log', FILE_IGNORE_NEW_LINES) ?: [];
+        self::assertCount(2, $sessions, 'No transcript replay and no extra engine start.');
+        $resumed = json_decode($sessions[1], true, 512, JSON_THROW_ON_ERROR);
+        self::assertSame('coder-session-1', $resumed['session_id'], 'The retry resumes the existing session, never a new one.');
+
+        // The diagnosis itself is a fresh single-shot call, never the job session.
+        $diagnoses = file($this->logDir.'/diagnosis-prompts.log', FILE_IGNORE_NEW_LINES) ?: [];
+        self::assertCount(2, $diagnoses);
+        foreach ($diagnoses as $line) {
+            $entry = json_decode($line, true, 512, JSON_THROW_ON_ERROR);
+            self::assertNull($entry['session_id'], 'The diagnosis uses a fresh one-shot session, never the job session.');
+        }
+    }
+
+    public function testPlateauStopsAfterTheSameSignatureTwiceWithBothReasons(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = $this->retryableDiagnosis('a missing import');
+
+        $first = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::RETRIED, $first->status);
+
+        $second = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::FAILED, $second->status, (string) ($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state'], 'The same signature twice in a row stops.');
+        self::assertSame('plateau', $job['diagnostics']['failure']['reason'] ?? null);
+        self::assertSame(2, $this->store->attemptCount($id));
+
+        $notifications = $this->store->unsentNotifications();
+        self::assertCount(1, $notifications);
+        self::assertSame('code', $notifications[0]['kind']);
+        self::assertStringContainsString('a missing import', $notifications[0]['text'], 'The plateau message carries the reason.');
+        self::assertStringContainsString('retry with context', $notifications[0]['text'], 'The plateau message carries the retry-was-attempted sentence.');
+    }
+
+    public function testDifferentSignatureKeepsRetryingInsteadOfStoppingByClass(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = $this->retryableDiagnosis('a missing import');
+
+        file_put_contents($this->logDir.'/code-error.txt', 'Local check failed: composer stan (exit 1).');
+        $first = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::RETRIED, $first->status, (string) ($first->details['error'] ?? ''));
+        self::assertSame('composer stan exit 1', $this->store->lastAttempt($id)['signature'] ?? null);
+
+        // The same class (code) with a different failing check must keep retrying, never stop by class.
+        file_put_contents($this->logDir.'/code-error.txt', 'Local check failed: composer cs:check (exit 1).');
+        $second = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::RETRIED, $second->status, 'A different signature keeps retrying: '.($second->details['error'] ?? ''));
+        self::assertSame(2, $this->store->attemptCount($id));
+        self::assertSame('composer cs:check exit 1', $this->store->lastAttempt($id)['signature'] ?? null);
+    }
+
+    public function testRetryCeilingStopsAfterMaxRetries(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = $this->retryableDiagnosis('a missing import');
+
+        // Different signatures each time, so no plateau; the ceiling stops after 3 retries.
+        $errors = [
+            'Local check failed: composer stan (exit 1).',
+            'Local check failed: composer cs:check (exit 1).',
+            'Local check failed: composer test (exit 1).',
+            'Local check failed: composer lint (exit 1).',
+        ];
+        foreach ($errors as $index => $error) {
+            file_put_contents($this->logDir.'/code-error.txt', $error);
+            $result = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+            self::assertNotNull($result);
+            if ($index < 3) {
+                self::assertSame(LocalResult::RETRIED, $result->status, 'Attempt '.($index + 1).' must retry.');
+            } else {
+                self::assertSame(LocalResult::FAILED, $result->status, 'The ceiling must stop the retries.');
+            }
+        }
+
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state']);
+        self::assertSame('ceiling', $job['diagnostics']['failure']['reason'] ?? null);
+        self::assertSame(4, $this->store->attemptCount($id));
+
+        $notifications = $this->store->unsentNotifications();
+        self::assertCount(1, $notifications);
+        self::assertSame('code', $notifications[0]['kind']);
+        self::assertStringContainsString('retry ceiling', $notifications[0]['text']);
     }
 
     public function testExistingSessionIsPassedToResumedEngine(): void
@@ -1923,6 +2094,15 @@ final class WorkerTest extends TestCase
         return $this->store->enqueue('example/repo', 'fixture', issueNumber: 1, diagnostics: ['prompt' => 'Implement the fixture']);
     }
 
+    /** @return \Closure(string):AgentRunner */
+    private function retryableDiagnosis(string $reason = 'a missing import'): \Closure
+    {
+        return fn (string $worktree): AgentRunner => new RecordingDiagnosisRunner(
+            $this->logDir,
+            new RunAnswer(false, "Reason: {$reason}\nVerdict: retryable\nFix: add the import\n", null),
+        );
+    }
+
     private function enqueueIssue(): int
     {
         $this->transport->issues['example/repo#7'] = [
@@ -2068,13 +2248,19 @@ final class WorkerTest extends TestCase
         self::assertCount($before, $this->transport->writes(), 'No GitHub write may happen before rejection.');
     }
 
-    private function worker(?Store $store = null, string $mode = 'write', int $leaseSeconds = 300, ?string $worktreeDir = null, ?\Closure $clock = null): Worker
+    private function worker(?Store $store = null, string $mode = 'write', int $leaseSeconds = 300, ?string $worktreeDir = null, ?\Closure $clock = null, ?\Closure $diagnosis = null): Worker
     {
+        $diagnosis ??= fn (string $worktree): AgentRunner => new RecordingDiagnosisRunner(
+            $this->logDir,
+            new RunAnswer(false, "Reason: not fixable by retrying\nVerdict: not_retryable\nFix: none\n", null),
+        );
+
         return new Worker(
             $this->config($leaseSeconds, $worktreeDir),
             $store ?? $this->store,
             fn (string $worktree): FakeCoderRunner => new FakeCoderRunner($worktree, $this->stateDir, $this->logDir, $mode),
             clock: $clock,
+            diagnosisRunnerFactory: $diagnosis,
         );
     }
 
