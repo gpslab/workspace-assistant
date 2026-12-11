@@ -98,7 +98,7 @@
     "claude.recovered_unusable": "Claude terminó sin un resultado final; la respuesta no se puede usar aquí.",
     "claude.recovered_note": "⚠️ Claude terminó sin un resultado final; este es el último mensaje y puede estar incompleto.",
     "command.cancel": "Detener y vaciar la cola",
-    "command.coder-status": "Estado del coder",
+    "command.coder_status": "Estado del coder",
     "command.compact": "Compactar la sesión",
     "command.epic": "Épica: inicio, pausa, estado",
     "command.help": "Ayuda",

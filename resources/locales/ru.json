@@ -98,7 +98,7 @@
     "claude.recovered_unusable": "Claude завершился без итогового результата; ответ здесь использовать нельзя.",
     "claude.recovered_note": "⚠️ Claude завершился без итогового результата; это последнее сообщение, оно может быть неполным.",
     "command.cancel": "Остановить и очистить очередь",
-    "command.coder-status": "Статус кодера",
+    "command.coder_status": "Статус кодера",
     "command.compact": "Сжать сессию",
     "command.epic": "Эпик: старт, пауза, статус",
     "command.help": "Справка",

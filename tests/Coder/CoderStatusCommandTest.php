@@ -117,7 +117,7 @@ final class CoderStatusCommandTest extends TestCase
         $command = new CoderStatusCommand($dir, new FakeTelegram());
 
         self::assertDirectoryDoesNotExist($dir);
-        self::assertSame('coder-status', $command->name());
+        self::assertSame('coder_status', $command->name());
     }
 
     public function testCoderStatusIsGatedByTheAllowlist(): void
@@ -133,7 +133,7 @@ final class CoderStatusCommandTest extends TestCase
             'message_id' => 1,
             'chat' => ['id' => 100],
             'from' => ['id' => 999],
-            'text' => '/coder-status',
+            'text' => '/coder_status',
         ]]);
 
         self::assertSame(['Access denied.'], array_column($tg->sent, 'text'));
@@ -152,7 +152,7 @@ final class CoderStatusCommandTest extends TestCase
             'message_id' => 1,
             'chat' => ['id' => 100],
             'from' => ['id' => 555],
-            'text' => '/coder-status',
+            'text' => '/coder_status',
         ]]);
 
         self::assertCount(1, $tg->sent);

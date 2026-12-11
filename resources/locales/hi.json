@@ -98,7 +98,7 @@
     "claude.recovered_unusable": "Claude बिना अंतिम परिणाम के समाप्त हुआ; यहाँ उत्तर का उपयोग नहीं हो सकता।",
     "claude.recovered_note": "⚠️ Claude बिना अंतिम परिणाम के समाप्त हुआ; यह आख़िरी संदेश है और अधूरा हो सकता है।",
     "command.cancel": "रोकें और कतार साफ़ करें",
-    "command.coder-status": "कोडर की स्थिति",
+    "command.coder_status": "कोडर की स्थिति",
     "command.compact": "सत्र को संक्षिप्त करें",
     "command.epic": "एपिक: शुरू, रोकें, स्थिति",
     "command.help": "सहायता",

@@ -98,7 +98,7 @@
     "claude.recovered_unusable": "Claude завершився без підсумкового результату; відповідь тут використати не можна.",
     "claude.recovered_note": "⚠️ Claude завершився без підсумкового результату; це останнє повідомлення, воно може бути неповним.",
     "command.cancel": "Зупинити й очистити чергу",
-    "command.coder-status": "Статус кодера",
+    "command.coder_status": "Статус кодера",
     "command.compact": "Стиснути сесію",
     "command.epic": "Епік: старт, пауза, статус",
     "command.help": "Довідка",

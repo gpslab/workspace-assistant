@@ -98,7 +98,7 @@
     "claude.recovered_unusable": "Claude finished without a final result; the answer cannot be used here.",
     "claude.recovered_note": "⚠️ Claude finished without a final result; this is the last message and may be incomplete.",
     "command.cancel": "Stop and clear the queue",
-    "command.coder-status": "Coder status",
+    "command.coder_status": "Coder status",
     "command.compact": "Compact the session",
     "command.epic": "Epic: start, pause, status",
     "command.help": "Help",

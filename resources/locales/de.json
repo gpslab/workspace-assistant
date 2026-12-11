@@ -98,7 +98,7 @@
     "claude.recovered_unusable": "Claude wurde ohne Endergebnis beendet; die Antwort ist hier nicht verwendbar.",
     "claude.recovered_note": "⚠️ Claude wurde ohne Endergebnis beendet; dies ist die letzte Nachricht und kann unvollständig sein.",
     "command.cancel": "Stoppen und Warteschlange leeren",
-    "command.coder-status": "Coder-Status",
+    "command.coder_status": "Coder-Status",
     "command.compact": "Sitzung komprimieren",
     "command.epic": "Epic: Start, Pause, Status",
     "command.help": "Hilfe",
