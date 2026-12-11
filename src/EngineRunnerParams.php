@@ -43,6 +43,8 @@ final readonly class EngineRunnerParams
         public Locale $locale = new Locale(),
         public string $stateDir = '',
         public bool $withAgents = true,
+        /** Disable the engine's built-in web tools (websearch/webfetch) for this run; coder-only. */
+        public bool $disableWebTools = false,
         public string $homeDir = '',
         public bool $updateOnResume = false,
         public ?string $savedPromptHash = null,

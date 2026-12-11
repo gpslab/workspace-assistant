@@ -187,6 +187,24 @@ exit logs a warning, but it does not fail the job. The classification is keyed o
 `composer test` stays blocking. The full CI run on the published PR is the authoritative test gate, and
 a red CI already drives a fix run via `CiController` (`regression`).
 
+## Coder engine and web tools
+
+The standalone coder picks its engine from `CODER_ENGINE`, else `ENGINE` in the coder env file, else
+claude (see `Coder\Config`). When it runs `ENGINE=opencode`, the coder run disables the two built-in
+web tools — `websearch` and `webfetch` — so a headless `--standalone` run can never trigger OpenCode's
+interactive "select a web search provider" prompt (which a `--standalone` run cancels as a run-level
+`error` and lands the job in `failed` despite the work being done) and so the model cannot call
+`webfetch`/`fetch` directly. `disableWebTools` is set only on the opencode params the coder builds
+(`Coder\Worker::runner()`), so this is **opencode-only** — the assistant's (bot) chat path keeps
+`websearch`/`webfetch`, and a Kimi or Claude coder run is unaffected (their web-search tools are not
+disabled). The flag is threaded `EngineRunnerParams` → `EngineRunnerFactory` → `OpencodeRunner` →
+`OpencodeConfigRenderer`, and only touches `explicit.json`: it adds `websearch: false` plus a top-level
+`permissions` deny `{"action":"webfetch","resource":"*","effect":"deny"}`; `opencode.json` still renders
+only `instructions`. Both keys are accepted by OpenCode 2.3.0, and the deny turns a `webfetch`/`fetch`
+attempt into a tool-level `Permission denied: webfetch` that does not drop the run (verified in
+`tests/fixtures/opencode/run/web-tools-disabled.ndjson`, see internals.md "OpenCode (verified facts)").
+The `shell` tool stays available, so this disables the web *tools*, not all outbound network access.
+
 ## Controller-only GitHub publication
 
 `Coder\Publication\PublicationController` is the only standalone coder GitHub write path. The worker

@@ -744,6 +744,23 @@ final class WorkerTest extends TestCase
         self::assertFalse((new \ReflectionProperty(KimiRunner::class, 'withAgents'))->getValue($kimi));
     }
 
+    /**
+     * The coder disables the built-in web tools on the opencode run: the opencode runner gets
+     * `disableWebTools: true`. This is the positive control for the coder-side wiring — dropping
+     * `disableWebTools: true` from `Worker::runner()` fails it. The flag is opencode-only by
+     * construction (ClaudeRunner/KimiRunner have no such parameter), and the bot's RunnerFactory leaves
+     * it at its default (see `RunnerFactoryTest::testRunnerFactoryLeavesDisableWebToolsAtItsDefault`).
+     */
+    public function testRunnerDisablesWebToolsForTheOpencodeCoderRun(): void
+    {
+        $opencode = (new \ReflectionMethod(Worker::class, 'runner'))->invoke(
+            new Worker($this->config(engine: 'opencode'), $this->store),
+            $this->repository,
+        );
+        self::assertInstanceOf(OpencodeRunner::class, $opencode);
+        self::assertTrue((new \ReflectionProperty(OpencodeRunner::class, 'disableWebTools'))->getValue($opencode));
+    }
+
     public function testSecretGuardBlocksTheLocalCommit(): void
     {
         $id = $this->enqueue();

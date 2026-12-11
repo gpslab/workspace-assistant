@@ -107,16 +107,19 @@ final class OpencodeRunner implements AgentRunner
     private ?TurnRecord $turnRecord = null;
 
     /**
-     * @param string[]              $extraArgs     extra argv passed as flags before the prompt (`OPENCODE_EXTRA_ARGS`)
-     * @param int                   $timeout       overall ceiling for a run (sec); 0 disables it
-     * @param int                   $stallTimeout  if the process emits no byte for longer than this (sec)
-     *                                             it is considered hung and killed; 0 disables it
-     * @param array<string, string> $extraEnv      extra process environment variables on top of the bot's
-     * @param string                $stateDir      where the run files and the per-run config directory go;
-     *                                             empty puts them into a temporary directory
-     * @param bool                  $withAgents    render the built-in sub-agents (not for /compact)
-     * @param string                $homeDir       home of the user the bot runs as, for `~/.claude/agents`
-     * @param string                $opencodeModel `provider/model` passed as `--model`; '' passes none
+     * @param string[]              $extraArgs       extra argv passed as flags before the prompt (`OPENCODE_EXTRA_ARGS`)
+     * @param int                   $timeout         overall ceiling for a run (sec); 0 disables it
+     * @param int                   $stallTimeout    if the process emits no byte for longer than this (sec)
+     *                                               it is considered hung and killed; 0 disables it
+     * @param array<string, string> $extraEnv        extra process environment variables on top of the bot's
+     * @param string                $stateDir        where the run files and the per-run config directory go;
+     *                                               empty puts them into a temporary directory
+     * @param bool                  $withAgents      render the built-in sub-agents (not for /compact)
+     * @param string                $homeDir         home of the user the bot runs as, for `~/.claude/agents`
+     * @param string                $opencodeModel   `provider/model` passed as `--model`; '' passes none
+     * @param bool                  $disableWebTools render `websearch: false` and a `webfetch` deny into
+     *                                               `explicit.json`; set for the coder only, so the assistant
+     *                                               keeps web search
      */
     public function __construct(
         private readonly string $opencodeBin,
@@ -141,6 +144,7 @@ final class OpencodeRunner implements AgentRunner
          * reads no user scope, so the memory comes from the bot. Null = the feature is off.
          */
         private readonly ?MemoryContext $memory = null,
+        private readonly bool $disableWebTools = false,
     ) {
     }
 
@@ -486,6 +490,7 @@ final class OpencodeRunner implements AgentRunner
             is_file($this->repoPath.'/CLAUDE.md'),
             is_file($this->repoPath.'/AGENTS.md'),
             $this->pluginDir(),
+            disableWebTools: $this->disableWebTools,
         );
 
         foreach ($renderer->render() as $relative => $content) {
