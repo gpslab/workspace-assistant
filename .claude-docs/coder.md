@@ -621,8 +621,23 @@ classes:
 - `environmental` (`.git/config: Permission denied`) → self-heal once by restoring the worker-owned
   worktree and re-installing dependencies; the shared `.git` is never chowned or chmodded. A failed
   self-heal is fail-closed: terminal plus a Telegram request.
-- `code`/`unknown` → an LLM diagnosis (a later task); for now they fall through to the ordinary
-  terminal failure.
+- `code`/`unknown` → a single-shot LLM diagnosis (`Coder\FailureDiagnosis`) over the persisted
+  `last_error` + `diagnostics`, producing a one-line reason, a `retryable`/`not_retryable` verdict and
+  a fix hint, then a bounded resume-retry (`Coder\FailureRetry`). A `not_retryable` verdict stops
+  immediately with a Telegram request; a `retryable` verdict compares the attempt's normalized
+  signature (`Coder\FailureSignature` — the failing check name + exit code, e.g. `composer stan exit 1`,
+  or the normalized one-line diagnosis, never the 6-class taxonomy) against the previous attempt's
+  durable signature. The same signature twice in a row is a plateau: terminal with a Telegram request
+  carrying both reasons (the second sentence states that a retry was attempted and failed for the same
+  reason). A different signature keeps retrying up to `CODER_MAX_RETRIES` (default 3), then terminal
+  with a Telegram request. A limit hit during the diagnosis itself is re-classified
+  (`quota`/`window`/`rate`) and handled by the rule layer — fail-closed, never a `code` retry. Each
+  attempt's signature, class, reason and attempt number are stored per job in `coder_job_attempts`, so
+  the comparison reads durable state and survives a process restart.
+
+The diagnosis-guided retry reuses the existing requeue path, never a transcript replay: the job returns
+to `queued` and the next run continues the same `session_id` and worktree, while the diagnosis itself
+runs in a fresh one-shot session.
 
 Parking releases the worker slot and records `retry_after`; the worker never increments `retry_count`
 for a park, so a limit wait is a cooldown, not a fix attempt.
