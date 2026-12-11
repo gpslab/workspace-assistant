@@ -30,6 +30,7 @@ final readonly class CiController
     private const string WAIT_ACTION = 'ci_wait';
     private const string RERUN_PREFIX = 'ci-rerun';
     private const string EVENT_REGRESSION = 'regression';
+    private const string CONFLICT_RESOLVE_PREFIX = 'ci-conflict-resolve';
 
     /** The coder token's `x-oauth-scopes` header carried the literal `workflow` scope. */
     public const string RERUN_CAN = 'can';
@@ -37,9 +38,6 @@ final readonly class CiController
     public const string RERUN_CANNOT = 'cannot';
     /** The `x-oauth-scopes` header was absent (fine-grained PAT) or the startup probe errored. */
     public const string RERUN_UNKNOWN = 'unknown';
-
-    /** Author-visible, idempotent comment posted on the pull request when it definitively conflicts. */
-    private const string MERGE_CONFLICT_MESSAGE = 'This pull request has a merge conflict with its base branch, so GitHub cannot run CI for it. The coder does not resolve merge conflicts itself. Merge the latest base branch into this branch, resolve the conflicts, and push the result; CI will then run on the new head.';
 
     /** Explicit outcome of a poll that confirmed current-head CI readiness (the review loop may run). */
     public const string READY = 'ci_ready';
@@ -424,31 +422,58 @@ final readonly class CiController
 
     /**
      * A definitively conflicted pull request: GitHub never creates check runs for its head, so the
-     * controller escalates to `awaiting_action` immediately (no pending wait) and posts an author-visible,
-     * idempotent comment on the pull request. The escalation is sticky, exactly like every other CI
-     * escalation, so the normal resolution is the author merging the base and pushing; `lifecycle->poll()`
-     * already reaches `merged`/`closed` from `awaiting_action`.
+     * controller requests a coder fix run of the "resolve merge conflict" kind instead of parking the
+     * job in `awaiting_action`. The job returns to `running`; the worker re-engages, merges the latest
+     * base (never rebase), resolves the conflicts by reading both sides and commits with an explicit
+     * `#<N>: resolve merge conflict with <base>` subject.
      *
-     * The comment is posted before the sticky transition: if the comment write or its gate throws (lease,
-     * diff validation, GitHub error, 403), the job is still `waiting_ci_review`, so the next poll
-     * re-enters this path, reconciles the already-posted marker (idempotent, no duplicate) and retries
-     * the transition. A comment-first order guarantees the author is notified exactly once.
+     * The attempt is counted per job (each attempt produces a new head) through a durable publication
+     * row, so a conflict the engine cannot resolve without dropping a side — or one still conflicted
+     * after the ceiling — falls back to `awaiting_action` with a clear message, like the rerun ceilings.
+     * The request is made before the attempt is recorded, so a rejected request (lease mismatch or
+     * cancellation) consumes nothing.
      *
      * @param array<string, mixed> $pr
      */
     private function mergeConflict(PublicationRequest $request, string $repository, string $head, string $base, array $pr): ?string
     {
-        $this->publication->respondToPullRequest($request, self::MERGE_CONFLICT_MESSAGE);
+        $attempts = $this->store->publicationCount($repository, self::CONFLICT_RESOLVE_PREFIX.":{$request->jobId}:");
+        if ($attempts >= $this->config->conflictResolveAttempts) {
+            $diagnostics = $this->mergeConflictDiagnostics($request, $head, $base, $pr);
+            $diagnostics['ci']['classification'] = 'merge_conflict_ceiling';
+            $diagnostics['ci']['attempts'] = $attempts;
+            if (!$this->store->transitionWaitingCi(
+                $request->jobId, Store::AWAITING_ACTION, $request->workerId, $this->controllerToken($request),
+                $diagnostics, 'Coder CI: merge_conflict_ceiling', ($this->clock)(),
+            )) {
+                return null;
+            }
+
+            return Store::AWAITING_ACTION;
+        }
 
         $diagnostics = $this->mergeConflictDiagnostics($request, $head, $base, $pr);
-        if (!$this->store->transitionWaitingCi(
-            $request->jobId, Store::AWAITING_ACTION, $request->workerId, $this->controllerToken($request),
-            $diagnostics, 'Coder CI: merge_conflict', ($this->clock)(),
+        $baseRef = is_string($pr['base']['ref'] ?? null) && $pr['base']['ref'] !== '' ? $pr['base']['ref'] : 'master';
+        if (!$this->store->requestFixRun(
+            $request->jobId,
+            $request->workerId,
+            $this->controllerToken($request),
+            $head,
+            ['kind' => 'merge_conflict', 'base_ref' => $baseRef, 'head' => $head, 'base' => $base],
+            $diagnostics,
+            'Coder CI: merge_conflict',
+            ($this->clock)(),
         )) {
             return null;
         }
+        // Record the attempt once per head (idempotent) so the per-job ceiling counts it.
+        $key = self::CONFLICT_RESOLVE_PREFIX.":{$request->jobId}:{$head}";
+        $record = $this->store->beginPublication($repository, $key, $request->jobId, 'conflict_resolve', ['head' => $head, 'base' => $base], ($this->clock)());
+        if ($record['state'] !== 'confirmed') {
+            $this->store->confirmPublication($repository, $key, ['head' => $head, 'base' => $base], ($this->clock)());
+        }
 
-        return Store::AWAITING_ACTION;
+        return Store::RUNNING;
     }
 
     /** @param list<Check> $pending */
@@ -516,6 +541,7 @@ final readonly class CiController
             'classification' => 'merge_conflict',
             'head' => $head,
             'base' => $base,
+            'base_ref' => is_string($pr['base']['ref'] ?? null) && $pr['base']['ref'] !== '' ? $pr['base']['ref'] : 'master',
             'mergeable' => $pr['mergeable'] ?? null,
             'mergeable_state' => $pr['mergeable_state'] ?? null,
             'at' => ($this->clock)(),

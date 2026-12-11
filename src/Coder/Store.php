@@ -849,6 +849,55 @@ final class Store
     }
 
     /**
+     * Escalate a running conflict-resolution fix run back to `awaiting_action` for a human decision —
+     * a conflict the engine cannot resolve without dropping a side, or a rebase. It releases the worker
+     * slot and establishes durable controller ownership exactly like a publication request does, so the
+     * controller can poll the already-open pull request toward `merged`/`closed` and worker recovery
+     * can never requeue the escalated job. The fresh controller token is never handed to the worker.
+     *
+     * @param array<string, mixed> $diagnostics
+     */
+    public function escalateFixRunToAwaitingAction(int $jobId, int $workerId, string $leaseToken, array $diagnostics, string $lastError, ?int $now = null): bool
+    {
+        $now ??= time();
+
+        return $this->transaction(function (\PDO $pdo) use ($jobId, $workerId, $leaseToken, $diagnostics, $lastError, $now): bool {
+            $controllerToken = bin2hex(random_bytes(16));
+            $controllerExpires = $now + 300;
+            $stmt = $pdo->prepare(
+                <<<'SQL'
+                UPDATE coder_jobs
+                   SET state = 'awaiting_action', diagnostics = :diagnostics, last_error = :error, updated_at = :now,
+                       controller_worker_id = :worker, controller_lease_token = :token, controller_lease_expires_at = :expires,
+                       worker_id = NULL, lease_token = NULL, leased_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL,
+                       fix_run_requested = 0, fix_run_head = NULL, fix_run_base_head = NULL, fix_run_base_generation = 0,
+                       fix_run_evidence = '{}'
+                 WHERE id = :job AND worker_id = :worker AND lease_token = :lease
+                   AND lease_expires_at > :now AND state IN ('starting', 'running')
+                   AND cancellation_requested = 0
+                SQL
+            );
+            $stmt->execute([
+                'diagnostics' => json_encode($diagnostics, JSON_THROW_ON_ERROR),
+                'error' => $lastError,
+                'now' => $now,
+                'worker' => $workerId,
+                'token' => $controllerToken,
+                'expires' => $controllerExpires,
+                'job' => $jobId,
+                'lease' => $leaseToken,
+            ]);
+            if ($stmt->rowCount() !== 1) {
+                return false;
+            }
+            $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE active_job_id = :job')
+                ->execute(['now' => $now, 'job' => $jobId]);
+
+            return true;
+        });
+    }
+
+    /**
      * The controller's own unguessable token and expiry, read directly from storage. The general
      * `job()`/`jobs()` read model never exposes this token, so the worker cannot see it.
      *

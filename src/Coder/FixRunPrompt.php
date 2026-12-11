@@ -15,6 +15,7 @@ final class FixRunPrompt
 {
     public const string KIND_CI = 'ci';
     public const string KIND_FINDING = 'finding';
+    public const string KIND_MERGE_CONFLICT = 'merge_conflict';
 
     /**
      * @param array<string, mixed> $job
@@ -28,6 +29,8 @@ final class FixRunPrompt
             $prompt = self::ciPrompt($job, $diagnostics);
         } elseif ($kind === self::KIND_FINDING) {
             $prompt = self::findingPrompt($store, $job, $evidence);
+        } elseif ($kind === self::KIND_MERGE_CONFLICT) {
+            $prompt = self::mergeConflictPrompt($job, $evidence);
         } else {
             throw new \RuntimeException('A fix run requires stored CI or finding evidence.');
         }
@@ -64,6 +67,39 @@ final class FixRunPrompt
             .'- head: '.$head."\n"
             .'- check: '.$name.' (conclusion '.$conclusion.')'."\n\n"
             .'Fix the implementation in this worktree, then invoke the targeted checks until every check passes. '
+            .'Do not run the full final check set yourself; the worker runs it once after this run finishes.';
+    }
+
+    /** @param array<string, mixed> $job
+     * @param array<string, mixed> $evidence */
+    private static function mergeConflictPrompt(array $job, array $evidence): string
+    {
+        $issue = (int) ($job['issue_number'] ?? 0);
+        if ($issue < 1) {
+            throw new \RuntimeException('A merge-conflict fix run requires the job issue number for its commit subject.');
+        }
+        $baseRef = is_string($evidence['base_ref'] ?? null) && $evidence['base_ref'] !== '' ? $evidence['base_ref'] : 'master';
+        $head = is_string($evidence['head'] ?? null) ? $evidence['head'] : (string) ($job['fix_run_head'] ?? '');
+
+        return 'A pull request for issue #'.$issue.' has a merge conflict with its base branch ('.$baseRef.'), so GitHub cannot run CI for its head.'
+            ."\n\n"
+            .'Resolve the merge conflict in this worktree and produce a merge commit.'
+            ."\n\n"
+            .'Evidence (stored, immutable):'."\n"
+            .'- base branch: '.$baseRef."\n"
+            .'- conflicted head: '.$head."\n\n"
+            .'Steps:'."\n"
+            .'1. Fetch the latest base branch from origin (`git fetch origin`). Never rebase, amend or filter-branch.'
+            ."\n"
+            .'2. Discover the conflicting files yourself with a dry-run merge (`git merge --no-commit origin/'.$baseRef.'` or `git merge-tree`); the controller does not precompute the file list.'
+            ."\n"
+            .'3. Merge the base into this branch (`git merge origin/'.$baseRef.'`), reading both this job\'s own change and the conflicting base change to resolve each conflict without dropping either side.'
+            ."\n"
+            .'4. Commit the merge with the explicit subject `#'.$issue.': resolve merge conflict with '.$baseRef.'` — never the default "Merge branch …" subject, which fails the commit-subject gate.'
+            ."\n\n"
+            .'Both the pre-merge head and the merged base must remain ancestors of the merge commit; a side may never be silently dropped.'
+            ."\n\n"
+            .'After the merge, invoke the targeted checks until every check passes. '
             .'Do not run the full final check set yourself; the worker runs it once after this run finishes.';
     }
 

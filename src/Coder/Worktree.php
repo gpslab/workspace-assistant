@@ -144,6 +144,42 @@ SHELL;
     }
 
     /**
+     * Verify a merge-conflict resolution after the engine merged the base: the current HEAD must be a
+     * plain merge commit (two parents) and both the pre-merge branch head and the merged base must
+     * remain ancestors of it, so a side can never be silently dropped. A rebase, squash or reset leaves
+     * no second parent, and a side that was dropped is not an ancestor. Semantic preservation is then
+     * verified by the full test suite — this guard only rejects a structurally dropped side.
+     *
+     * @param string $preMergeHead the branch head before the engine merged the base
+     * @param string $base         the base head the controller recorded for the conflict
+     *
+     * @return array{base_head:string, merge_commit:string} the merged base head (the new diff-scope base head) and the merge commit
+     */
+    public function verifyMergeConflictResolution(string $path, string $preMergeHead, string $base, ?\Closure $onTick = null): array
+    {
+        $merge = $this->git($path, ['rev-parse', 'HEAD'], $onTick);
+        $secondParent = Process::run(['git', 'rev-parse', 'HEAD^2'], $path, 30, $this->environment, $onTick);
+        if ($secondParent['exit'] !== 0) {
+            throw new \RuntimeException('The merge conflict was not resolved by a plain merge commit (no second parent); a rebase, squash or reset is not a resolution.');
+        }
+        $this->assertAncestor($path, $preMergeHead, $merge, 'the pre-merge head', $onTick);
+        $this->assertAncestor($path, $base, $merge, 'the merged base', $onTick);
+
+        return ['base_head' => strtolower(trim($secondParent['stdout'])), 'merge_commit' => $merge];
+    }
+
+    /**
+     * @param \Closure():void|null $onTick
+     */
+    private function assertAncestor(string $path, string $ancestor, string $descendant, string $label, ?\Closure $onTick = null): void
+    {
+        $result = Process::run(['git', 'merge-base', '--is-ancestor', $ancestor, $descendant], $path, 30, $this->environment, $onTick);
+        if ($result['exit'] !== 0) {
+            throw new \RuntimeException("The merge conflict resolution dropped {$label}; history will not be rewritten.");
+        }
+    }
+
+    /**
      * @param \Closure():void|null $onTick
      *
      * @return array{head:string, committed:bool}

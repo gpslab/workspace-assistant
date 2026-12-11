@@ -162,6 +162,7 @@ final class Worker
         $jobId = $job['id'];
         $diagnostics = $job['diagnostics'];
         $isFixRun = (bool) ($job['fix_run_requested'] ?? false);
+        $fixRunKind = $job['fix_run_evidence']['kind'] ?? null;
         $path = $this->config->worktreeDir.'/job-'.$jobId;
         $branch = Worktree::branch($jobId);
         $sessionId = self::nullableString($job['session_id']);
@@ -248,6 +249,40 @@ final class Worker
                 }
                 if ($sessionId === null) {
                     throw new \RuntimeException('The coder engine returned no resumable session id.');
+                }
+                // A merge-conflict fix run merges the latest base into the branch. Advance the diff
+                // scope to the merged base head before the author/subject gate runs, so reconcile(),
+                // changedFiles() and DiffGuard diff only the coder's own commits plus the merge commit
+                // — never the foreign base commits the merge brought in. The topology guard verifies
+                // both sides survive the merge.
+                if ($isFixRun && $fixRunKind === FixRunPrompt::KIND_MERGE_CONFLICT) {
+                    $mergeBase = $job['fix_run_evidence']['base'] ?? null;
+                    if (!is_string($mergeBase) || $mergeBase === '') {
+                        throw new \RuntimeException('A merge-conflict fix run requires the recorded base head.');
+                    }
+                    try {
+                        $merge = $this->worktrees->verifyMergeConflictResolution($path, $head, $mergeBase, $tick);
+                    } catch (\RuntimeException $e) {
+                        // A conflict the engine cannot resolve without dropping a side (or a rebase)
+                        // falls back to `awaiting_action`; only there does a human decide.
+                        $ci = is_array($diagnostics['ci'] ?? null) ? $diagnostics['ci'] : [];
+                        $ci['classification'] = 'merge_conflict_unresolvable';
+                        $diagnostics['ci'] = $ci;
+                        $diagnostics['merge_conflict_error'] = $e->getMessage();
+                        if ($this->store->escalateFixRunToAwaitingAction(
+                            $jobId, $this->workerId, $lease['lease_token'], $diagnostics, 'Coder CI: merge_conflict_unresolvable', ($this->clock)(),
+                        )) {
+                            return new LocalResult(LocalResult::ESCALATED, $jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
+                        }
+                        throw $e;
+                    }
+                    $prepared['base_head'] = $merge['base_head'];
+                    $diagnostics['base_head'] = $merge['base_head'];
+                    $diagnostics['merge_conflict'] = [
+                        'merge_commit' => $merge['merge_commit'],
+                        'base_head' => $merge['base_head'],
+                        'pre_merge_head' => $head,
+                    ];
                 }
                 // Untrusted engine work may switch branches or create commits with another identity.
                 $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
