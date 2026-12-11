@@ -930,9 +930,13 @@ final class Store
      *
      * @param array<string, mixed> $diagnostics
      */
-    public function escalateFixRunToAwaitingAction(int $jobId, int $workerId, string $leaseToken, array $diagnostics, string $lastError, ?int $now = null): bool
+    public function escalateFixRunToAwaitingAction(int $jobId, int $workerId, string $leaseToken, int $leaseGeneration, array $diagnostics, string $lastError, ?int $now = null): bool
     {
         $now ??= time();
+        // The fix run removed the original `local_result`; record a minimal one so the controller can
+        // rebuild a consistent publication request (the gate compares its lease_generation) and drive the
+        // already-open pull request to its terminal state, exactly like a publication request does.
+        $diagnostics['local_result'] = ['kind' => 'escalated', 'lease_generation' => $leaseGeneration];
 
         return $this->transaction(function (\PDO $pdo) use ($jobId, $workerId, $leaseToken, $diagnostics, $lastError, $now): bool {
             $controllerToken = bin2hex(random_bytes(16));

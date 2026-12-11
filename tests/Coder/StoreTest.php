@@ -1108,7 +1108,7 @@ final class StoreTest extends TestCase
         self::assertNotNull($fixLease);
 
         self::assertTrue($this->store->escalateFixRunToAwaitingAction(
-            $id, 1, $fixLease['lease_token'], ['ci' => ['classification' => 'merge_conflict_unresolvable']],
+            $id, 1, $fixLease['lease_token'], $fixLease['lease_generation'], ['ci' => ['classification' => 'merge_conflict_unresolvable']],
             'Coder CI: merge_conflict_unresolvable', 111,
         ));
 
@@ -1117,6 +1117,8 @@ final class StoreTest extends TestCase
         self::assertNull($job['worker_id'], 'The worker slot is released on escalation.');
         self::assertFalse($job['fix_run_requested']);
         self::assertSame('merge_conflict_unresolvable', $job['diagnostics']['ci']['classification'] ?? null);
+        self::assertSame('escalated', $job['diagnostics']['local_result']['kind'] ?? null);
+        self::assertSame($fixLease['lease_generation'], $job['diagnostics']['local_result']['lease_generation'] ?? null);
         self::assertSame('Coder CI: merge_conflict_unresolvable', $job['last_error']);
         $newController = $this->store->controllerLease($id, 1);
         self::assertNotNull($newController, 'A fresh controller lease is established on escalation.');

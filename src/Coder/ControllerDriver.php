@@ -192,9 +192,11 @@ final class ControllerDriver
             }
             // A merge-conflict fix run the engine could not resolve parks the job for a human. Post one
             // idempotent author-visible comment before polling lifecycle, so the author is told exactly
-            // once that manual base-merge work is required.
+            // once that manual base-merge work is required. The terminal-cleanup flag skips the diff
+            // validation: the escalated worktree holds the engine's rejected (rebased) head, not a clean
+            // publishable diff, but the comment is a fixed notification, not a diff publication.
             if (($job['diagnostics']['ci']['classification'] ?? null) === 'merge_conflict_unresolvable') {
-                $this->publication->respondToPullRequest($request, self::MERGE_CONFLICT_UNRESOLVABLE_MESSAGE);
+                $this->publication->respondToPullRequest($request, self::MERGE_CONFLICT_UNRESOLVABLE_MESSAGE, true);
             }
             // An escalated `awaiting_action` keeps its publication request but has a PR; poll lifecycle
             // so a merged or closed PR still reaches its terminal state and releases the slot.

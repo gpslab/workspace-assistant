@@ -274,7 +274,7 @@ final class Worker
                         $diagnostics['ci'] = $ci;
                         $diagnostics['merge_conflict_error'] = $e->getMessage();
                         if ($this->store->escalateFixRunToAwaitingAction(
-                            $jobId, $this->workerId, $lease['lease_token'], $diagnostics, 'Coder CI: merge_conflict_unresolvable', ($this->clock)(),
+                            $jobId, $this->workerId, $lease['lease_token'], $lease['lease_generation'], $diagnostics, 'Coder CI: merge_conflict_unresolvable', ($this->clock)(),
                         )) {
                             return new LocalResult(LocalResult::ESCALATED, $jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
                         }
