@@ -180,6 +180,28 @@ SHELL;
     }
 
     /**
+     * Resume helper for a merge-conflict fix run: if the worktree already contains the merge commit (a
+     * previous run was interrupted after the engine committed it), verify it and return the advanced base
+     * head; otherwise return null, so the caller keeps the stored base head. The cheap `rev-list` probe
+     * avoids fetching origin on a fresh run that has not merged yet.
+     *
+     * @param string $preMergeHead the stored conflicted head
+     * @param string $base         the recorded base head
+     * @param string $baseRef      the base branch ref (e.g. `master`)
+     *
+     * @return array{base_head:string, merge_commit:string}|null
+     */
+    public function advancedMergeConflictBase(string $path, string $preMergeHead, string $base, string $baseRef, ?\Closure $onTick = null): ?array
+    {
+        $merge = $this->git($path, ['rev-list', '--first-parent', '--merges', '--max-count=1', $preMergeHead.'..HEAD'], $onTick);
+        if ($merge === '') {
+            return null;
+        }
+
+        return $this->verifyMergeConflictResolution($path, $preMergeHead, $base, $baseRef, $onTick);
+    }
+
+    /**
      * @param \Closure():void|null $onTick
      */
     private function assertAncestor(string $path, string $ancestor, string $descendant, string $label, ?\Closure $onTick = null): void

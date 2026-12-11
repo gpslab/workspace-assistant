@@ -1422,6 +1422,42 @@ final class WorkerTest extends TestCase
         self::assertNotSame('merge_conflict_unresolvable', $job['diagnostics']['ci']['classification'] ?? null);
     }
 
+    public function testMergeConflictFixRunResumesAfterTheEngineCommittedTheMerge(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->transport->pullRequests['example/repo#70']['base']['sha'] = $base;
+        $this->transport->pullRequests['example/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['example/repo#70']['mergeable_state'] = 'dirty';
+        self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
+
+        // Simulate the engine merging the base and then a crash: the merge commit is in the worktree but
+        // the advanced base head was never persisted.
+        $path = $this->worktreeDir.'/job-'.$id;
+        $this->git($path, ['merge', '-m', '#7: resolve merge conflict with master', 'master']);
+
+        // A fresh worker resumes the interrupted run. It must detect the already-committed merge and
+        // advance the base head, never re-reconcile the foreign base commits as an unexpected author.
+        $second = $this->worker(clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, 'The resume must not fail with an unexpected author: '.($second->details['error'] ?? ''));
+    }
+
     public function testFixRunAcceptsLegacyCoderJobSubjectCommit(): void
     {
         $now = time();

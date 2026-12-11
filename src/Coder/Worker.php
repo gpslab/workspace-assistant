@@ -180,7 +180,8 @@ final class Worker
             if ($isFixRun) {
                 $diagnostics = $this->resetForFixRun($job, $diagnostics);
             }
-            $prepared = $this->worktrees->prepare($jobId, $issueNumber, self::nullableString($diagnostics['base_head'] ?? null), $tick);
+            $baseHead = $this->mergeConflictResumeBaseHead($job, $path, self::nullableString($diagnostics['base_head'] ?? null), $tick);
+            $prepared = $this->worktrees->prepare($jobId, $issueNumber, $baseHead, $tick);
             $path = $prepared['path'];
             $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
             $diagnostics = array_merge($diagnostics, $prepared, [
@@ -408,8 +409,9 @@ final class Worker
                 $diagnostics = $job['diagnostics'] ?? [];
                 $this->reconcileProcesses($diagnostics);
                 if ($job !== null && isset($diagnostics['base_head'], $diagnostics['branch']) && is_string($diagnostics['base_head']) && is_string($diagnostics['branch'])) {
-                    $prepared = $this->worktrees->prepare($jobId, self::issueNumber($job), $diagnostics['base_head']);
-                    $this->worktrees->reconcile($prepared['path'], $diagnostics['branch'], $diagnostics['base_head'], self::issueNumber($job), $jobId);
+                    $baseHead = $this->mergeConflictResumeBaseHead($job, $this->worktreePath($jobId), $diagnostics['base_head']);
+                    $prepared = $this->worktrees->prepare($jobId, self::issueNumber($job), $baseHead);
+                    $this->worktrees->reconcile($prepared['path'], $diagnostics['branch'], $prepared['base_head'], self::issueNumber($job), $jobId);
                 }
                 $requeue = true;
             } catch (\Throwable $e) {
@@ -425,6 +427,33 @@ final class Worker
                 $this->store->requeue($jobId, ($this->clock)());
             }
         }
+    }
+
+    /**
+     * Compute the base head for a merge-conflict fix-run resume. If the worktree already contains the merge
+     * commit (a previous run was interrupted after the engine committed it), verify it and return the
+     * advanced base head; otherwise return the stored base head, so the first reconcile never runs over the
+     * foreign base commits the merge brought in.
+     *
+     * @param array<string, mixed> $job
+     * @param \Closure():void|null $onTick
+     */
+    private function mergeConflictResumeBaseHead(array $job, string $path, ?string $storedBaseHead, ?\Closure $onTick = null): ?string
+    {
+        $evidence = $job['fix_run_evidence'] ?? [];
+        if (($evidence['kind'] ?? null) !== FixRunPrompt::KIND_MERGE_CONFLICT || !is_dir($path)) {
+            return $storedBaseHead;
+        }
+        $base = $evidence['base'] ?? null;
+        $preMergeHead = $evidence['head'] ?? null;
+        $baseRef = $evidence['base_ref'] ?? null;
+        if (!is_string($base) || $base === '' || !is_string($preMergeHead) || $preMergeHead === ''
+            || !is_string($baseRef) || $baseRef === '') {
+            return $storedBaseHead;
+        }
+        $advanced = $this->worktrees->advancedMergeConflictBase($path, $preMergeHead, $base, $baseRef, $onTick);
+
+        return $advanced['base_head'] ?? $storedBaseHead;
     }
 
     /** @param array<string, mixed> $diagnostics */
