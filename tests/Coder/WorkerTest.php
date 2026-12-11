@@ -1387,6 +1387,41 @@ final class WorkerTest extends TestCase
         self::assertNotNull($job['controller_worker_id'], 'A fresh controller lease is established.');
     }
 
+    public function testMergeConflictFixRunFailsOnGitFailureInsteadOfEscalating(): void
+    {
+        // No origin is seeded: the worker's own fetch in verifyMergeConflictResolution() fails with a plain
+        // git error, which must fail the run as retryable — never escalate it as an unresolvable conflict.
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->transport->pullRequests['example/repo#70']['base']['sha'] = $base;
+        $this->transport->pullRequests['example/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['example/repo#70']['mergeable_state'] = 'dirty';
+        self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
+
+        // The engine merges the base, but the worker's fetch of `origin` fails: the run must fail as a
+        // retryable git error, not escalate to awaiting_action with a misleading "unresolvable" comment.
+        $second = $this->worker(mode: 'merge', clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::FAILED, $second->status, (string) ($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state'], 'A git failure must fail the run, not escalate it.');
+        self::assertNotSame('merge_conflict_unresolvable', $job['diagnostics']['ci']['classification'] ?? null);
+    }
+
     public function testFixRunAcceptsLegacyCoderJobSubjectCommit(): void
     {
         $now = time();

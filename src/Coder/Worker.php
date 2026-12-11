@@ -254,21 +254,30 @@ final class Worker
                 // scope to the merged base head before the author/subject gate runs, so reconcile(),
                 // changedFiles() and DiffGuard diff only the coder's own commits plus the merge commit
                 // — never the foreign base commits the merge brought in. The topology guard verifies
-                // both sides survive the merge.
+                // both sides survive the merge. The pre-merge head is the stored conflicted head (never
+                // the current worktree HEAD), and the advanced base head is persisted immediately, so a
+                // restart or lease expiry after the engine committed the merge resumes over the advanced
+                // scope instead of re-reconciling the foreign base commits.
                 if ($isFixRun && $fixRunKind === FixRunPrompt::KIND_MERGE_CONFLICT) {
-                    $mergeBase = $job['fix_run_evidence']['base'] ?? null;
+                    $evidence = $job['fix_run_evidence'] ?? [];
+                    $mergeBase = $evidence['base'] ?? null;
+                    $preMergeHead = $evidence['head'] ?? null;
+                    $baseRef = $evidence['base_ref'] ?? null;
                     if (!is_string($mergeBase) || $mergeBase === '') {
                         throw new \RuntimeException('A merge-conflict fix run requires the recorded base head.');
                     }
-                    $baseRef = $job['fix_run_evidence']['base_ref'] ?? null;
+                    if (!is_string($preMergeHead) || $preMergeHead === '') {
+                        throw new \RuntimeException('A merge-conflict fix run requires the recorded conflicted head.');
+                    }
                     if (!is_string($baseRef) || $baseRef === '') {
                         throw new \RuntimeException('A merge-conflict fix run requires the recorded base branch ref.');
                     }
                     try {
-                        $merge = $this->worktrees->verifyMergeConflictResolution($path, $head, $mergeBase, $baseRef, $tick);
-                    } catch (\RuntimeException $e) {
+                        $merge = $this->worktrees->verifyMergeConflictResolution($path, $preMergeHead, $mergeBase, $baseRef, $tick);
+                    } catch (MergeConflictUnresolvable $e) {
                         // A conflict the engine cannot resolve without dropping a side (or a rebase)
-                        // falls back to `awaiting_action`; only there does a human decide.
+                        // falls back to `awaiting_action`; only there does a human decide. A transient git
+                        // failure is a plain RuntimeException and propagates to the retry path, never here.
                         $ci = is_array($diagnostics['ci'] ?? null) ? $diagnostics['ci'] : [];
                         $ci['classification'] = 'merge_conflict_unresolvable';
                         $diagnostics['ci'] = $ci;
@@ -285,8 +294,12 @@ final class Worker
                     $diagnostics['merge_conflict'] = [
                         'merge_commit' => $merge['merge_commit'],
                         'base_head' => $merge['base_head'],
-                        'pre_merge_head' => $head,
+                        'pre_merge_head' => $preMergeHead,
                     ];
+                    // Persist the advanced scope immediately, so a crash between here and the next
+                    // reconcile cannot leave a resumed run reconciling over the foreign base commits.
+                    $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
+                    $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Merge-conflict base advanced');
                 }
                 // Untrusted engine work may switch branches or create commits with another identity.
                 $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];

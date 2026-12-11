@@ -166,7 +166,7 @@ SHELL;
 
         $merge = $this->git($path, ['rev-list', '--first-parent', '--merges', '--max-count=1', $preMergeHead.'..HEAD'], $onTick);
         if ($merge === '') {
-            throw new \RuntimeException('The merge conflict was not resolved by a plain merge commit (no merge commit on the branch); a rebase, squash or reset is not a resolution.');
+            throw new MergeConflictUnresolvable('The merge conflict was not resolved by a plain merge commit (no merge commit on the branch); a rebase, squash or reset is not a resolution.');
         }
         $secondParent = $this->git($path, ['rev-parse', $merge.'^2'], $onTick);
 
@@ -186,7 +186,7 @@ SHELL;
     {
         $result = Process::run(['git', 'merge-base', '--is-ancestor', $ancestor, $descendant], $path, 30, $this->environment, $onTick);
         if ($result['exit'] !== 0) {
-            throw new \RuntimeException("The merge conflict resolution dropped {$label}; history will not be rewritten.");
+            throw new MergeConflictUnresolvable("The merge conflict resolution dropped {$label}; history will not be rewritten.");
         }
     }
 
