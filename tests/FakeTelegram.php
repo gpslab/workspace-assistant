@@ -29,6 +29,9 @@ final class FakeTelegram extends TelegramClient
     /** @var list<array{chat: int, message_id: int, text: string, markup: array<string, mixed>|null}> */
     public array $edits = [];
 
+    /** @var list<array{chat: int, message_id: int, markup: array<string, mixed>|null}> */
+    public array $markupEdits = [];
+
     /** @var list<int> */
     public array $deleted = [];
 
@@ -115,6 +118,11 @@ final class FakeTelegram extends TelegramClient
         $this->edits[] = ['chat' => $chatId, 'message_id' => $messageId, 'text' => $text, 'markup' => $replyMarkup];
 
         return $this->editStatus;
+    }
+
+    public function editMessageReplyMarkup(int $chatId, int $messageId, ?array $replyMarkup): void
+    {
+        $this->markupEdits[] = ['chat' => $chatId, 'message_id' => $messageId, 'markup' => $replyMarkup];
     }
 
     public function pinChatMessage(int $chatId, int $messageId): bool

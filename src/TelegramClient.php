@@ -461,6 +461,28 @@ class TelegramClient
         $this->call('setMyCommands', $params);
     }
 
+    /**
+     * Replace the inline keyboard of a message (best-effort). An empty keyboard removes the buttons,
+     * so a callback that is meaningful only once cannot be tapped a second time.
+     *
+     * @param array<string, mixed>|null $replyMarkup
+     */
+    public function editMessageReplyMarkup(int $chatId, int $messageId, ?array $replyMarkup): void
+    {
+        if ($messageId <= 0) {
+            return;
+        }
+        try {
+            $params = ['chat_id' => $chatId, 'message_id' => $messageId];
+            if ($replyMarkup !== null) {
+                $params['reply_markup'] = $replyMarkup;
+            }
+            $this->call('editMessageReplyMarkup', $params);
+        } catch (\RuntimeException) {
+            // The message may already be gone; the callback is still answered.
+        }
+    }
+
     public function answerCallback(string $callbackId, string $text = ''): void
     {
         try {
