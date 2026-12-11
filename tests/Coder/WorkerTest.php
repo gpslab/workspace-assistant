@@ -958,6 +958,17 @@ final class WorkerTest extends TestCase
         );
     }
 
+    public function testDiagnosisRunnerDeniesToolsOnEveryEngine(): void
+    {
+        foreach (['claude', 'opencode', 'kimi'] as $engine) {
+            $worker = new Worker($this->config(engine: $engine), $this->store);
+            $runner = (new \ReflectionMethod(Worker::class, 'runner'))->invoke($worker, $this->repository, true);
+            /** @var array<string, string> $extraEnv */
+            $extraEnv = (new \ReflectionProperty($runner::class, 'extraEnv'))->getValue($runner);
+            self::assertSame('1', $extraEnv[GitHooks::DIAGNOSIS_ENV] ?? null, $engine.' diagnosis must carry the read-only marker.');
+        }
+    }
+
     public function testRunnerBuildsTheConfiguredEngine(): void
     {
         $engines = [

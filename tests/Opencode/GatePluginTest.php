@@ -262,6 +262,15 @@ final class GatePluginTest extends TestCase
         self::assertNull($result['effect']);
     }
 
+    /** A read-only diagnosis run denies every tool call, even a non-shell action the guard would skip. */
+    public function testADiagnosisRunDeniesEveryToolCall(): void
+    {
+        $result = $this->evaluate(self::ISSUE_CREATE, self::fixture('stage-single'), action: 'read', extraEnv: [GitHooks::DIAGNOSIS_ENV => '1']);
+
+        self::assertSame('deny', $result['effect']);
+        self::assertStringContainsString('read-only', (string) $result['message']);
+    }
+
     /**
      * A run with no gate kind (`arch`, `/compact`) runs the guard alone: a command that carries a secret
      * is denied, the reason names its type and never a value.

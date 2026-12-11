@@ -636,14 +636,14 @@ classes:
   attempt's signature, class, reason and attempt number are stored per job in `coder_job_attempts`, so
   the comparison reads durable state and survives a process restart.
 
-The diagnosis runs in an empty scratch directory (never the job worktree) and read-only — Claude's
-`--permission-mode plan`, so a prompt-injected tool call cannot change the files or commits the retry
-would then resume over. OpenCode and Kimi have no read-only switch, so for them the scratch directory
-and the secret guard are the only confinement. The diagnosis-guided retry reuses the existing requeue
-path, never a transcript replay: the job returns to `queued` with its completion markers cleared (so
-the engine and every gate really re-run — it never publishes code that failed a blocking check) and
-the next run continues the same `session_id` and worktree with the diagnosis reason and fix hint
-appended to its prompt.
+The diagnosis runs in an empty scratch directory (never the job worktree) and read-only: Claude runs
+under `--permission-mode plan`, and every engine carries the `WORKSPACE_ASSISTANT_DIAGNOSIS` marker,
+which makes the OpenCode plugin and the Kimi gate shim deny every tool call. A prompt-injected tool
+call can therefore change neither the files nor the commits the retry would then resume over. The
+diagnosis-guided retry reuses the existing requeue path, never a transcript replay: the job returns to
+`queued` with its completion markers cleared (so the engine and every gate really re-run — it never
+publishes code that failed a blocking check) and the next run continues the same `session_id` and
+worktree with the diagnosis reason and fix hint appended to its prompt.
 
 Parking releases the worker slot and records `retry_after`; the worker never increments `retry_count`
 for a park, so a limit wait is a cooldown, not a fix attempt.

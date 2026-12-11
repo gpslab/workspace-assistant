@@ -1185,15 +1185,18 @@ final class Worker
      * `GitHooks::ENV_FILE_ENV` is passed on every engine so the guard reads the coder env, never the
      * bot's secret-bearing `.env`. The PM gate stays off because no gate-kind variable is set.
      *
-     * `$readOnly` (the failure-diagnosis runner) forces the read-only permission mode where the engine
-     * has one — Claude's `--permission-mode plan` — so a diagnosis whose prompt carries untrusted
-     * failure text cannot change files or run commands. OpenCode and Kimi have no read-only switch
-     * (see `Installer::OPENCODE_WARNING` / `KIMI_WARNING`), so for them the empty scratch directory and
-     * the guard are the only confinement.
+     * `$readOnly` (the failure-diagnosis runner) forces the read-only mode: Claude runs under
+     * `--permission-mode plan`, and every engine carries the {@see GitHooks::DIAGNOSIS_ENV} marker, which
+     * makes the OpenCode plugin and the Kimi gate shim deny every tool call. A diagnosis whose prompt
+     * carries untrusted failure text can therefore change neither files nor commits.
      */
     private function runner(string $worktree, bool $readOnly = false): AgentRunner
     {
         $extraEnv = [...$this->config->engineEnvironment(), GitHooks::ENV_FILE_ENV => $this->config->envFile];
+        if ($readOnly) {
+            // The OpenCode plugin and the Kimi gate shim deny every tool call when this marker is set.
+            $extraEnv[GitHooks::DIAGNOSIS_ENV] = '1';
+        }
         $params = match ($this->config->engine) {
             BotConfig::ENGINE_OPENCODE => new EngineRunnerParams(
                 bin: $this->config->opencodeBin,

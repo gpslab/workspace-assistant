@@ -28,6 +28,13 @@ final class GitHooks
     /** Overrides the `.env` file the scan reads (tests); the bot's own `.env` by default. */
     public const string ENV_FILE_ENV = 'WORKSPACE_ASSISTANT_ENV_FILE';
 
+    /**
+     * Set to `1` in the environment of a read-only diagnosis run (the coder's failure diagnosis). The
+     * OpenCode plugin and the Kimi gate shim read it and deny every tool call, so a diagnosis whose
+     * prompt carries untrusted failure text cannot change files or run commands.
+     */
+    public const string DIAGNOSIS_ENV = 'WORKSPACE_ASSISTANT_DIAGNOSIS';
+
     public static function dir(): string
     {
         return dirname(__DIR__).'/hooks/git';
