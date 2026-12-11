@@ -1,0 +1,134 @@
+<?php
+
+declare(strict_types=1);
+
+namespace GpsLab\WorkspaceAssistant\Tests\Coder;
+
+use GpsLab\WorkspaceAssistant\Coder\Failure;
+use GpsLab\WorkspaceAssistant\Coder\FailureAction;
+use GpsLab\WorkspaceAssistant\Coder\FailureHandler;
+use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\TestCase;
+
+#[CoversClass(FailureHandler::class)]
+#[CoversClass(FailureAction::class)]
+final class FailureHandlerTest extends TestCase
+{
+    private function handler(int $notifyAfter = 3, int $cooldown = 300, int $windowRetry = 1800): FailureHandler
+    {
+        return new FailureHandler($notifyAfter, $cooldown, $windowRetry);
+    }
+
+    public function testQuotaIsTerminalBudgetExhaustedWithANotification(): void
+    {
+        $action = $this->handler()->action(new Failure(Failure::QUOTA), 'opencode', 100);
+
+        self::assertSame(FailureAction::TERMINAL, $action->kind);
+        self::assertSame('budget_exhausted', $action->reason);
+        self::assertSame(Failure::QUOTA, $action->notifyKind);
+    }
+
+    public function testLongLimitIsTerminalWithoutWaitOrRetry(): void
+    {
+        $action = $this->handler()->action(new Failure(Failure::LONG_LIMIT), 'kimi', 100);
+
+        self::assertSame(FailureAction::TERMINAL, $action->kind);
+        self::assertNull($action->parkUntil, 'A long-term limit must not park.');
+        self::assertSame(Failure::LONG_LIMIT, $action->notifyKind);
+    }
+
+    public function testClaudeWindowParksUntilTheResetTimestamp(): void
+    {
+        $action = $this->handler()->action(new Failure(Failure::WINDOW, resetTimestamp: 500), 'claude', 100);
+
+        self::assertSame(FailureAction::PARK, $action->kind);
+        self::assertSame(500, $action->parkUntil);
+        self::assertNull($action->notifyKind);
+    }
+
+    public function testClaudeWindowWithoutResetTimestampParksForTheFallback(): void
+    {
+        $action = $this->handler(windowRetry: 1800)->action(new Failure(Failure::WINDOW), 'claude', 100);
+
+        self::assertSame(FailureAction::PARK, $action->kind);
+        self::assertSame(100 + FailureHandler::WINDOW_FALLBACK_SEC, $action->parkUntil);
+    }
+
+    public function testKimiWindowParksThirtyMinutesAndRecordsTheWindow(): void
+    {
+        $action = $this->handler()->action(new Failure(Failure::WINDOW, windowSeconds: 5 * 3600), 'kimi', 100);
+
+        self::assertSame(FailureAction::PARK, $action->kind);
+        self::assertSame(100 + FailureHandler::WINDOW_RETRY_SEC, $action->parkUntil);
+        self::assertSame(100, $action->state['window_first_seen_at']);
+        self::assertSame(5 * 3600, $action->state['window_seconds']);
+    }
+
+    public function testKimiWindowKeepsTheFirstSeenTimeUntilTheWindowElapses(): void
+    {
+        $state = ['window_first_seen_at' => 100, 'window_seconds' => 5 * 3600];
+        $within = $this->handler()->action(new Failure(Failure::WINDOW, windowSeconds: 5 * 3600), 'kimi', 200, $state);
+
+        self::assertSame(100, $within->state['window_first_seen_at'], 'A window not yet elapsed keeps its first-seen time.');
+
+        // 5 hours elapsed: a fresh window begins.
+        $elapsed = $this->handler()->action(new Failure(Failure::WINDOW, windowSeconds: 5 * 3600), 'kimi', 100 + 5 * 3600, $state);
+        self::assertSame(100 + 5 * 3600, $elapsed->state['window_first_seen_at']);
+    }
+
+    public function testRateParksForRetryAfterWhenTheEngineSurfacesIt(): void
+    {
+        $action = $this->handler()->action(new Failure(Failure::RATE, retryAfterSeconds: 42), 'opencode', 100);
+
+        self::assertSame(FailureAction::PARK, $action->kind);
+        self::assertSame(142, $action->parkUntil);
+        self::assertNull($action->notifyKind, 'The first rate result never notifies.');
+        self::assertSame(1, $action->state['rate_count']);
+    }
+
+    public function testRateParksForTheCooldownWithoutRetryAfter(): void
+    {
+        $action = $this->handler(cooldown: 300)->action(new Failure(Failure::RATE), 'opencode', 100);
+
+        self::assertSame(FailureAction::PARK, $action->kind);
+        self::assertSame(400, $action->parkUntil);
+        self::assertNull($action->notifyKind);
+    }
+
+    public function testRateNotifiesOnlyAfterTheConsecutiveCeiling(): void
+    {
+        $handler = $this->handler(notifyAfter: 3);
+        // The first result counts one and never notifies.
+        self::assertNull($handler->action(new Failure(Failure::RATE), 'opencode', 100)->notifyKind);
+        // The second result counts two and still never notifies.
+        self::assertNull($handler->action(new Failure(Failure::RATE), 'opencode', 100, ['rate_count' => 1])->notifyKind);
+        // The third consecutive result reaches the ceiling and notifies once.
+        self::assertSame(Failure::RATE, $handler->action(new Failure(Failure::RATE), 'opencode', 100, ['rate_count' => 2])->notifyKind);
+    }
+
+    public function testEnvironmentalSelfHeals(): void
+    {
+        self::assertSame(FailureAction::SELF_HEAL, $this->handler()->action(new Failure(Failure::ENVIRONMENTAL), 'claude', 100)->kind);
+    }
+
+    public function testCodeAndUnknownDiagnose(): void
+    {
+        self::assertSame(FailureAction::DIAGNOSE, $this->handler()->action(new Failure(Failure::CODE), 'claude', 100)->kind);
+        self::assertSame(FailureAction::DIAGNOSE, $this->handler()->action(new Failure(Failure::UNKNOWN), 'claude', 100)->kind);
+    }
+
+    public function testLimitClassesNeverDiagnose(): void
+    {
+        foreach ([Failure::QUOTA, Failure::WINDOW, Failure::LONG_LIMIT, Failure::RATE] as $class) {
+            $action = $this->handler()->action(new Failure($class, resetTimestamp: 500, retryAfterSeconds: 42), 'claude', 100);
+            self::assertNotSame(FailureAction::DIAGNOSE, $action->kind, "{$class} must never invoke an LLM diagnosis.");
+        }
+    }
+
+    public function testRateWaitsNeverCountAsATerminalRetry(): void
+    {
+        $action = $this->handler()->action(new Failure(Failure::RATE), 'opencode', 100);
+
+        self::assertSame(FailureAction::PARK, $action->kind, 'A rate wait is a park, not a terminal failure that counts a retry.');
+    }
+}

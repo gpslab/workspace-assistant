@@ -83,7 +83,7 @@ final class FakeCoderRunner implements AgentRunner
         } elseif ($this->mode === 'php') {
             mkdir($this->worktree.'/src', 0700, true);
             file_put_contents($this->worktree.'/src/Fixture.php', "<?php\nfinal class Fixture {}\n");
-        } elseif (!in_array($this->mode, ['block', 'crash'], true)) {
+        } elseif (!in_array($this->mode, ['block', 'crash', 'quota', 'rate', 'env'], true)) {
             file_put_contents($this->worktree.'/coder.txt', $prompt."\n");
         }
 
@@ -98,7 +98,7 @@ final class FakeCoderRunner implements AgentRunner
 
         if ($this->mode === 'forge_checks') {
             $this->forgeTargetedCheckReport($prompt);
-        } elseif ($this->mode !== 'skip_checks' && !in_array($this->mode, ['expire', 'block', 'crash'], true)) {
+        } elseif ($this->mode !== 'skip_checks' && !in_array($this->mode, ['expire', 'block', 'crash', 'quota', 'rate', 'env'], true)) {
             $this->runTargetedChecks($prompt, $this->mode === 'tolerate_targeted_failure');
             $checkLog = getenv('CODER_TEST_CHECK_LOG');
             if (is_string($checkLog) && $checkLog !== '') {
@@ -209,7 +209,12 @@ final class FakeCoderRunner implements AgentRunner
             usleep(2_000_000);
         }
 
-        return new RunAnswer(false, 'Fake engine finished.', 'coder-session-1');
+        return match ($this->mode) {
+            'quota' => new RunAnswer(true, 'Engine finished.', 'coder-session-1', limitClass: 'quota', errorText: 'You exceeded your current quota.'),
+            'rate' => new RunAnswer(true, 'Engine finished.', 'coder-session-1', limitClass: 'rate', errorText: 'Rate limit reached, please retry later.'),
+            'env' => new RunAnswer(true, 'Engine finished.', 'coder-session-1', errorText: '.git/config: Permission denied'),
+            default => new RunAnswer(false, 'Fake engine finished.', 'coder-session-1'),
+        };
     }
 
     public function kill(): void

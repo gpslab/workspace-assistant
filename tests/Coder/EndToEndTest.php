@@ -199,7 +199,8 @@ final class EndToEndTest extends TestCase
             $ci,
             $review,
             $labels,
-            $clock,
+            notifications: null,
+            clock: $clock,
         );
     }
 

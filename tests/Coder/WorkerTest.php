@@ -513,6 +513,44 @@ final class WorkerTest extends TestCase
         self::assertFileDoesNotExist($this->logDir.'/checks.log', 'Neither targeted nor final checks may run for the forged report.');
     }
 
+    public function testQuotaEngineFailureIsTerminalWithANotification(): void
+    {
+        $id = $this->enqueue();
+
+        $result = $this->worker(mode: 'quota')->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status, (string) ($result->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state']);
+        self::assertSame('quota', $job['diagnostics']['failure']['class'] ?? null);
+        self::assertSame('budget_exhausted', $job['diagnostics']['failure']['reason'] ?? null);
+        self::assertSame(0, $job['retry_count'], 'A quota failure is never retried.');
+        self::assertNotNull($job['cleanup_scheduled_at'], 'The terminal quota path schedules cleanup.');
+        $notifications = $this->store->unsentNotifications();
+        self::assertCount(1, $notifications);
+        self::assertSame('quota', $notifications[0]['kind']);
+        self::assertStringContainsString('Top up the balance', $notifications[0]['text']);
+    }
+
+    public function testRateEngineFailureParksWithoutCountingARetry(): void
+    {
+        $id = $this->enqueue();
+
+        $result = $this->worker(mode: 'rate')->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::PARKED, $result->status, (string) ($result->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::QUEUED, $job['state'], 'A rate limit parks the job back on the queue.');
+        self::assertIsInt($job['retry_after']);
+        self::assertSame(0, $job['retry_count'], 'A rate-limit wait never counts against the retry ceiling.');
+        self::assertSame('rate', $job['diagnostics']['failure']['class'] ?? null);
+        self::assertSame([], $this->store->unsentNotifications(), 'The first rate result never notifies.');
+    }
+
     public function testExistingSessionIsPassedToResumedEngine(): void
     {
         $id = $this->store->enqueue(
