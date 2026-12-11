@@ -17,7 +17,7 @@ final class FakeTelegram extends TelegramClient
     /** @var list<array{chat: int, text: string, markup: array<string, mixed>|null, thread: int, id: int, silent: bool}> */
     public array $sent = [];
 
-    /** @var list<array{chat: int, thread: int, name: string, markup: array<string, mixed>|null}> */
+    /** @var list<array{chat: int, thread: int, name: string}> */
     public array $files = [];
 
     /** Called by sendFile before it returns, e.g. to look at the original file while the copy is sent. */
@@ -162,7 +162,7 @@ final class FakeTelegram extends TelegramClient
             ($this->onSendFile)();
         }
         $this->fileContents[] = ['path' => $path, 'content' => (string) @file_get_contents($path)];
-        $this->files[] = ['chat' => $chatId, 'thread' => $threadId, 'name' => $filename ?? basename($path), 'markup' => $replyMarkup];
+        $this->files[] = ['chat' => $chatId, 'thread' => $threadId, 'name' => $filename ?? basename($path)];
     }
 
     public function getFilePath(string $fileId): string
