@@ -6,6 +6,7 @@ namespace GpsLab\WorkspaceAssistant\Tests\Coder\Publication;
 
 use GpsLab\WorkspaceAssistant\Coder\Process;
 use GpsLab\WorkspaceAssistant\Coder\Publication\DiffGuard;
+use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationRefused;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
 
@@ -100,6 +101,73 @@ final class DiffGuardTest extends TestCase
         $result = Process::run(['git', 'status', '--porcelain'], $this->worktree, 30, $this->environment());
         self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
         self::assertFileExists($this->markers.'/clean');
+    }
+
+    public function testEnvDistTemplateIsNotProtected(): void
+    {
+        file_put_contents($this->worktree.'/.env.dist', "CODER_FOO=1\n");
+        $this->git($this->worktree, ['add', '-A']);
+        $this->git($this->worktree, ['commit', '-q', '-m', 'Add env.dist template']);
+
+        $paths = (new DiffGuard())->validate($this->worktree, $this->base, $this->git($this->worktree, ['rev-parse', 'HEAD']));
+
+        self::assertContains('.env.dist', $paths);
+    }
+
+    public function testDotEnvIsStillProtected(): void
+    {
+        file_put_contents($this->worktree.'/.env', "SECRET=1\n");
+        $this->git($this->worktree, ['add', '-A']);
+        $this->git($this->worktree, ['commit', '-q', '-m', 'Add .env']);
+
+        try {
+            (new DiffGuard())->validate($this->worktree, $this->base, $this->git($this->worktree, ['rev-parse', 'HEAD']));
+            self::fail('A .env file must reject publication.');
+        } catch (PublicationRefused $e) {
+            self::assertSame(PublicationRefused::PROTECTED_PATH, $e->reason);
+        }
+    }
+
+    public function testSecretEnvVariantIsStillProtected(): void
+    {
+        file_put_contents($this->worktree.'/.env.local', "SECRET=1\n");
+        $this->git($this->worktree, ['add', '-A']);
+        $this->git($this->worktree, ['commit', '-q', '-m', 'Add .env.local']);
+
+        try {
+            (new DiffGuard())->validate($this->worktree, $this->base, $this->git($this->worktree, ['rev-parse', 'HEAD']));
+            self::fail('A secret env variant must reject publication.');
+        } catch (PublicationRefused $e) {
+            self::assertSame(PublicationRefused::PROTECTED_PATH, $e->reason);
+        }
+    }
+
+    public function testOperatorProtectedPathStillAppliesToEnvDist(): void
+    {
+        file_put_contents($this->worktree.'/.env.dist', "CODER_FOO=1\n");
+        $this->git($this->worktree, ['add', '-A']);
+        $this->git($this->worktree, ['commit', '-q', '-m', 'Add env.dist template']);
+
+        try {
+            (new DiffGuard(['.env.dist']))->validate($this->worktree, $this->base, $this->git($this->worktree, ['rev-parse', 'HEAD']));
+            self::fail('An operator-protected .env.dist must still reject publication.');
+        } catch (PublicationRefused $e) {
+            self::assertSame(PublicationRefused::PROTECTED_PATH, $e->reason);
+        }
+    }
+
+    public function testTokenShapedSecretInEnvDistIsStillRefused(): void
+    {
+        file_put_contents($this->worktree.'/.env.dist', 'ghp_'.str_repeat('A', 36)."\n");
+        $this->git($this->worktree, ['add', '-A']);
+        $this->git($this->worktree, ['commit', '-q', '-m', 'Add token to env.dist']);
+
+        try {
+            (new DiffGuard())->validate($this->worktree, $this->base, $this->git($this->worktree, ['rev-parse', 'HEAD']));
+            self::fail('A token-shaped secret in .env.dist must reject publication.');
+        } catch (PublicationRefused $e) {
+            self::assertSame(PublicationRefused::SECRET, $e->reason);
+        }
     }
 
     /**
