@@ -343,6 +343,121 @@ final class WorktreeTest extends TestCase
         );
     }
 
+    public function testVerifyMergeConflictResolutionReturnsTheMergedBaseHead(): void
+    {
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(50, 501);
+        $path = $prepared['path'];
+
+        // The coder commits its own change on the deterministic branch; the base branch then moves
+        // forward on a different file, so the merge is a plain two-parent merge commit (no rebase).
+        file_put_contents($path.'/coder.txt', "coder\n");
+        $preMergeHead = $worktrees->commit($path, '#501: implement')['head'];
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->git($path, ['merge', '-m', '#501: resolve merge conflict with master', $base]);
+
+        $result = $worktrees->verifyMergeConflictResolution($path, $preMergeHead, $base);
+
+        self::assertSame($base, $result['base_head'], 'The merged base head becomes the new diff-scope base.');
+        self::assertSame($this->git($path, ['rev-parse', 'HEAD']), $result['merge_commit']);
+
+        // reconcile() against the advanced base head sees only the coder's own commit plus the merge
+        // commit — never the foreign base commit the merge brought in.
+        $reconciled = $worktrees->reconcile($path, $prepared['branch'], $result['base_head'], 501, 50);
+        self::assertCount(2, $reconciled['commits'], 'Only the coder commit and the merge commit are within base..HEAD.');
+    }
+
+    public function testVerifyMergeConflictResolutionRejectsANonMergeHead(): void
+    {
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(51, 511);
+        $path = $prepared['path'];
+        file_put_contents($path.'/coder.txt', "coder\n");
+        $preMergeHead = $worktrees->commit($path, '#511: implement')['head'];
+
+        // The engine rebased instead of merging: HEAD is a linear commit with no second parent.
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('not resolved by a plain merge commit');
+        $worktrees->verifyMergeConflictResolution($path, $preMergeHead, $this->baseHead);
+    }
+
+    public function testVerifyMergeConflictResolutionRejectsADroppedCoderSide(): void
+    {
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(52, 521);
+        $path = $prepared['path'];
+        file_put_contents($path.'/coder.txt', "coder\n");
+        $preMergeHead = $worktrees->commit($path, '#521: implement')['head'];
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+
+        // The engine merged the base into a head that is not the pre-merge head (the coder's tip was
+        // dropped): the merge commit has two parents, but the pre-merge head is not an ancestor.
+        $this->git($path, ['checkout', '-q', '-b', 'other-side', $this->baseHead]);
+        file_put_contents($path.'/other.txt', "other\n");
+        $this->git($path, ['add', '-A']);
+        $this->git($path, ['commit', '-q', '-m', '#521: other']);
+        $this->git($path, ['merge', '-m', '#521: resolve merge conflict with master', $base]);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('dropped the pre-merge head');
+        $worktrees->verifyMergeConflictResolution($path, $preMergeHead, $base);
+    }
+
+    public function testMergeCommitWithDefaultSubjectFailsReconciliation(): void
+    {
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(54, 541);
+        $path = $prepared['path'];
+        file_put_contents($path.'/coder.txt', "coder\n");
+        $worktrees->commit($path, '#541: implement');
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+
+        // A merge committed with the default "Merge …" subject (no `#<N>:` prefix) must fail the
+        // subject gate, even though the topology guard would pass it.
+        $this->git($path, ['merge', '--no-edit', $base]);
+
+        try {
+            $worktrees->reconcile($path, $prepared['branch'], $base, 541, 54);
+            self::fail('A merge commit with the default subject must fail the subject gate.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('unexpected subject', $e->getMessage());
+        }
+    }
+
+    public function testVerifyMergeConflictResolutionRejectsADroppedBaseSide(): void
+    {
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(53, 531);
+        $path = $prepared['path'];
+        file_put_contents($path.'/coder.txt', "coder\n");
+        $preMergeHead = $worktrees->commit($path, '#531: implement')['head'];
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->git($path, ['merge', '-m', '#531: resolve merge conflict with master', $base]);
+
+        // The base branch moved again after the engine merged the older base: the recorded base head is
+        // no longer an ancestor of the merge commit, so the base side was dropped.
+        file_put_contents($this->repository.'/base2.txt', "base2\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Another base move']);
+        $newer = $this->git($this->repository, ['rev-parse', 'HEAD']);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('dropped the merged base');
+        $worktrees->verifyMergeConflictResolution($path, $preMergeHead, $newer);
+    }
+
     public function testTrailerWithShellMetacharactersLandsVerbatimAndIsNotExecuted(): void
     {
         $marker = $this->root.'/metachar-executed';

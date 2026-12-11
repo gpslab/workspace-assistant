@@ -1300,6 +1300,50 @@ final class WorkerTest extends TestCase
         self::assertStringNotContainsString('Implement the fixture', $fixSession['prompt'], 'The fix run must not reuse the original prompt.');
     }
 
+    public function testMergeConflictFixRunMergesBaseAndAdvancesBaseHead(): void
+    {
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        // The base branch moves forward on a different file (a clean merge) and the PR becomes
+        // definitively conflicted; the controller records the real moved base head.
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->transport->pullRequests['example/repo#70']['base']['sha'] = $base;
+        $this->transport->pullRequests['example/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['example/repo#70']['mergeable_state'] = 'dirty';
+        self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
+        self::assertSame('merge_conflict', $this->store->job($id)['fix_run_evidence']['kind'] ?? null);
+
+        $second = $this->worker(mode: 'merge', clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
+        self::assertNotSame($first->head, $second->head, 'The fix run must produce a new merge head.');
+        self::assertSame('#7: resolve merge conflict with master', $this->git($this->worktreeDir.'/job-'.$id, ['log', '-1', '--format=%s']));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state'], 'The job returns to controller ownership after the fix run.');
+        self::assertSame($base, $job['diagnostics']['base_head'] ?? null, 'The stored base head advances to the merged base head.');
+        self::assertSame($base, $job['diagnostics']['merge_conflict']['base_head'] ?? null);
+        self::assertSame($first->head, $job['diagnostics']['merge_conflict']['pre_merge_head'] ?? null);
+
+        // The controller publishes the merge head: the job returns to waiting_ci_review with CI to run.
+        $published = $this->publicationController($clock)->publish($second->publicationRequest(), 'Title', 'Body');
+        self::assertSame(70, $published['pull_request']['number']);
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($id)['state'] ?? null);
+    }
+
     public function testFixRunAcceptsLegacyCoderJobSubjectCommit(): void
     {
         $now = time();
