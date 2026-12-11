@@ -745,11 +745,13 @@ final class WorkerTest extends TestCase
     }
 
     /**
-     * The coder disables the built-in web tools for the opencode run only: the opencode runner gets
-     * `disableWebTools: true`, and no claude/kimi params carry the flag. This is the positive control
-     * for the coder-side wiring — dropping `disableWebTools: true` from `Worker::runner()` fails it.
+     * The coder disables the built-in web tools on the opencode run: the opencode runner gets
+     * `disableWebTools: true`. This is the positive control for the coder-side wiring — dropping
+     * `disableWebTools: true` from `Worker::runner()` fails it. The flag is opencode-only by
+     * construction (ClaudeRunner/KimiRunner have no such parameter), and the bot's RunnerFactory leaves
+     * it at its default (see `RunnerFactoryTest::testRunnerFactoryLeavesDisableWebToolsAtItsDefault`).
      */
-    public function testRunnerDisablesWebToolsOnlyForTheOpencodeCoderRun(): void
+    public function testRunnerDisablesWebToolsForTheOpencodeCoderRun(): void
     {
         $opencode = (new \ReflectionMethod(Worker::class, 'runner'))->invoke(
             new Worker($this->config(engine: 'opencode'), $this->store),
@@ -757,19 +759,6 @@ final class WorkerTest extends TestCase
         );
         self::assertInstanceOf(OpencodeRunner::class, $opencode);
         self::assertTrue((new \ReflectionProperty(OpencodeRunner::class, 'disableWebTools'))->getValue($opencode));
-
-        // The claude and kimi runners have no such flag: the coder only disables web tools on opencode.
-        $claude = (new \ReflectionMethod(Worker::class, 'runner'))->invoke(
-            new Worker($this->config(engine: 'claude'), $this->store),
-            $this->repository,
-        );
-        self::assertInstanceOf(ClaudeRunner::class, $claude);
-
-        $kimi = (new \ReflectionMethod(Worker::class, 'runner'))->invoke(
-            new Worker($this->config(engine: 'kimi'), $this->store),
-            $this->repository,
-        );
-        self::assertInstanceOf(KimiRunner::class, $kimi);
     }
 
     public function testSecretGuardBlocksTheLocalCommit(): void
