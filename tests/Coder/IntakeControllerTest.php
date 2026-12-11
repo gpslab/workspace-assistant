@@ -582,6 +582,26 @@ final class IntakeControllerTest extends TestCase
         self::assertSame(['issue_number' => 2, 'page' => 1], $this->store->intakeCursor('acme/one'));
     }
 
+    public function testRequestTimeoutNeverCollapsesBelowTheFloorNearTheTickDeadline(): void
+    {
+        $this->api->issues['acme/one'] = [self::issue(1)];
+        $this->api->events['acme/one#1'] = [self::approval(9001)];
+
+        $calls = 0;
+        $this->api->onCall = function () use (&$calls): void {
+            ++$calls;
+            // The first jump lands the clock 1.8 s before the deadline, so the follow-up requests run with
+            // a 1 s remaining budget. Without the floor they would collapse to a 1 s timeout; the floor
+            // lifts them to 2 s, so a fast `gh` call no longer times out on variance.
+            $this->now += $calls === 1 ? 4.2 : 0.2;
+        };
+
+        self::assertSame(1, $this->controller(['acme/one' => 'coder'], work: 1, budget: 6, timeout: 5)->poll());
+
+        self::assertSame([5, 2, 2], array_column($this->api->calls, 'timeout'));
+        self::assertCount(1, $this->store->jobs());
+    }
+
     public function testExplicitAuthorRetryCreatesFreshEventAndJobWithoutRevivingProcessedKeys(): void
     {
         $this->api->issues['acme/one'] = [self::issue(1)];

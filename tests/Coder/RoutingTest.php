@@ -49,9 +49,9 @@ final class RoutingTest extends TestCase
         self::assertSame([], $config->routing->coderRepositories());
         self::assertFalse($config->routing->isCoderRouted('acme/one'));
         self::assertSame(30, $config->pollSeconds);
-        self::assertSame(10, $config->tickBudgetSeconds);
+        self::assertSame(30, $config->tickBudgetSeconds);
         self::assertSame(4, $config->workBudget);
-        self::assertSame(5, $config->requestTimeoutSeconds);
+        self::assertSame(10, $config->requestTimeoutSeconds);
     }
 
     public function testOneTypedMapDefinesExclusiveExecutorsAndTheCoderAllowlist(): void
@@ -99,6 +99,21 @@ final class RoutingTest extends TestCase
         $this->expectException(\InvalidArgumentException::class);
         $this->expectExceptionMessage('cannot exceed');
         new IntakeConfig(new Routing(), '', 30, 2, 4, 3);
+    }
+
+    public function testUnsetRequestTimeoutFallsBackNoHigherThanTheTickBudget(): void
+    {
+        $config = $this->config('CODER_INTAKE_TICK_BUDGET=8');
+
+        self::assertSame(8, $config->tickBudgetSeconds);
+        self::assertSame(8, $config->requestTimeoutSeconds);
+    }
+
+    public function testExplicitRequestTimeoutAboveTheTickBudgetIsStillRejected(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('cannot exceed');
+        $this->config("CODER_INTAKE_TICK_BUDGET=8\nCODER_INTAKE_REQUEST_TIMEOUT=9");
     }
 
     public function testRoutingIsRejectedForRunningEpicsButAllowedWhenPausedBlockedOrDone(): void
