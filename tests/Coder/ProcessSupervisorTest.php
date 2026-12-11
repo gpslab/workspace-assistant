@@ -256,6 +256,34 @@ final class ProcessSupervisorTest extends TestCase
     }
 
     /**
+     * A timeout (or any failure that produced no result) must clear the limit signals, so a merge into
+     * the persisted job diagnostics cannot keep a stale classification from an earlier run — a later
+     * timeout must not be misread as the earlier rate limit.
+     */
+    public function testATimeoutClearsTheLimitSignals(): void
+    {
+        $supervisor = new ProcessSupervisor();
+        $status = $supervisor->run(
+            static fn (): AgentRunner => new TimeoutRunner(),
+            'prompt',
+            null,
+            'timeout-run',
+            $this->root.'/run',
+            10,
+            static function (array $update): void {},
+            static fn (): bool => false,
+        );
+
+        self::assertSame('failed', $status['phase']);
+        self::assertArrayHasKey('limit_class', $status, 'A timeout status must carry an explicit null limit_class.');
+        self::assertArrayHasKey('error_class', $status);
+        self::assertArrayHasKey('error_text', $status);
+        self::assertNull($status['limit_class']);
+        self::assertNull($status['error_class']);
+        self::assertNull($status['error_text']);
+    }
+
+    /**
      * Fork a group leader that setsid()s, spawns an exec'd member with the given environment, then
      * exits, leaving a headless group. Returns the leader pid, the member pid and the durable identity
      * captured while the leader was still alive.

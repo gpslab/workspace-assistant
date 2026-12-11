@@ -55,6 +55,14 @@ final class ControllerDriver
     /** Sentinel appended when the summary is truncated to fit within {@see self::PR_BODY_MAX_BYTES}. */
     private const string PR_BODY_TRUNCATED = '…[truncated]';
 
+    /**
+     * Per-pass budget of the notification dispatch. Notifications are cheap (one sendText each) but
+     * time-sensitive (a quota/long-limit stop must reach the author), so they get their own small
+     * budget instead of sharing the controller job budget, where a backlog of awaiting/published jobs
+     * could starve them on every pass.
+     */
+    private const int NOTIFICATION_MAX_PER_PASS = 10;
+
     private float $lastPollAt = 0.0;
     /** @var \Closure():int */
     private readonly \Closure $clock;
@@ -146,6 +154,25 @@ final class ControllerDriver
         $this->lastPollAt = $now;
         $deadline = $now + $this->config->tickBudgetSeconds;
         $processed = 0;
+        $notified = 0;
+        // Durable Telegram notifications run first and on their own small budget: the worker records
+        // requests, never sends. A quota or long-limit stop is already terminal, so it must not wait
+        // behind a backlog of controller jobs that would exhaust `maxJobs` on every pass. Each send
+        // marks the request sent only after success, so a failed send retries on the next pass and a
+        // re-run never duplicates a sent request.
+        if ($this->notifications !== null) {
+            foreach ($this->notifications->unsent() as $notification) {
+                if ($notified >= self::NOTIFICATION_MAX_PER_PASS || ($this->clock)() >= $deadline) {
+                    break;
+                }
+                ++$notified;
+                try {
+                    $this->notifications->dispatch($notification);
+                } catch (\Throwable $e) {
+                    Log::line("warning: coder notification {$notification['id']} failed: ".$e->getMessage());
+                }
+            }
+        }
         foreach ($this->controllerJobs() as $job) {
             if ($processed >= $this->config->maxJobs || ($this->clock)() >= $deadline) {
                 break;
@@ -177,24 +204,8 @@ final class ControllerDriver
                 Log::line("warning: coder label reconciliation job {$job['id']} failed: ".$e->getMessage());
             }
         }
-        // Durable Telegram notifications: the worker records requests, never sends. This lease-free pass
-        // sends each unsent request and marks it sent only after success, so a failed send retries on the
-        // next pass and a re-run never duplicates a sent request.
-        if ($this->notifications !== null) {
-            foreach ($this->notifications->unsent() as $notification) {
-                if ($processed >= $this->config->maxJobs || ($this->clock)() >= $deadline) {
-                    break;
-                }
-                ++$processed;
-                try {
-                    $this->notifications->dispatch($notification);
-                } catch (\Throwable $e) {
-                    Log::line("warning: coder notification {$notification['id']} failed: ".$e->getMessage());
-                }
-            }
-        }
 
-        return $processed;
+        return $processed + $notified;
     }
 
     /** @param array<string, mixed> $job */

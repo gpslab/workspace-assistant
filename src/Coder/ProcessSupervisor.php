@@ -75,6 +75,7 @@ final class ProcessSupervisor
                     $this->reap($pid);
                     $status['phase'] = 'failed';
                     $status['error'] = 'The overall coder run timeout expired.';
+                    self::clearLimitSignals($status);
 
                     return $status;
                 }
@@ -95,6 +96,7 @@ final class ProcessSupervisor
                     self::terminateGroup($pid);
                     $status['phase'] = 'failed';
                     $status['error'] = 'The coder engine supervisor exited without a durable result.';
+                    self::clearLimitSignals($status);
 
                     return $status;
                 }
@@ -186,6 +188,7 @@ final class ProcessSupervisor
             if ($state === RunnerState::Timeout) {
                 $status['phase'] = 'failed';
                 $status['error'] = $runner->timeoutReason();
+                self::clearLimitSignals($status);
             } else {
                 $answer = $runner->result();
                 $status['phase'] = $answer->isError ? 'failed' : 'done';
@@ -207,6 +210,7 @@ final class ProcessSupervisor
                 'phase' => 'failed', 'engine_pid' => $enginePid,
                 'engine_start_time' => is_int($enginePid) && $enginePid > 0 ? self::processStartTime($enginePid) : null,
                 'session_id' => isset($runner) ? $runner->sessionId() : $sessionId, 'error' => $e->getMessage(),
+                'limit_class' => null, 'error_class' => null, 'error_text' => null,
             ]);
         }
 
@@ -249,6 +253,20 @@ final class ProcessSupervisor
         if (!rename($tmp, $path)) {
             throw new \RuntimeException('Unable to publish coder engine status.');
         }
+    }
+
+    /**
+     * Clear the engine's limit signals on a failure that produced no result, so a merge into the job
+     * diagnostics cannot keep a stale classification from an earlier run (a later timeout must not be
+     * misread as the earlier rate limit).
+     *
+     * @param array<string, mixed> $status
+     */
+    private static function clearLimitSignals(array &$status): void
+    {
+        $status['limit_class'] = null;
+        $status['error_class'] = null;
+        $status['error_text'] = null;
     }
 
     /** @return array{run_id:string,supervisor_pid:int,pgid:int,supervisor_start_time:?string,boot_id:string} */

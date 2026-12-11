@@ -14,9 +14,14 @@ use PHPUnit\Framework\TestCase;
 #[CoversClass(FailureAction::class)]
 final class FailureHandlerTest extends TestCase
 {
-    private function handler(int $notifyAfter = 3, int $cooldown = 300, int $windowRetry = 1800): FailureHandler
+    private function handler(int $notifyAfter = 3, int $cooldown = 300, int $windowRetry = 1800, int $parkCeiling = FailureHandler::RATE_PARK_CEILING): FailureHandler
     {
-        return new FailureHandler($notifyAfter, $cooldown, $windowRetry);
+        return new FailureHandler(
+            rateNotifyAfter: $notifyAfter,
+            rateCooldownSeconds: $cooldown,
+            rateParkCeiling: $parkCeiling,
+            windowRetrySeconds: $windowRetry,
+        );
     }
 
     public function testQuotaIsTerminalBudgetExhaustedWithANotification(): void
@@ -69,11 +74,26 @@ final class FailureHandlerTest extends TestCase
         $state = ['window_first_seen_at' => 100, 'window_seconds' => 5 * 3600];
         $within = $this->handler()->action(new Failure(Failure::WINDOW, windowSeconds: 5 * 3600), 'kimi', 200, $state);
 
+        self::assertSame(FailureAction::PARK, $within->kind);
         self::assertSame(100, $within->state['window_first_seen_at'], 'A window not yet elapsed keeps its first-seen time.');
 
-        // 5 hours elapsed: a fresh window begins.
+        // 5 hours elapsed and still window: escalate instead of parking forever.
         $elapsed = $this->handler()->action(new Failure(Failure::WINDOW, windowSeconds: 5 * 3600), 'kimi', 100 + 5 * 3600, $state);
-        self::assertSame(100 + 5 * 3600, $elapsed->state['window_first_seen_at']);
+        self::assertSame(FailureAction::TERMINAL, $elapsed->kind);
+        self::assertSame('window_exhausted', $elapsed->reason);
+        self::assertSame(Failure::WINDOW, $elapsed->notifyKind);
+    }
+
+    public function testRateEscalatesAfterTheParkCeiling(): void
+    {
+        $handler = $this->handler(parkCeiling: 10);
+        $below = $handler->action(new Failure(Failure::RATE), 'opencode', 100, ['rate_count' => 8]);
+        self::assertSame(FailureAction::PARK, $below->kind, 'Just below the ceiling the job still parks.');
+
+        $at = $handler->action(new Failure(Failure::RATE), 'opencode', 100, ['rate_count' => 9]);
+        self::assertSame(FailureAction::TERMINAL, $at->kind, 'At the ceiling the job escalates instead of parking forever.');
+        self::assertSame('rate_limit_exhausted', $at->reason);
+        self::assertSame(Failure::RATE, $at->notifyKind);
     }
 
     public function testRateParksForRetryAfterWhenTheEngineSurfacesIt(): void

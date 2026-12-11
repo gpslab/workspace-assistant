@@ -18,12 +18,15 @@ final class FailureHandler
 {
     public const int RATE_NOTIFY_AFTER = 3;
     public const int RATE_COOLDOWN_SEC = 300;
+    /** Ceiling on consecutive rate parks: after this many the job escalates instead of parking forever. */
+    public const int RATE_PARK_CEILING = 10;
     public const int WINDOW_RETRY_SEC = 1800;
     public const int WINDOW_FALLBACK_SEC = 3600;
 
     public function __construct(
         private readonly int $rateNotifyAfter = self::RATE_NOTIFY_AFTER,
         private readonly int $rateCooldownSeconds = self::RATE_COOLDOWN_SEC,
+        private readonly int $rateParkCeiling = self::RATE_PARK_CEILING,
         private readonly int $windowRetrySeconds = self::WINDOW_RETRY_SEC,
         private readonly int $windowFallbackSeconds = self::WINDOW_FALLBACK_SEC,
     ) {
@@ -68,11 +71,16 @@ final class FailureHandler
         }
 
         // Kimi: no reset timestamp. Park for the retry interval, repeating until the rolling window
-        // elapses (windowSec from the first-seen error).
+        // elapses (windowSec from the first-seen error); persisting past that point is not a transient
+        // window, so the job escalates instead of parking forever.
         $windowSeconds = $failure->windowSeconds ?? Failure::WINDOW_SEC_DEFAULT;
         $firstSeen = (int) ($state['window_first_seen_at'] ?? $now);
         if ($now - $firstSeen >= $windowSeconds) {
-            $firstSeen = $now;
+            return new FailureAction(
+                FailureAction::TERMINAL,
+                reason: 'window_exhausted',
+                notifyKind: Failure::WINDOW,
+            );
         }
 
         return new FailureAction(
@@ -88,6 +96,15 @@ final class FailureHandler
     private function rateAction(Failure $failure, int $now, array $state): FailureAction
     {
         $count = (int) ($state['rate_count'] ?? 0) + 1;
+        // A rate limit is short-lived; persisting past the ceiling means it is not actually a rate
+        // limit, so the job escalates instead of parking forever.
+        if ($count >= $this->rateParkCeiling) {
+            return new FailureAction(
+                FailureAction::TERMINAL,
+                reason: 'rate_limit_exhausted',
+                notifyKind: Failure::RATE,
+            );
+        }
         $parkUntil = $now + ($failure->retryAfterSeconds ?? $this->rateCooldownSeconds);
 
         return new FailureAction(

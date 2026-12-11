@@ -233,7 +233,7 @@ final class Store
             CREATE TABLE IF NOT EXISTS coder_notifications (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
                 job_id     INTEGER NOT NULL REFERENCES coder_jobs(id) ON DELETE CASCADE,
-                kind       TEXT NOT NULL CHECK (kind IN ('quota', 'long_limit', 'rate', 'environmental')),
+                kind       TEXT NOT NULL CHECK (kind IN ('quota', 'window', 'long_limit', 'rate', 'environmental')),
                 text       TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 sent_at    INTEGER
@@ -1421,7 +1421,7 @@ final class Store
      */
     public function recordNotification(int $jobId, string $kind, string $text, ?int $now = null): int
     {
-        if (!in_array($kind, ['quota', 'long_limit', 'rate', 'environmental'], true)) {
+        if (!in_array($kind, ['quota', 'window', 'long_limit', 'rate', 'environmental'], true)) {
             throw new \InvalidArgumentException("Unknown coder notification kind '{$kind}'.");
         }
         $now ??= time();

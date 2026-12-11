@@ -580,6 +580,23 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertSame(['Top up the balance.'], $telegram->textsTo(100, 0));
     }
 
+    public function testNotificationsAreNotStarvedByAControllerJobBacklog(): void
+    {
+        $telegram = new FakeTelegram();
+        $dispatcher = new NotificationDispatcher($this->store, $telegram, 100, fn (): int => $this->now);
+        $driver = $this->driver(maxJobs: 1, notifications: $dispatcher);
+        // A backlog of controller-owned jobs that would exhaust `maxJobs` on its own.
+        $this->minimalOwnedJob(11, 2);
+        $this->minimalOwnedJob(12, 3);
+        $id = $this->store->enqueue('acme/repo', 'coder/issue-7', 7, diagnostics: ['prompt' => 'Implement fixture'], now: 100);
+        $this->store->recordNotification($id, 'quota', 'Top up the balance.', 100);
+
+        $driver->poll();
+
+        self::assertSame([], $this->store->unsentNotifications(), 'The notification is dispatched before the job loop.');
+        self::assertSame(['Top up the balance.'], $telegram->textsTo(100, 0));
+    }
+
     private function terminalJob(int $issue, string $labelEventId): int
     {
         $id = $this->store->enqueue('acme/repo', 'coder/issue-'.$issue, $issue, diagnostics: [

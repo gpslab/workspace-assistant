@@ -612,10 +612,12 @@ classes:
 - `long_limit` (Claude weekly, Kimi monthly) → terminal stop, no wait, no retry, and a Telegram
   request ("no point waiting for the reset").
 - `window` (Claude session limit, Kimi "N-hour usage limit … window ends") → park the job back on the
-  queue: Claude until the reset moment from the error text, Kimi for 30 minutes, repeating until
-  `window_sec` (5 hours, parsed from "N-hour") elapses.
+  queue: Claude until the reset moment from the error text, Kimi for 30 minutes. A Kimi window that
+  persists past `window_sec` (5 hours, parsed from "N-hour") is not a transient rolling window, so it
+  escalates to a terminal stop.
 - `rate` (429) → park for the surfaced `Retry-After` (or a cooldown) and resume; after 3 consecutive
-  `rate` results a Telegram request is recorded. Rate waits never count against the retry ceiling.
+  `rate` results a Telegram request is recorded, and after the park ceiling (10 consecutive results)
+  the job escalates to a terminal stop. Rate waits never count against the retry ceiling.
 - `environmental` (`.git/config: Permission denied`) → self-heal once by restoring the worker-owned
   worktree and re-installing dependencies; the shared `.git` is never chowned or chmodded. A failed
   self-heal is fail-closed: terminal plus a Telegram request.
@@ -628,8 +630,9 @@ for a park, so a limit wait is a cooldown, not a fix attempt.
 The worker is credential-free and never writes Telegram itself: it only records a request in
 `coder_notifications` (idempotent per job and kind). The controller poll — a lease-free pass in
 `ControllerDriver`, mirroring `LabelReconciler` — reads unsent requests, sends them through the
-credential-bearing `TelegramClient` to the first `ALLOWED_USER_IDS` chat, and marks each `sent` only
-after the send succeeds, so a failed send retries on the next pass and a re-run never duplicates it.
+credential-bearing `TelegramClient` to the first `ALLOWED_USER_IDS` chat (not the task's author),
+and marks each `sent` only after the send succeeds, so a failed send retries on the next pass and a
+re-run never duplicates it.
 
 ## Resource admission and disk-backed TMPDIR
 

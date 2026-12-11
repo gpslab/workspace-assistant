@@ -396,9 +396,8 @@ final class Worker
             // engine signal, so it is classified from the message text alone. An environmental failure
             // self-heals; everything else stays terminal.
             $failure = Failure::classify($this->config->engine, null, null, $e->getMessage(), new ClaudeErrorText(new Locale()));
-            $previous = is_array($diagnostics['failure'] ?? null) ? $diagnostics['failure'] : [];
-            $diagnostics['failure'] = array_merge($previous, ['class' => $failure->class]);
-            $action = $this->failures->action($failure, $this->config->engine, ($this->clock)(), $previous);
+            $diagnostics['failure'] = ['class' => $failure->class];
+            $action = $this->failures->action($failure, $this->config->engine, ($this->clock)());
             if ($action->kind === FailureAction::SELF_HEAL) {
                 return $this->selfHealFailure(
                     $job, $lease, $diagnostics, $runId, $branch, $path, $head, $sessionId, self::issueNumber($job), $tick,
@@ -438,16 +437,24 @@ final class Worker
         \Closure $tick,
     ): LocalResult {
         $jobId = $job['id'];
+        // The engine's own error text, falling back to the status `error` (which is `errorText ?? text`):
+        // the default Claude runner never sets `error_text`, so its limit message arrives only in
+        // `error`. Without the fallback the default engine would classify every limit as `unknown`.
+        $errorText = self::nullableString($diagnostics['error_text'] ?? null)
+            ?? self::nullableString($diagnostics['error'] ?? null);
         $failure = Failure::classify(
             $this->config->engine,
             self::nullableString($diagnostics['limit_class'] ?? null),
             self::nullableString($diagnostics['error_class'] ?? null),
-            self::nullableString($diagnostics['error_text'] ?? null),
+            $errorText,
             new ClaudeErrorText(new Locale()),
         );
         $previous = is_array($diagnostics['failure'] ?? null) ? $diagnostics['failure'] : [];
-        $action = $this->failures->action($failure, $this->config->engine, ($this->clock)(), $previous);
-        $diagnostics['failure'] = array_merge($previous, ['class' => $failure->class], $action->state);
+        // Only the failure state of the same class carries forward, so a rate counter never survives a
+        // window failure (and vice versa): "consecutive" is genuinely consecutive.
+        $carry = ($previous['class'] ?? null) === $failure->class ? $previous : [];
+        $action = $this->failures->action($failure, $this->config->engine, ($this->clock)(), $carry);
+        $diagnostics['failure'] = array_merge(['class' => $failure->class], $action->state);
         if ($action->reason !== null) {
             $diagnostics['failure']['reason'] = $action->reason;
         }
@@ -573,6 +580,7 @@ final class Worker
         return match ($kind) {
             Failure::QUOTA => "The coder task {$task} hit a provider quota/budget limit. Top up the balance to resume.",
             Failure::LONG_LIMIT => "The coder task {$task} hit a long-term provider limit (weekly/monthly). The limit is exhausted — there is no point waiting for the reset.",
+            Failure::WINDOW => "The coder task {$task} hit a rolling usage window that did not reset in time and was stopped.",
             Failure::RATE => "The coder task {$task} is repeatedly rate-limited (429). It will keep retrying with a cooldown.",
             Failure::ENVIRONMENTAL => "The coder task {$task} could not self-heal its environment and was stopped.",
             default => throw new \InvalidArgumentException("Unknown coder notification kind '{$kind}'."),
