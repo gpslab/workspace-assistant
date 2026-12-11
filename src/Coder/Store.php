@@ -849,6 +849,132 @@ final class Store
     }
 
     /**
+     * Controller-owned request of a merge-conflict fix run. It records the leasable fix-run flag and the
+     * per-head attempt counter in ONE transaction, so the per-job ceiling can never be bypassed by a crash
+     * between the two writes: either the fix run is requested and the attempt is counted, or neither happens.
+     * The attempt row is inserted directly as `confirmed` — there is no external side effect to reconcile,
+     * the row is only a durable counter.
+     *
+     * @param array<string, mixed> $evidence       immutable evidence ids (`kind`, `base_ref`, `head`, `base`)
+     * @param array<string, mixed> $diagnostics
+     * @param array<string, mixed> $attemptPayload
+     */
+    public function requestConflictResolveFixRun(
+        string $repository,
+        string $idempotencyKey,
+        int $jobId,
+        int $workerId,
+        string $controllerToken,
+        string $head,
+        array $evidence,
+        array $diagnostics,
+        array $attemptPayload,
+        ?string $lastError = null,
+        ?int $now = null,
+    ): bool {
+        if ($head === '') {
+            throw new \InvalidArgumentException('A conflict-resolve fix run needs the head it fixes.');
+        }
+        if ($idempotencyKey === '') {
+            throw new \InvalidArgumentException('A conflict-resolve fix run needs its idempotency key.');
+        }
+        $now ??= time();
+
+        return $this->transaction(function (\PDO $pdo) use ($repository, $idempotencyKey, $jobId, $workerId, $controllerToken, $head, $evidence, $diagnostics, $attemptPayload, $lastError, $now): bool {
+            $stmt = $pdo->prepare(
+                <<<'SQL'
+                UPDATE coder_jobs
+                   SET state = 'running', fix_run_requested = 1, fix_run_head = :head,
+                       fix_run_base_head = current_head,
+                       fix_run_base_generation = lease_generation,
+                       fix_run_evidence = :evidence, diagnostics = :diagnostics, last_error = :error, updated_at = :now
+                 WHERE id = :job AND state = 'waiting_ci_review'
+                   AND controller_worker_id = :worker AND controller_lease_token = :token
+                   AND cancellation_requested = 0
+                SQL
+            );
+            $stmt->execute([
+                'head' => strtolower($head),
+                'evidence' => json_encode($evidence, JSON_THROW_ON_ERROR),
+                'diagnostics' => json_encode($diagnostics, JSON_THROW_ON_ERROR),
+                'error' => $lastError,
+                'now' => $now,
+                'job' => $jobId,
+                'worker' => $workerId,
+                'token' => $controllerToken,
+            ]);
+            if ($stmt->rowCount() !== 1) {
+                return false;
+            }
+            $pdo->prepare(
+                "INSERT OR IGNORE INTO coder_publications (repository, idempotency_key, job_id, action, state, payload, created_at, updated_at)
+                 VALUES (:repository, :key, :job, 'conflict_resolve', 'confirmed', :payload, :now, :now)"
+            )->execute([
+                'repository' => $repository,
+                'key' => $idempotencyKey,
+                'job' => $jobId,
+                'payload' => json_encode($attemptPayload, JSON_THROW_ON_ERROR),
+                'now' => $now,
+            ]);
+
+            return true;
+        });
+    }
+
+    /**
+     * Escalate a running conflict-resolution fix run back to `awaiting_action` for a human decision —
+     * a conflict the engine cannot resolve without dropping a side, or a rebase. It releases the worker
+     * slot and establishes durable controller ownership exactly like a publication request does, so the
+     * controller can poll the already-open pull request toward `merged`/`closed` and worker recovery
+     * can never requeue the escalated job. The fresh controller token is never handed to the worker.
+     *
+     * @param array<string, mixed> $diagnostics
+     */
+    public function escalateFixRunToAwaitingAction(int $jobId, int $workerId, string $leaseToken, int $leaseGeneration, array $diagnostics, string $lastError, ?int $now = null): bool
+    {
+        $now ??= time();
+        // The fix run removed the original `local_result`; record a minimal one so the controller can
+        // rebuild a consistent publication request (the gate compares its lease_generation) and drive the
+        // already-open pull request to its terminal state, exactly like a publication request does.
+        $diagnostics['local_result'] = ['kind' => 'escalated', 'lease_generation' => $leaseGeneration];
+
+        return $this->transaction(function (\PDO $pdo) use ($jobId, $workerId, $leaseToken, $diagnostics, $lastError, $now): bool {
+            $controllerToken = bin2hex(random_bytes(16));
+            $controllerExpires = $now + 300;
+            $stmt = $pdo->prepare(
+                <<<'SQL'
+                UPDATE coder_jobs
+                   SET state = 'awaiting_action', diagnostics = :diagnostics, last_error = :error, updated_at = :now,
+                       controller_worker_id = :worker, controller_lease_token = :token, controller_lease_expires_at = :expires,
+                       worker_id = NULL, lease_token = NULL, leased_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL,
+                       fix_run_requested = 0, fix_run_head = NULL, fix_run_base_head = NULL, fix_run_base_generation = 0,
+                       fix_run_evidence = '{}'
+                 WHERE id = :job AND worker_id = :worker AND lease_token = :lease
+                   AND lease_expires_at > :now AND state IN ('starting', 'running')
+                   AND cancellation_requested = 0
+                SQL
+            );
+            $stmt->execute([
+                'diagnostics' => json_encode($diagnostics, JSON_THROW_ON_ERROR),
+                'error' => $lastError,
+                'now' => $now,
+                'worker' => $workerId,
+                'token' => $controllerToken,
+                'expires' => $controllerExpires,
+                'job' => $jobId,
+                'lease' => $leaseToken,
+            ]);
+            if ($stmt->rowCount() !== 1) {
+                return false;
+            }
+            $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE active_job_id = :job')
+                ->execute(['now' => $now, 'job' => $jobId]);
+
+            return true;
+        });
+    }
+
+    /**
      * The controller's own unguessable token and expiry, read directly from storage. The general
      * `job()`/`jobs()` read model never exposes this token, so the worker cannot see it.
      *

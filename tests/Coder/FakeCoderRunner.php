@@ -63,6 +63,17 @@ final class FakeCoderRunner implements AgentRunner
             $composer = json_decode((string) file_get_contents($this->worktree.'/composer.json'), true, 512, JSON_THROW_ON_ERROR);
             $composer['require']['example/package'] = '^1.0';
             file_put_contents($this->worktree.'/composer.json', json_encode($composer, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR)."\n");
+        } elseif ($this->mode === 'merge') {
+            // Simulate the engine resolving a merge conflict: merge the shared repository's moved
+            // `master` into the branch with the explicit `#<N>: resolve merge conflict with <base>`
+            // subject the prompt requires (never the default "Merge branch …" subject).
+            preg_match('/issue number is (\d+)/', $prompt, $match);
+            $issue = $match[1] ?? '7';
+            $this->git(['merge', '-m', '#'.$issue.': resolve merge conflict with master', 'master']);
+        } elseif ($this->mode === 'rebase') {
+            // Simulate the engine rebasing instead of merging: HEAD becomes a linear commit with no second
+            // parent, so the worker's topology guard must escalate the resolution to unresolvable.
+            $this->git(['rebase', 'master']);
         } elseif ($this->mode === 'tamper') {
             $composer = json_decode((string) file_get_contents($this->worktree.'/composer.json'), true, 512, JSON_THROW_ON_ERROR);
             $composer['scripts']['test'] = 'true';

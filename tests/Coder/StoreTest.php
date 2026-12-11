@@ -1087,6 +1087,48 @@ final class StoreTest extends TestCase
         self::assertNull($this->job($queued)['do_it_label_resolved_at']);
     }
 
+    public function testEscalateFixRunToAwaitingActionReleasesWorkerAndEstablishesControllerOwnership(): void
+    {
+        $this->store->registerWorker(1);
+        $id = $this->store->enqueue('example/repo', 'coder/fix-run');
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->updateContext($id, 1, $lease['lease_token'], currentHead: 'head-sha', diagnostics: [
+            'prompt' => 'Implement', 'local_result' => ['kind' => 'publication_request'],
+        ], now: 101));
+        self::assertTrue($this->store->transition($id, Store::AWAITING_ACTION, 1, $lease['lease_token'], 102));
+        $controller = $this->store->controllerLease($id, 1);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->transitionToWaitingCiReview($id, 1, $controller['token'], 103));
+        self::assertTrue($this->store->requestFixRun(
+            $id, 1, $controller['token'], 'head-sha', ['kind' => 'merge_conflict', 'base' => 'base-sha', 'base_ref' => 'master'],
+            ['ci' => ['classification' => 'merge_conflict']], null, 104,
+        ));
+        $fixLease = $this->store->assignFixRun(1, 300, 110);
+        self::assertNotNull($fixLease);
+
+        self::assertTrue($this->store->escalateFixRunToAwaitingAction(
+            $id, 1, $fixLease['lease_token'], $fixLease['lease_generation'], ['ci' => ['classification' => 'merge_conflict_unresolvable']],
+            'Coder CI: merge_conflict_unresolvable', 111,
+        ));
+
+        $job = $this->job($id);
+        self::assertSame(Store::AWAITING_ACTION, $job['state']);
+        self::assertNull($job['worker_id'], 'The worker slot is released on escalation.');
+        self::assertFalse($job['fix_run_requested']);
+        self::assertSame('merge_conflict_unresolvable', $job['diagnostics']['ci']['classification'] ?? null);
+        self::assertSame('escalated', $job['diagnostics']['local_result']['kind'] ?? null);
+        self::assertSame($fixLease['lease_generation'], $job['diagnostics']['local_result']['lease_generation'] ?? null);
+        self::assertSame('Coder CI: merge_conflict_unresolvable', $job['last_error']);
+        $newController = $this->store->controllerLease($id, 1);
+        self::assertNotNull($newController, 'A fresh controller lease is established on escalation.');
+        self::assertNotSame($controller['token'], $newController['token']);
+        self::assertNull($this->worker(1)['active_job_id'], 'The worker capacity is released.');
+        // Worker recovery must never requeue the escalated (controller-owned) job.
+        self::assertSame([], $this->store->reconcileExpiredLeases(120));
+        self::assertSame(Store::AWAITING_ACTION, $this->job($id)['state']);
+    }
+
     /** @return array<string, mixed> */
     private function job(int $id): array
     {

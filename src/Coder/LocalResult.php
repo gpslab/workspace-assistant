@@ -10,6 +10,8 @@ final readonly class LocalResult
     public const string CANCELLED = 'cancelled';
     public const string FAILED = 'failed';
     public const string LEASE_LOST = 'lease_lost';
+    /** The job moved to `awaiting_action` for a human decision (no publication request). */
+    public const string ESCALATED = 'escalated';
 
     /** @param array<string, mixed> $details */
     public function __construct(

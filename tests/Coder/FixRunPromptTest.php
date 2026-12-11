@@ -73,6 +73,27 @@ final class FixRunPromptTest extends TestCase
         self::assertStringContainsString('#7: <short description of what this commit does>', $prompt);
     }
 
+    public function testMergeConflictPromptInstructsMergeNotRebaseWithExplicitSubject(): void
+    {
+        $prompt = FixRunPrompt::build($this->store, [
+            'id' => 1,
+            'issue_number' => 7,
+            'fix_run_evidence' => [
+                'kind' => FixRunPrompt::KIND_MERGE_CONFLICT,
+                'base_ref' => 'master',
+                'head' => self::SHA,
+            ],
+        ], []);
+
+        self::assertStringContainsString('merge conflict', $prompt);
+        self::assertStringContainsString('git merge', $prompt);
+        self::assertStringContainsString('never rebase', strtolower($prompt));
+        self::assertStringContainsString('git merge --no-commit', $prompt);
+        self::assertStringContainsString('#7: resolve merge conflict with master', $prompt);
+        self::assertStringContainsString('ancestors of the merge commit', $prompt);
+        self::assertStringContainsString(self::SHA, $prompt);
+    }
+
     public function testFindingPromptRejectsAnUnrecordedFindingId(): void
     {
         $this->expectException(\RuntimeException::class);

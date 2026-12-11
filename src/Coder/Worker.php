@@ -162,6 +162,7 @@ final class Worker
         $jobId = $job['id'];
         $diagnostics = $job['diagnostics'];
         $isFixRun = (bool) ($job['fix_run_requested'] ?? false);
+        $fixRunKind = $job['fix_run_evidence']['kind'] ?? null;
         $path = $this->config->worktreeDir.'/job-'.$jobId;
         $branch = Worktree::branch($jobId);
         $sessionId = self::nullableString($job['session_id']);
@@ -179,7 +180,8 @@ final class Worker
             if ($isFixRun) {
                 $diagnostics = $this->resetForFixRun($job, $diagnostics);
             }
-            $prepared = $this->worktrees->prepare($jobId, $issueNumber, self::nullableString($diagnostics['base_head'] ?? null), $tick);
+            $baseHead = $this->mergeConflictResumeBaseHead($job, $path, self::nullableString($diagnostics['base_head'] ?? null), $tick);
+            $prepared = $this->worktrees->prepare($jobId, $issueNumber, $baseHead, $tick);
             $path = $prepared['path'];
             $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
             $diagnostics = array_merge($diagnostics, $prepared, [
@@ -248,6 +250,57 @@ final class Worker
                 }
                 if ($sessionId === null) {
                     throw new \RuntimeException('The coder engine returned no resumable session id.');
+                }
+                // A merge-conflict fix run merges the latest base into the branch. Advance the diff
+                // scope to the merged base head before the author/subject gate runs, so reconcile(),
+                // changedFiles() and DiffGuard diff only the coder's own commits plus the merge commit
+                // — never the foreign base commits the merge brought in. The topology guard verifies
+                // both sides survive the merge. The pre-merge head is the stored conflicted head (never
+                // the current worktree HEAD), and the advanced base head is persisted immediately, so a
+                // restart or lease expiry after the engine committed the merge resumes over the advanced
+                // scope instead of re-reconciling the foreign base commits.
+                if ($isFixRun && $fixRunKind === FixRunPrompt::KIND_MERGE_CONFLICT) {
+                    $evidence = $job['fix_run_evidence'] ?? [];
+                    $mergeBase = $evidence['base'] ?? null;
+                    $preMergeHead = $evidence['head'] ?? null;
+                    $baseRef = $evidence['base_ref'] ?? null;
+                    if (!is_string($mergeBase) || $mergeBase === '') {
+                        throw new \RuntimeException('A merge-conflict fix run requires the recorded base head.');
+                    }
+                    if (!is_string($preMergeHead) || $preMergeHead === '') {
+                        throw new \RuntimeException('A merge-conflict fix run requires the recorded conflicted head.');
+                    }
+                    if (!is_string($baseRef) || $baseRef === '') {
+                        throw new \RuntimeException('A merge-conflict fix run requires the recorded base branch ref.');
+                    }
+                    try {
+                        $merge = $this->worktrees->verifyMergeConflictResolution($path, $preMergeHead, $mergeBase, $baseRef, $tick);
+                    } catch (MergeConflictUnresolvable $e) {
+                        // A conflict the engine cannot resolve without dropping a side (or a rebase)
+                        // falls back to `awaiting_action`; only there does a human decide. A transient git
+                        // failure is a plain RuntimeException and propagates to the retry path, never here.
+                        $ci = is_array($diagnostics['ci'] ?? null) ? $diagnostics['ci'] : [];
+                        $ci['classification'] = 'merge_conflict_unresolvable';
+                        $diagnostics['ci'] = $ci;
+                        $diagnostics['merge_conflict_error'] = $e->getMessage();
+                        if ($this->store->escalateFixRunToAwaitingAction(
+                            $jobId, $this->workerId, $lease['lease_token'], $lease['lease_generation'], $diagnostics, 'Coder CI: merge_conflict_unresolvable', ($this->clock)(),
+                        )) {
+                            return new LocalResult(LocalResult::ESCALATED, $jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
+                        }
+                        throw $e;
+                    }
+                    $prepared['base_head'] = $merge['base_head'];
+                    $diagnostics['base_head'] = $merge['base_head'];
+                    $diagnostics['merge_conflict'] = [
+                        'merge_commit' => $merge['merge_commit'],
+                        'base_head' => $merge['base_head'],
+                        'pre_merge_head' => $preMergeHead,
+                    ];
+                    // Persist the advanced scope immediately, so a crash between here and the next
+                    // reconcile cannot leave a resumed run reconciling over the foreign base commits.
+                    $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
+                    $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Merge-conflict base advanced');
                 }
                 // Untrusted engine work may switch branches or create commits with another identity.
                 $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
@@ -356,8 +409,9 @@ final class Worker
                 $diagnostics = $job['diagnostics'] ?? [];
                 $this->reconcileProcesses($diagnostics);
                 if ($job !== null && isset($diagnostics['base_head'], $diagnostics['branch']) && is_string($diagnostics['base_head']) && is_string($diagnostics['branch'])) {
-                    $prepared = $this->worktrees->prepare($jobId, self::issueNumber($job), $diagnostics['base_head']);
-                    $this->worktrees->reconcile($prepared['path'], $diagnostics['branch'], $diagnostics['base_head'], self::issueNumber($job), $jobId);
+                    $baseHead = $this->mergeConflictResumeBaseHead($job, $this->worktreePath($jobId), $diagnostics['base_head']);
+                    $prepared = $this->worktrees->prepare($jobId, self::issueNumber($job), $baseHead);
+                    $this->worktrees->reconcile($prepared['path'], $diagnostics['branch'], $prepared['base_head'], self::issueNumber($job), $jobId);
                 }
                 $requeue = true;
             } catch (\Throwable $e) {
@@ -373,6 +427,33 @@ final class Worker
                 $this->store->requeue($jobId, ($this->clock)());
             }
         }
+    }
+
+    /**
+     * Compute the base head for a merge-conflict fix-run resume. If the worktree already contains the merge
+     * commit (a previous run was interrupted after the engine committed it), verify it and return the
+     * advanced base head; otherwise return the stored base head, so the first reconcile never runs over the
+     * foreign base commits the merge brought in.
+     *
+     * @param array<string, mixed> $job
+     * @param \Closure():void|null $onTick
+     */
+    private function mergeConflictResumeBaseHead(array $job, string $path, ?string $storedBaseHead, ?\Closure $onTick = null): ?string
+    {
+        $evidence = $job['fix_run_evidence'] ?? [];
+        if (($evidence['kind'] ?? null) !== FixRunPrompt::KIND_MERGE_CONFLICT || !is_dir($path)) {
+            return $storedBaseHead;
+        }
+        $base = $evidence['base'] ?? null;
+        $preMergeHead = $evidence['head'] ?? null;
+        $baseRef = $evidence['base_ref'] ?? null;
+        if (!is_string($base) || $base === '' || !is_string($preMergeHead) || $preMergeHead === ''
+            || !is_string($baseRef) || $baseRef === '') {
+            return $storedBaseHead;
+        }
+        $advanced = $this->worktrees->advancedMergeConflictBase($path, $preMergeHead, $base, $baseRef, $onTick);
+
+        return $advanced['base_head'] ?? $storedBaseHead;
     }
 
     /** @param array<string, mixed> $diagnostics */

@@ -368,17 +368,33 @@ cold reviewer receives `ready_for_review`.
 
 Before it reads any checks the controller reads the PR's REST `mergeable`/`mergeable_state` from the
 already-fetched PR object and, when the PR is *definitively* conflicted (`mergeable === false` or
-`mergeable_state === 'dirty'`), escalates to `awaiting_action` with a `merge_conflict` classification
-immediately — a conflicting head never gets check runs, so the pending ceiling would otherwise be
-waited out in full. `mergeable === null` / `mergeable_state === 'unknown'` (not computed yet) and
-`blocked`/`unstable` are not conflicts, so a fresh push or a PR waiting on required checks keeps
-waiting. The conflict check fires during the draft phase (a never-green conflicted PR stays a draft),
-records `mergeable`, `mergeable_state`, head and base in `diagnostics.ci`, and posts an author-visible,
-idempotent `merge conflict` comment on the pull request (`PublicationController::respondToPullRequest`,
-not the author's issue). The same re-check runs immediately before the ready write, so a base move
-between the first fetch and the ready publication cannot mark a now-conflicted PR ready. The coder
-never rebases or auto-resolves: the author merges the latest base and pushes, and `lifecycle->poll()`
-reaches `merged`/`closed` from the sticky `awaiting_action`.
+`mergeable_state === 'dirty'`), requests a coder fix run of the "resolve merge conflict" kind instead
+of parking the job in `awaiting_action` — a conflicting head never gets check runs, so the pending
+ceiling would otherwise be waited out in full. `mergeable === null` / `mergeable_state === 'unknown'`
+(not computed yet) and `blocked`/`unstable` are not conflicts, so a fresh push or a PR waiting on
+required checks keeps waiting. The conflict check fires during the draft phase (a never-green
+conflicted PR stays a draft) and records `mergeable`, `mergeable_state`, head, base and `base_ref` in
+`diagnostics.ci`. The same re-check runs immediately before the ready write, so a base move between
+the first fetch and the ready publication cannot mark a now-conflicted PR ready.
+
+The conflict-resolution fix run reuses the existing fix-run slot and idempotency
+(`fix_run_requested` / `fix_run_head` / `fix_run_base_head` / `fix_run_base_generation` /
+`fix_run_evidence`), so a crash mid-merge resumes without a duplicate. In the job's worktree the run
+fetches the latest base and merges it (`git merge`, never rebase — rebasing violates the coder's
+no-rebase hygiene), discovers the conflicting files itself via a merge dry-run (`git merge
+--no-commit` / `git merge-tree`; the REST PR object carries no conflicting-files list), resolves each
+conflict by reading both the job's own change and the conflicting base change, and commits with the
+explicit `#<N>: resolve merge conflict with <base>` subject — never the default "Merge branch …"
+subject, which would fail the author/subject gate. The run advances the stored `base_head` to the
+merged base head before the next `reconcile()`, so the author/subject gate and the `changedFiles()` /
+`DiffGuard` diff scope apply to the coder's own commits plus the merge commit, never the foreign base
+commits the merge brought in. A deterministic topology guard runs after the merge: both the pre-merge
+head and the merged base must remain ancestors of the merge commit (`git merge-base --is-ancestor`),
+so a side can never be silently dropped; semantic preservation is then verified by the full test suite.
+The attempt is counted per job (each attempt produces a new head) through a durable publication row and
+bounded by `CODER_CI_CONFLICT_RESOLVE_ATTEMPTS` (default 3); after the ceiling — or when the topology
+guard fails, or the full suite stays red after a resolution — the job falls back to `awaiting_action`
+with a `merge_conflict_ceiling` classification, and only there does a human decide.
 
 `Coder\Ci\CheckClassifier` is a pure, I/O-free classifier with fixed constant tables. Green means
 `success`, `neutral` or `skipped`. Each non-green check of the current head is classified first-match:
@@ -425,12 +441,12 @@ Red default-branch CI remains outside the standalone worker.
 
 ## Follow-up fix runs
 
-A controller-requested fix run (a red CI classification from `CiController`, or an accepted finding)
-is executable by the worker. `Store::requestFixRun()` records the request in one transaction: the
-durable `fix_run_requested` flag (no new job state), the target head (`fix_run_head`), the head the job
-had when the run was requested (`fix_run_base_head`), the lease generation the job had then
-(`fix_run_base_generation`) and the immutable evidence ids (the CI event key or the finding ids), and
-moves the job to `running`. The job's worker slot was released when it became controller-owned
+A controller-requested fix run (a red CI classification from `CiController`, a merge conflict, or an
+accepted finding) is executable by the worker. `Store::requestFixRun()` records the request in one
+transaction: the durable `fix_run_requested` flag (no new job state), the target head (`fix_run_head`),
+the head the job had when the run was requested (`fix_run_base_head`), the lease generation the job had
+then (`fix_run_base_generation`) and the immutable evidence ids (the CI event key, the finding ids, or
+the merge-conflict `kind`/`base_ref`/`base`), and moves the job to `running`. The job's worker slot was released when it became controller-owned
 (`worker_id IS NULL`), so a free worker re-acquires it through `Store::assignFixRun()`, which calls
 `freeWorker()`, captures the worker slot itself, issues a fresh lease generation and moves it to
 `starting`; after a crash the lease expires and any free worker takes the run over, moving the worker

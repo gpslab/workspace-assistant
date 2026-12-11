@@ -144,6 +144,75 @@ SHELL;
     }
 
     /**
+     * Verify a merge-conflict resolution after the engine merged the base. The worker (not the engine)
+     * fetches the base ref from origin and requires the merged base to lie on that fetched lineage, so an
+     * engine-authored commit smuggled in as the merge's second parent can never skip the author/subject
+     * gate and the DiffGuard. The merge commit is found by a first-parent walk — the engine may commit a
+     * follow-up fix on top of the merge — and both the pre-merge branch head and the recorded base must
+     * remain ancestors of the merged base, so a side can never be silently dropped.
+     *
+     * @param string $preMergeHead the branch head before the engine merged the base
+     * @param string $base         the base head the controller recorded for the conflict
+     * @param string $baseRef      the base branch ref (e.g. `master`) to fetch from origin
+     *
+     * @return array{base_head:string, merge_commit:string} the merged base head (the new diff-scope base head) and the merge commit
+     */
+    public function verifyMergeConflictResolution(string $path, string $preMergeHead, string $base, string $baseRef, ?\Closure $onTick = null): array
+    {
+        // Fetch the base ref ourselves, so the merged base is verified against what origin actually has —
+        // never a commit the untrusted engine picked.
+        $this->git($path, ['fetch', 'origin', $baseRef], $onTick);
+        $remoteBase = $this->git($path, ['rev-parse', 'origin/'.$baseRef], $onTick);
+
+        $merge = $this->git($path, ['rev-list', '--first-parent', '--merges', '--max-count=1', $preMergeHead.'..HEAD'], $onTick);
+        if ($merge === '') {
+            throw new MergeConflictUnresolvable('The merge conflict was not resolved by a plain merge commit (no merge commit on the branch); a rebase, squash or reset is not a resolution.');
+        }
+        $secondParent = $this->git($path, ['rev-parse', $merge.'^2'], $onTick);
+
+        $this->assertAncestor($path, $preMergeHead, $merge, 'the pre-merge head', $onTick);
+        // The recorded base must still be an ancestor of the merged base (the resolution did not go backwards).
+        $this->assertAncestor($path, $base, $secondParent, 'the recorded base', $onTick);
+        // The merged base must lie on the fetched base lineage (it is not an engine-authored side commit).
+        $this->assertAncestor($path, $secondParent, $remoteBase, 'the fetched base', $onTick);
+
+        return ['base_head' => strtolower($secondParent), 'merge_commit' => $merge];
+    }
+
+    /**
+     * Resume helper for a merge-conflict fix run: if the worktree already contains the merge commit (a
+     * previous run was interrupted after the engine committed it), verify it and return the advanced base
+     * head; otherwise return null, so the caller keeps the stored base head. The cheap `rev-list` probe
+     * avoids fetching origin on a fresh run that has not merged yet.
+     *
+     * @param string $preMergeHead the stored conflicted head
+     * @param string $base         the recorded base head
+     * @param string $baseRef      the base branch ref (e.g. `master`)
+     *
+     * @return array{base_head:string, merge_commit:string}|null
+     */
+    public function advancedMergeConflictBase(string $path, string $preMergeHead, string $base, string $baseRef, ?\Closure $onTick = null): ?array
+    {
+        $merge = $this->git($path, ['rev-list', '--first-parent', '--merges', '--max-count=1', $preMergeHead.'..HEAD'], $onTick);
+        if ($merge === '') {
+            return null;
+        }
+
+        return $this->verifyMergeConflictResolution($path, $preMergeHead, $base, $baseRef, $onTick);
+    }
+
+    /**
+     * @param \Closure():void|null $onTick
+     */
+    private function assertAncestor(string $path, string $ancestor, string $descendant, string $label, ?\Closure $onTick = null): void
+    {
+        $result = Process::run(['git', 'merge-base', '--is-ancestor', $ancestor, $descendant], $path, 30, $this->environment, $onTick);
+        if ($result['exit'] !== 0) {
+            throw new MergeConflictUnresolvable("The merge conflict resolution dropped {$label}; history will not be rewritten.");
+        }
+    }
+
+    /**
      * @param \Closure():void|null $onTick
      *
      * @return array{head:string, committed:bool}
