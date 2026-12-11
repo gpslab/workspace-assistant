@@ -66,7 +66,7 @@ final class Worker
         ExecutionEnvironment::apply();
         $this->clock = $clock ?? time(...);
         $this->runnerFactory = $runnerFactory ?? fn (string $worktree): AgentRunner => $this->runner($worktree);
-        $this->diagnosisRunnerFactory = $diagnosisRunnerFactory ?? $this->runnerFactory;
+        $this->diagnosisRunnerFactory = $diagnosisRunnerFactory ?? fn (string $worktree): AgentRunner => $this->runner($worktree, true);
         $this->worktrees = new Worktree($config->repository, $config->worktreeDir, $config->authorName, $config->authorEmail, $config->commitTrailers);
         $this->supervisor = $supervisor ?? new ProcessSupervisor();
         $this->checks = $checks ?? new CheckRunner($config->checkTimeout);
@@ -1184,8 +1184,14 @@ final class Worker
      * Claude's PreToolUse hook, OpenCode's always-on plugin or Kimi's `bin/kimi-hook.php`, and
      * `GitHooks::ENV_FILE_ENV` is passed on every engine so the guard reads the coder env, never the
      * bot's secret-bearing `.env`. The PM gate stays off because no gate-kind variable is set.
+     *
+     * `$readOnly` (the failure-diagnosis runner) forces the read-only permission mode where the engine
+     * has one — Claude's `--permission-mode plan` — so a diagnosis whose prompt carries untrusted
+     * failure text cannot change files or run commands. OpenCode and Kimi have no read-only switch
+     * (see `Installer::OPENCODE_WARNING` / `KIMI_WARNING`), so for them the empty scratch directory and
+     * the guard are the only confinement.
      */
-    private function runner(string $worktree): AgentRunner
+    private function runner(string $worktree, bool $readOnly = false): AgentRunner
     {
         $extraEnv = [...$this->config->engineEnvironment(), GitHooks::ENV_FILE_ENV => $this->config->envFile];
         $params = match ($this->config->engine) {
@@ -1216,7 +1222,7 @@ final class Worker
                 bin: $this->config->claudeBin,
                 repoPath: $worktree,
                 timeout: 0,
-                extraArgs: $this->config->claudeExtraArgs,
+                extraArgs: $readOnly ? ['--permission-mode', 'plan'] : $this->config->claudeExtraArgs,
                 mode: SystemPrompt::MODE_ARCH,
                 settingsJson: $this->secretGuardSettings(),
                 extraEnv: $extraEnv,

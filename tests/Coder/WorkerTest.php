@@ -945,6 +945,19 @@ final class WorkerTest extends TestCase
         ]], $settings['hooks']['PreToolUse'][0]['hooks']);
     }
 
+    public function testDiagnosisRunnerIsReadOnlyOnClaude(): void
+    {
+        $worker = new Worker($this->config(), $this->store);
+        $runner = (new \ReflectionMethod(Worker::class, 'runner'))->invoke($worker, $this->repository, true);
+        self::assertInstanceOf(ClaudeRunner::class, $runner);
+        $extraArgs = (new \ReflectionProperty(ClaudeRunner::class, 'extraArgs'))->getValue($runner);
+        self::assertSame(
+            ['--permission-mode', 'plan'],
+            $extraArgs,
+            'The diagnosis must run read-only (plan), never with --dangerously-skip-permissions.',
+        );
+    }
+
     public function testRunnerBuildsTheConfiguredEngine(): void
     {
         $engines = [
