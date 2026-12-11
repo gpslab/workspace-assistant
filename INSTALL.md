@@ -521,6 +521,16 @@ the diagnostic retention (`CODER_DIAGNOSTIC_RETENTION_SECONDS`) are enforced by 
 settings describe the standalone lane only; no production service, OS user, credential or systemd
 install is configured by the package.
 
+A failed engine run is classified before any further engine work: `Coder\Failure` maps the engine's
+limit signals (persisted by `ProcessSupervisor`) to `quota`/`window`/`long_limit`/`rate`/
+`environmental`/`code`/`unknown`, and `Coder\FailureHandler` maps the limit/environmental classes to
+fixed rules that never invoke the LLM — a `quota` (reason `budget_exhausted`) and a `long_limit`
+stop terminally, a `window`/`rate` parks the job on the queue until the reset/cooldown, and an
+`environmental` failure self-heals once by restoring the worker-owned worktree (never chowning or
+chmodding the shared `.git`). The worker is credential-free and never writes Telegram itself: it only
+records a request in the `coder_notifications` table, and the controller pass sends it to the first
+`ALLOWED_USER_IDS` chat, marking it sent only after the send succeeds.
+
 ### Standalone coder status
 
 `php bin/coder-status.php [--state-dir=<dir>]` prints a read-only report of the durable coder store

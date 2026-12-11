@@ -119,7 +119,10 @@ stable integer ids. Job rows retain repository, issue and pull-request numbers, 
 session id, current head, diagnostics, progress, errors, retry/dispute counters, cancellation and
 lease history. The generic `job()`/`jobs()` read model omits worker and controller lease tokens; only
 `assign()` returns a newly issued worker token to its owner. Processed intake keys are unique per
-repository; retry and dispute records are separate rows and never implicitly change job state.
+repository; retry and dispute records are separate rows and never implicitly change job state. A
+`retry_after` column records the moment a limit-parked job may next be assigned; `assign()` skips it
+until then. Durable Telegram notification requests live in the separate `coder_notifications` table
+(never a `coder_job_events` kind, whose CHECK stays `('retry','dispute')`).
 
 ## Lifecycle and leases
 
@@ -589,6 +592,44 @@ reconciler only marks it resolved. A transient read, comment or removal error le
 the next pass retries. A permanent HTTP refusal (403/404/410 — a deleted or transferred issue, or revoked
 repository access) resolves the job instead of retrying forever, and a repository no longer routed to the
 coder is skipped entirely, so a stuck job can never starve newer terminal jobs across passes.
+
+## Engine failure classification and Telegram notifications
+
+A failed engine run is classified before any further engine (LLM) work. `Coder\Failure` maps the
+engine's structured limit signals — `limit_class`/`error_class`/`error_text`, persisted by
+`ProcessSupervisor` from `RunAnswer` — into a closed class set: `quota`, `window`, `long_limit`,
+`rate`, `environmental`, `code` and `unknown`. The classifier is engine-aware: opencode reads
+`limit_class` (rate/quota) plus the error text; claude is text-only through `ClaudeErrorText`
+(`parseLimit`/`foreignLimit`); kimi reads `limit_class` + `error_class` + `error_text`. The window-phrase
+check runs strictly before the quota-word check, because the verbatim Kimi window message carries both
+"window ends" and the word "quota".
+
+`Coder\FailureHandler` is the rule layer, which never invokes an LLM for the limit/environmental
+classes:
+
+- `quota` → terminal `failed` with reason `budget_exhausted`, no retry, no LLM, and a Telegram
+  request "top up the balance".
+- `long_limit` (Claude weekly, Kimi monthly) → terminal stop, no wait, no retry, and a Telegram
+  request ("no point waiting for the reset").
+- `window` (Claude session limit, Kimi "N-hour usage limit … window ends") → park the job back on the
+  queue: Claude until the reset moment from the error text, Kimi for 30 minutes, repeating until
+  `window_sec` (5 hours, parsed from "N-hour") elapses.
+- `rate` (429) → park for the surfaced `Retry-After` (or a cooldown) and resume; after 3 consecutive
+  `rate` results a Telegram request is recorded. Rate waits never count against the retry ceiling.
+- `environmental` (`.git/config: Permission denied`) → self-heal once by restoring the worker-owned
+  worktree and re-installing dependencies; the shared `.git` is never chowned or chmodded. A failed
+  self-heal is fail-closed: terminal plus a Telegram request.
+- `code`/`unknown` → an LLM diagnosis (a later task); for now they fall through to the ordinary
+  terminal failure.
+
+Parking releases the worker slot and records `retry_after`; the worker never increments `retry_count`
+for a park, so a limit wait is a cooldown, not a fix attempt.
+
+The worker is credential-free and never writes Telegram itself: it only records a request in
+`coder_notifications` (idempotent per job and kind). The controller poll — a lease-free pass in
+`ControllerDriver`, mirroring `LabelReconciler` — reads unsent requests, sends them through the
+credential-bearing `TelegramClient` to the first `ALLOWED_USER_IDS` chat, and marks each `sent` only
+after the send succeeds, so a failed send retries on the next pass and a re-run never duplicates it.
 
 ## Resource admission and disk-backed TMPDIR
 
