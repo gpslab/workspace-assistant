@@ -744,6 +744,34 @@ final class WorkerTest extends TestCase
         self::assertFalse((new \ReflectionProperty(KimiRunner::class, 'withAgents'))->getValue($kimi));
     }
 
+    /**
+     * The coder disables the built-in web tools for the opencode run only: the opencode runner gets
+     * `disableWebTools: true`, and no claude/kimi params carry the flag. This is the positive control
+     * for the coder-side wiring — dropping `disableWebTools: true` from `Worker::runner()` fails it.
+     */
+    public function testRunnerDisablesWebToolsOnlyForTheOpencodeCoderRun(): void
+    {
+        $opencode = (new \ReflectionMethod(Worker::class, 'runner'))->invoke(
+            new Worker($this->config(engine: 'opencode'), $this->store),
+            $this->repository,
+        );
+        self::assertInstanceOf(OpencodeRunner::class, $opencode);
+        self::assertTrue((new \ReflectionProperty(OpencodeRunner::class, 'disableWebTools'))->getValue($opencode));
+
+        // The claude and kimi runners have no such flag: the coder only disables web tools on opencode.
+        $claude = (new \ReflectionMethod(Worker::class, 'runner'))->invoke(
+            new Worker($this->config(engine: 'claude'), $this->store),
+            $this->repository,
+        );
+        self::assertInstanceOf(ClaudeRunner::class, $claude);
+
+        $kimi = (new \ReflectionMethod(Worker::class, 'runner'))->invoke(
+            new Worker($this->config(engine: 'kimi'), $this->store),
+            $this->repository,
+        );
+        self::assertInstanceOf(KimiRunner::class, $kimi);
+    }
+
     public function testSecretGuardBlocksTheLocalCommit(): void
     {
         $id = $this->enqueue();

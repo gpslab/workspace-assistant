@@ -155,6 +155,43 @@ final class OpencodeConfigRendererTest extends TestCase
     }
 
     /**
+     * The coder's disableWebTools flag renders `websearch: false` and a top-level `webfetch` deny into
+     * `explicit.json` — never into `opencode.json`, which keeps rendering only `instructions`.
+     */
+    public function testDisableWebToolsRendersWebsearchFalseAndAWebfetchDenyInExplicitJson(): void
+    {
+        $files = $this->render(disableWebTools: true);
+
+        $explicit = $this->explicitJson($files);
+        self::assertArrayHasKey('websearch', $explicit);
+        self::assertFalse($explicit['websearch']);
+        self::assertArrayHasKey('permissions', $explicit);
+        self::assertSame(
+            [['action' => 'webfetch', 'resource' => '*', 'effect' => 'deny']],
+            $explicit['permissions'],
+        );
+
+        // The additions must never leak into opencode.json: it still renders only `instructions`.
+        $opencode = json_decode($files['opencode.json'], true, flags: JSON_THROW_ON_ERROR);
+        self::assertIsArray($opencode);
+        self::assertSame(['instructions'], array_keys($opencode));
+    }
+
+    /**
+     * Without the flag (the bot's assistant path) neither the `websearch` switch nor the `webfetch`
+     * deny is rendered: web search keeps working for the assistant. Dropping the flag gate would leak
+     * the deny into this non-flagged render, so this test is the positive control for that branch.
+     */
+    public function testDisableWebToolsIsOffByDefaultAndRendersNeitherAddition(): void
+    {
+        $files = $this->render();
+
+        $explicit = $this->explicitJson($files);
+        self::assertArrayNotHasKey('websearch', $explicit);
+        self::assertArrayNotHasKey('permissions', $explicit);
+    }
+
+    /**
      * The plugin is listed in every run, the gated ones and the ones with no gate kind alike: the
      * renderer does not tell them apart, the plugin reads the gate kind from the environment itself.
      */
@@ -256,6 +293,7 @@ final class OpencodeConfigRendererTest extends TestCase
         array $override = [],
         bool $hasClaudeMd = false,
         bool $hasAgentsMd = false,
+        bool $disableWebTools = false,
     ): array {
         return (new OpencodeConfigRenderer(
             'the system prompt',
@@ -266,6 +304,7 @@ final class OpencodeConfigRendererTest extends TestCase
             $hasClaudeMd,
             $hasAgentsMd,
             self::PLUGIN,
+            $disableWebTools,
         ))->render();
     }
 
@@ -285,11 +324,11 @@ final class OpencodeConfigRendererTest extends TestCase
     /**
      * @param array<string, string> $files
      *
-     * @return array{agents: array<string, array{permissions: list<array{action: string, resource: string, effect: string}>}>, plugins?: list<string>}
+     * @return array{agents: array<string, array{permissions: list<array{action: string, resource: string, effect: string}>}>, plugins?: list<string>, websearch?: bool, permissions?: list<array{action: string, resource: string, effect: string}>}
      */
     private function explicitJson(array $files): array
     {
-        /** @var array{agents: array<string, array{permissions: list<array{action: string, resource: string, effect: string}>}>, plugins?: list<string>} $data */
+        /** @var array{agents: array<string, array{permissions: list<array{action: string, resource: string, effect: string}>}>, plugins?: list<string>, websearch?: bool, permissions?: list<array{action: string, resource: string, effect: string}>} $data */
         $data = json_decode($files['explicit.json'], true, flags: JSON_THROW_ON_ERROR);
 
         return $data;
