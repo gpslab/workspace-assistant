@@ -513,6 +513,83 @@ final class WorkerTest extends TestCase
         self::assertFileDoesNotExist($this->logDir.'/checks.log', 'Neither targeted nor final checks may run for the forged report.');
     }
 
+    public function testQuotaEngineFailureIsTerminalWithANotification(): void
+    {
+        $id = $this->enqueue();
+
+        $result = $this->worker(mode: 'quota')->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status, (string) ($result->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state']);
+        self::assertSame('quota', $job['diagnostics']['failure']['class'] ?? null);
+        self::assertSame('budget_exhausted', $job['diagnostics']['failure']['reason'] ?? null);
+        self::assertSame(0, $job['retry_count'], 'A quota failure is never retried.');
+        self::assertNotNull($job['cleanup_scheduled_at'], 'The terminal quota path schedules cleanup.');
+        $notifications = $this->store->unsentNotifications();
+        self::assertCount(1, $notifications);
+        self::assertSame('quota', $notifications[0]['kind']);
+        self::assertStringContainsString('Top up the balance', $notifications[0]['text']);
+    }
+
+    public function testRateEngineFailureParksWithoutCountingARetry(): void
+    {
+        $id = $this->enqueue();
+
+        $result = $this->worker(mode: 'rate')->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::PARKED, $result->status, (string) ($result->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::QUEUED, $job['state'], 'A rate limit parks the job back on the queue.');
+        self::assertIsInt($job['retry_after']);
+        self::assertSame(0, $job['retry_count'], 'A rate-limit wait never counts against the retry ceiling.');
+        self::assertSame('rate', $job['diagnostics']['failure']['class'] ?? null);
+        self::assertSame([], $this->store->unsentNotifications(), 'The first rate result never notifies.');
+    }
+
+    public function testClaudeSessionLimitFailureParksInsteadOfFailing(): void
+    {
+        // The default Claude engine never sets errorText/limitClass: its limit arrives only as the
+        // answer text. The classifier must fall back to `error` and park the session limit.
+        $id = $this->enqueue();
+
+        $result = $this->worker(mode: 'claude')->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::PARKED, $result->status, (string) ($result->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertNotSame(Store::FAILED, $job['state'], 'A Claude session limit must not fail the job.');
+        self::assertSame(Store::QUEUED, $job['state']);
+        self::assertIsInt($job['retry_after']);
+        self::assertSame('window', $job['diagnostics']['failure']['class'] ?? null);
+    }
+
+    public function testATimeoutAfterARateLimitFailsInsteadOfReparking(): void
+    {
+        $id = $this->enqueue();
+        $first = $this->worker(mode: 'rate')->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PARKED, $first->status);
+        self::assertSame('rate', $this->store->job($id)['diagnostics']['failure']['class'] ?? null);
+
+        // Advance past the rate cooldown and run a timeout engine: the stale rate signal must be gone
+        // (the supervisor clears it), so the timeout fails as code/unknown instead of re-parking.
+        $advanced = time() + 400;
+        $second = $this->worker(mode: 'timeout', clock: static fn (): int => $advanced)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::FAILED, $second->status, (string) ($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state'], 'A timeout after a rate park must fail, not re-park.');
+        self::assertNotSame('rate', $job['diagnostics']['failure']['class'] ?? null, 'The stale rate class must be cleared.');
+    }
+
     public function testExistingSessionIsPassedToResumedEngine(): void
     {
         $id = $this->store->enqueue(

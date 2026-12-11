@@ -9,6 +9,7 @@ use GpsLab\WorkspaceAssistant\Coder\Ci\CiController;
 use GpsLab\WorkspaceAssistant\Coder\Ci\Config as CiConfig;
 use GpsLab\WorkspaceAssistant\Coder\ControllerConfig;
 use GpsLab\WorkspaceAssistant\Coder\ControllerDriver;
+use GpsLab\WorkspaceAssistant\Coder\NotificationDispatcher;
 use GpsLab\WorkspaceAssistant\Coder\Publication\CleanupScheduler;
 use GpsLab\WorkspaceAssistant\Coder\Publication\LabelReconciler;
 use GpsLab\WorkspaceAssistant\Coder\Publication\LifecycleController;
@@ -20,14 +21,17 @@ use GpsLab\WorkspaceAssistant\Coder\Review\ReviewTrust;
 use GpsLab\WorkspaceAssistant\Coder\Routing;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Env;
+use GpsLab\WorkspaceAssistant\Exception\TelegramApiException;
 use GpsLab\WorkspaceAssistant\Tests\Coder\Publication\PublicationTestCase;
+use GpsLab\WorkspaceAssistant\Tests\FakeTelegram;
 use PHPUnit\Framework\Attributes\CoversClass;
 
 #[CoversClass(ControllerDriver::class)]
 #[CoversClass(ControllerConfig::class)]
+#[CoversClass(NotificationDispatcher::class)]
 final class ControllerDriverTest extends PublicationTestCase
 {
-    private function driver(?Routing $routing = null, int $maxJobs = 10, int $maxAttempts = 3, int $tickBudget = 100): ControllerDriver
+    private function driver(?Routing $routing = null, int $maxJobs = 10, int $maxAttempts = 3, int $tickBudget = 100, ?NotificationDispatcher $notifications = null): ControllerDriver
     {
         $routing ??= new Routing(['acme/repo' => 'coder']);
         $publication = $this->controller();
@@ -41,7 +45,8 @@ final class ControllerDriverTest extends PublicationTestCase
             new CiController($this->store, $this->clients, $publication, new CheckClassifier(), new CiConfig(), fn (): int => $this->now),
             new ReviewController($this->store, $this->clients, $publication, new ReviewTrust('human', 'reviewer', 'coder'), new ReviewConfig(), fn (): int => $this->now),
             new LabelReconciler($this->store, $this->clients, $routing, fn (): int => $this->now),
-            fn (): int => $this->now,
+            notifications: $notifications,
+            clock: fn (): int => $this->now,
         );
     }
 
@@ -539,6 +544,57 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertNotNull($job);
         self::assertNotNull($job['do_it_label_resolved_at'], 'The newer job is reconciled once the stuck job resolves.');
         self::assertSame([], $this->transport->issues['acme/repo#12']['labels'], 'The newer job loses its stale do-it label.');
+    }
+
+    public function testNotificationPassSendsUnsentRequestsAndMarksSentOnlyAfterSuccess(): void
+    {
+        $telegram = new FakeTelegram();
+        $dispatcher = new NotificationDispatcher($this->store, $telegram, 100, fn (): int => $this->now);
+        $driver = $this->driver(notifications: $dispatcher);
+        $this->store->enqueue('acme/repo', 'coder/issue-7', 7, diagnostics: ['prompt' => 'Implement fixture'], now: 100);
+        $this->store->recordNotification(1, 'quota', 'Top up the balance.', 100);
+
+        self::assertSame(1, $driver->poll());
+
+        self::assertSame([], $this->store->unsentNotifications(), 'A successful send marks the request sent.');
+        self::assertSame(['Top up the balance.'], $telegram->textsTo(100, 0));
+    }
+
+    public function testNotificationSendFailureLeavesTheRequestUnsentForTheNextPass(): void
+    {
+        $telegram = new FakeTelegram();
+        $telegram->sendFailures[] = new TelegramApiException('sendMessage', 'boom');
+        $dispatcher = new NotificationDispatcher($this->store, $telegram, 100, fn (): int => $this->now);
+        $driver = $this->driver(notifications: $dispatcher);
+        $this->store->enqueue('acme/repo', 'coder/issue-7', 7, diagnostics: ['prompt' => 'Implement fixture'], now: 100);
+        $this->store->recordNotification(1, 'quota', 'Top up the balance.', 100);
+
+        $driver->poll();
+
+        self::assertCount(1, $this->store->unsentNotifications(), 'A failed send is never marked sent.');
+
+        // A later, successful pass retries and marks it sent exactly once.
+        $this->now += 10;
+        $driver->poll();
+        self::assertSame([], $this->store->unsentNotifications());
+        self::assertSame(['Top up the balance.'], $telegram->textsTo(100, 0));
+    }
+
+    public function testNotificationsAreNotStarvedByAControllerJobBacklog(): void
+    {
+        $telegram = new FakeTelegram();
+        $dispatcher = new NotificationDispatcher($this->store, $telegram, 100, fn (): int => $this->now);
+        $driver = $this->driver(maxJobs: 1, notifications: $dispatcher);
+        // A backlog of controller-owned jobs that would exhaust `maxJobs` on its own.
+        $this->minimalOwnedJob(11, 2);
+        $this->minimalOwnedJob(12, 3);
+        $id = $this->store->enqueue('acme/repo', 'coder/issue-7', 7, diagnostics: ['prompt' => 'Implement fixture'], now: 100);
+        $this->store->recordNotification($id, 'quota', 'Top up the balance.', 100);
+
+        $driver->poll();
+
+        self::assertSame([], $this->store->unsentNotifications(), 'The notification is dispatched before the job loop.');
+        self::assertSame(['Top up the balance.'], $telegram->textsTo(100, 0));
     }
 
     private function terminalJob(int $issue, string $labelEventId): int

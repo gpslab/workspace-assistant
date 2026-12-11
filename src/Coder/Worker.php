@@ -5,11 +5,13 @@ declare(strict_types=1);
 namespace GpsLab\WorkspaceAssistant\Coder;
 
 use GpsLab\WorkspaceAssistant\AgentRunner;
+use GpsLab\WorkspaceAssistant\ClaudeErrorText;
 use GpsLab\WorkspaceAssistant\Coder\Publication\CleanupScheduler;
 use GpsLab\WorkspaceAssistant\Config as BotConfig;
 use GpsLab\WorkspaceAssistant\EngineRunnerFactory;
 use GpsLab\WorkspaceAssistant\EngineRunnerParams;
 use GpsLab\WorkspaceAssistant\GitHooks;
+use GpsLab\WorkspaceAssistant\Locale;
 use GpsLab\WorkspaceAssistant\Log;
 use GpsLab\WorkspaceAssistant\SystemPrompt;
 
@@ -25,6 +27,7 @@ final class Worker
     private readonly CheckRunner $checks;
     private readonly CleanupScheduler $cleanup;
     private readonly ?ResourceAdmission $admission;
+    private readonly FailureHandler $failures;
     /** @var \Closure():bool|null set by the signal handlers; a stop is never a job failure */
     private readonly ?\Closure $stopFlag;
     private int $workerId = 0;
@@ -61,6 +64,7 @@ final class Worker
         $this->supervisor = $supervisor ?? new ProcessSupervisor();
         $this->checks = $checks ?? new CheckRunner($config->checkTimeout);
         $this->admission = $admission;
+        $this->failures = new FailureHandler();
         $this->cleanup = $cleanup ?? new CleanupScheduler($store, $config->repository, $config->worktreeDir);
         $this->stopFlag = $stopFlag;
         $this->workerId = $workerId ?? 0;
@@ -246,7 +250,9 @@ final class Worker
                     return $this->interruptedResult($jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
                 }
                 if ($status['phase'] !== 'done') {
-                    throw new \RuntimeException((string) ($status['error'] ?? 'The coder engine failed.'));
+                    return $this->handleEngineFailure(
+                        $job, $lease, $diagnostics, $runId, $branch, $path, $head, $sessionId, $issueNumber, $tick,
+                    );
                 }
                 if ($sessionId === null) {
                     throw new \RuntimeException('The coder engine returned no resumable session id.');
@@ -386,6 +392,17 @@ final class Worker
                 return $this->interruptedResult($jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
             }
             $diagnostics['error'] = $e->getMessage();
+            // A worker-side failure (a git/composer/check error before or after the engine) carries no
+            // engine signal, so it is classified from the message text alone. An environmental failure
+            // self-heals; everything else stays terminal.
+            $failure = Failure::classify($this->config->engine, null, null, $e->getMessage(), new ClaudeErrorText(new Locale()));
+            $diagnostics['failure'] = ['class' => $failure->class];
+            $action = $this->failures->action($failure, $this->config->engine, ($this->clock)());
+            if ($action->kind === FailureAction::SELF_HEAL) {
+                return $this->selfHealFailure(
+                    $job, $lease, $diagnostics, $runId, $branch, $path, $head, $sessionId, self::issueNumber($job), $tick,
+                );
+            }
             if ($this->store->fail($jobId, $this->workerId, $lease['lease_token'], $e->getMessage(), $diagnostics, ($this->clock)())) {
                 $this->scheduleCleanup($jobId, $this->worktreePath($jobId));
 
@@ -394,6 +411,180 @@ final class Worker
 
             return $this->interruptedResult($jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
         }
+    }
+
+    /**
+     * Classify a failed engine run and apply the rule layer before any further engine (LLM) work.
+     *
+     * `quota`/`long_limit`/`window`/`rate`/`environmental` are all handled by fixed rules (terminal,
+     * park or self-heal); only `code`/`unknown` fall through to the ordinary failure path.
+     *
+     * @param array<string, mixed>                                                                         $job
+     * @param array{job_id:int,worker_id:int,lease_token:string,lease_generation:int,lease_expires_at:int} $lease
+     * @param array<string, mixed>                                                                         $diagnostics
+     * @param \Closure():void                                                                              $tick
+     */
+    private function handleEngineFailure(
+        array $job,
+        array $lease,
+        array $diagnostics,
+        string $runId,
+        string $branch,
+        string $path,
+        ?string $head,
+        ?string $sessionId,
+        int $issueNumber,
+        \Closure $tick,
+    ): LocalResult {
+        $jobId = $job['id'];
+        // The engine's own error text, falling back to the status `error` (which is `errorText ?? text`):
+        // the default Claude runner never sets `error_text`, so its limit message arrives only in
+        // `error`. Without the fallback the default engine would classify every limit as `unknown`.
+        $errorText = self::nullableString($diagnostics['error_text'] ?? null)
+            ?? self::nullableString($diagnostics['error'] ?? null);
+        $failure = Failure::classify(
+            $this->config->engine,
+            self::nullableString($diagnostics['limit_class'] ?? null),
+            self::nullableString($diagnostics['error_class'] ?? null),
+            $errorText,
+            new ClaudeErrorText(new Locale()),
+        );
+        $previous = is_array($diagnostics['failure'] ?? null) ? $diagnostics['failure'] : [];
+        // Only the failure state of the same class carries forward, so a rate counter never survives a
+        // window failure (and vice versa): "consecutive" is genuinely consecutive.
+        $carry = ($previous['class'] ?? null) === $failure->class ? $previous : [];
+        $action = $this->failures->action($failure, $this->config->engine, ($this->clock)(), $carry);
+        $diagnostics['failure'] = array_merge(['class' => $failure->class], $action->state);
+        if ($action->reason !== null) {
+            $diagnostics['failure']['reason'] = $action->reason;
+        }
+
+        return match ($action->kind) {
+            FailureAction::TERMINAL => $this->terminalFailure($job, $lease, $diagnostics, $action, $runId, $branch, $path, $head, $sessionId),
+            FailureAction::PARK => $this->parkFailure($job, $lease, $diagnostics, $action, $runId, $branch, $path, $head, $sessionId),
+            FailureAction::SELF_HEAL => $this->selfHealFailure($job, $lease, $diagnostics, $runId, $branch, $path, $head, $sessionId, $issueNumber, $tick),
+            default => throw new \RuntimeException((string) ($diagnostics['error'] ?? 'The coder engine failed.')),
+        };
+    }
+
+    /**
+     * A rule terminal stop: record the durable failure reason and, when the action carries a
+     * notification, the Telegram request. No retry, no further engine work.
+     *
+     * @param array<string, mixed>                                                                         $job
+     * @param array{job_id:int,worker_id:int,lease_token:string,lease_generation:int,lease_expires_at:int} $lease
+     * @param array<string, mixed>                                                                         $diagnostics
+     */
+    private function terminalFailure(array $job, array $lease, array $diagnostics, FailureAction $action, string $runId, string $branch, string $path, ?string $head, ?string $sessionId): LocalResult
+    {
+        $jobId = $job['id'];
+        if ($action->notifyKind !== null) {
+            $this->store->recordNotification($jobId, $action->notifyKind, $this->notificationText($job, $action->notifyKind), ($this->clock)());
+        }
+        if ($this->store->fail($jobId, $this->workerId, $lease['lease_token'], (string) $action->reason, $diagnostics, ($this->clock)())) {
+            $this->scheduleCleanup($jobId, $this->worktreePath($jobId));
+
+            return new LocalResult(LocalResult::FAILED, $jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
+        }
+
+        return $this->interruptedResult($jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
+    }
+
+    /**
+     * Park a limit failure back on the queue until the cooldown/reset moment, without counting it
+     * against the retry ceiling. The failure state is persisted before parking so the next lease
+     * reads the updated counters.
+     *
+     * @param array<string, mixed>                                                                         $job
+     * @param array{job_id:int,worker_id:int,lease_token:string,lease_generation:int,lease_expires_at:int} $lease
+     * @param array<string, mixed>                                                                         $diagnostics
+     */
+    private function parkFailure(array $job, array $lease, array $diagnostics, FailureAction $action, string $runId, string $branch, string $path, ?string $head, ?string $sessionId): LocalResult
+    {
+        $jobId = $job['id'];
+        $now = ($this->clock)();
+        $parkUntil = $action->parkUntil ?? $now + FailureHandler::WINDOW_FALLBACK_SEC;
+        if (!$this->store->updateContext(
+            $jobId, $this->workerId, $lease['lease_token'], diagnostics: $diagnostics,
+            progress: 'Provider limit; parked until '.date('H:i d.m', $parkUntil), now: $now,
+        )) {
+            return $this->interruptedResult($jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
+        }
+        if ($action->notifyKind !== null) {
+            $this->store->recordNotification($jobId, $action->notifyKind, $this->notificationText($job, $action->notifyKind), $now);
+        }
+        if (!$this->store->park($jobId, $this->workerId, $lease['lease_token'], $parkUntil, $now)) {
+            return $this->interruptedResult($jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
+        }
+
+        return new LocalResult(LocalResult::PARKED, $jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
+    }
+
+    /**
+     * Self-heal an environmental failure by restoring the worker-owned worktree and its dependencies.
+     * The shared `.git` is never chowned or chmodded (out of scope). A failed self-heal is fail-closed:
+     * terminal plus a Telegram notification. A successful self-heal parks the job for an immediate
+     * re-run, which is a restore, not a retry.
+     *
+     * @param array<string, mixed>                                                                         $job
+     * @param array{job_id:int,worker_id:int,lease_token:string,lease_generation:int,lease_expires_at:int} $lease
+     * @param array<string, mixed>                                                                         $diagnostics
+     * @param \Closure():void                                                                              $tick
+     */
+    private function selfHealFailure(array $job, array $lease, array $diagnostics, string $runId, string $branch, string $path, ?string $head, ?string $sessionId, int $issueNumber, \Closure $tick): LocalResult
+    {
+        $jobId = $job['id'];
+        // A single self-heal per job: a second environmental failure after a restore is terminal.
+        if (($diagnostics['failure']['self_healed'] ?? false) === true) {
+            return $this->terminalFailure(
+                $job, $lease, $diagnostics,
+                new FailureAction(FailureAction::TERMINAL, reason: 'environmental', notifyKind: Failure::ENVIRONMENTAL),
+                $runId, $branch, $path, $head, $sessionId,
+            );
+        }
+        try {
+            $baseHead = $diagnostics['base_head'] ?? null;
+            $this->worktrees->prepare(
+                $jobId, $issueNumber, is_string($baseHead) && $baseHead !== '' ? $baseHead : null, $tick,
+            );
+            $diagnostics['failure']['self_healed'] = true;
+        } catch (\Throwable $e) {
+            $diagnostics['failure']['self_heal_error'] = $e->getMessage();
+
+            return $this->terminalFailure(
+                $job, $lease, $diagnostics,
+                new FailureAction(FailureAction::TERMINAL, reason: 'self_heal_failed', notifyKind: Failure::ENVIRONMENTAL),
+                $runId, $branch, $path, $head, $sessionId,
+            );
+        }
+
+        return $this->parkFailure(
+            $job, $lease, $diagnostics,
+            new FailureAction(FailureAction::PARK, parkUntil: ($this->clock)()),
+            $runId, $branch, $path, $head, $sessionId,
+        );
+    }
+
+    /**
+     * The fixed notification body for a failure kind. The worker never sends Telegram itself: it only
+     * records the request; the controller sends it through the credential-bearing Telegram client.
+     *
+     * @param array<string, mixed> $job
+     */
+    private function notificationText(array $job, string $kind): string
+    {
+        $repository = (string) $job['repository'];
+        $issue = $job['issue_number'];
+        $task = is_int($issue) && $issue > 0 ? $repository.'#'.$issue : $repository;
+
+        return match ($kind) {
+            Failure::QUOTA => "The coder task {$task} hit a provider quota/budget limit. Top up the balance to resume.",
+            Failure::LONG_LIMIT => "The coder task {$task} hit a long-term provider limit (weekly/monthly). The limit is exhausted — there is no point waiting for the reset.",
+            Failure::WINDOW => "The coder task {$task} hit a rolling usage window that did not reset in time and was stopped.",
+            Failure::RATE => "The coder task {$task} is repeatedly rate-limited (429). It will keep retrying with a cooldown.",
+            Failure::ENVIRONMENTAL => "The coder task {$task} could not self-heal its environment and was stopped.",
+            default => throw new \InvalidArgumentException("Unknown coder notification kind '{$kind}'."),
+        };
     }
 
     private function recoverExpired(): void

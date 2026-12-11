@@ -57,6 +57,8 @@ try {
             $config->stateDir,
             $coderStateDir,
             Config::resolvePath((string) $env->get('CODER_WORKTREE_DIR', dirname($config->repoPath).'/coder-worktrees'), dirname(__DIR__)),
+            $tg,
+            $config->allowedUserIds[0] ?? 0,
         )
         : null;
 

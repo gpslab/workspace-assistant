@@ -224,6 +224,66 @@ final class ProcessSupervisorTest extends TestCase
     }
 
     /**
+     * The engine's structured limit signals must survive the supervisor boundary: `limit_class`,
+     * `error_class` and `error_text` are each persisted, so the failure classifier can tell a budget
+     * limit from a code failure. This is the positive control for the three-signal persistence.
+     */
+    public function testAFailedRunPersistsAllThreeLimitSignals(): void
+    {
+        $supervisor = new ProcessSupervisor();
+        $status = $supervisor->run(
+            static fn (): AgentRunner => new ErrorAnswerRunner(new RunAnswer(
+                true,
+                'Engine finished!',
+                's-1',
+                limitClass: 'quota',
+                errorClass: 'quota',
+                errorText: 'You exceeded your quota.',
+            )),
+            'prompt',
+            null,
+            'error-run-signals',
+            $this->root.'/run',
+            10,
+            static function (array $update): void {},
+            static fn (): bool => false,
+        );
+
+        self::assertSame('failed', $status['phase']);
+        self::assertSame('quota', $status['limit_class']);
+        self::assertSame('quota', $status['error_class']);
+        self::assertSame('You exceeded your quota.', $status['error_text']);
+    }
+
+    /**
+     * A timeout (or any failure that produced no result) must clear the limit signals, so a merge into
+     * the persisted job diagnostics cannot keep a stale classification from an earlier run — a later
+     * timeout must not be misread as the earlier rate limit.
+     */
+    public function testATimeoutClearsTheLimitSignals(): void
+    {
+        $supervisor = new ProcessSupervisor();
+        $status = $supervisor->run(
+            static fn (): AgentRunner => new TimeoutRunner(),
+            'prompt',
+            null,
+            'timeout-run',
+            $this->root.'/run',
+            10,
+            static function (array $update): void {},
+            static fn (): bool => false,
+        );
+
+        self::assertSame('failed', $status['phase']);
+        self::assertArrayHasKey('limit_class', $status, 'A timeout status must carry an explicit null limit_class.');
+        self::assertArrayHasKey('error_class', $status);
+        self::assertArrayHasKey('error_text', $status);
+        self::assertNull($status['limit_class']);
+        self::assertNull($status['error_class']);
+        self::assertNull($status['error_text']);
+    }
+
+    /**
      * Fork a group leader that setsid()s, spawns an exec'd member with the given environment, then
      * exits, leaving a headless group. Returns the leader pid, the member pid and the durable identity
      * captured while the leader was still alive.

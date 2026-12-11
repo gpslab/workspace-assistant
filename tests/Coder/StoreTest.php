@@ -39,8 +39,8 @@ final class StoreTest extends TestCase
         self::assertFileExists($this->dir.'/state.sqlite');
         self::assertFileExists($this->dir.'/coder.sqlite');
         self::assertSame($this->dir.'/coder.sqlite', $other->path());
-        self::assertSame(11, $other->schemaVersion());
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], $other->migrationVersions());
+        self::assertSame(12, $other->schemaVersion());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], $other->migrationVersions());
         self::assertSame(
             ['journal_mode' => 'wal', 'busy_timeout' => 4321, 'foreign_keys' => 1],
             $other->connectionSettings()
@@ -100,7 +100,7 @@ final class StoreTest extends TestCase
     {
         $this->store->enqueue('example/repo', 'coder/one');
         $this->store->reconnect();
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], $this->store->migrationVersions());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], $this->store->migrationVersions());
         self::assertCount(1, $this->store->jobs());
 
         $this->store->disconnect();
@@ -122,11 +122,13 @@ final class StoreTest extends TestCase
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_evidence');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_base_generation');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN do_it_label_resolved_at');
+        $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN retry_after');
+        $pdo->exec('DROP TABLE coder_notifications');
         $pdo->exec('DELETE FROM coder_schema_migrations WHERE version >= 2');
         $pdo = null;
 
         $upgraded = new Store($this->dir);
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], $upgraded->migrationVersions());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], $upgraded->migrationVersions());
         $index = $upgraded->connectionSettings();
         self::assertSame('wal', $index['journal_mode']);
         $pdo = new \PDO('sqlite:'.$this->dir.'/coder.sqlite');
@@ -149,12 +151,14 @@ final class StoreTest extends TestCase
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_evidence');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_base_generation');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN do_it_label_resolved_at');
+        $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN retry_after');
+        $pdo->exec('DROP TABLE coder_notifications');
         $pdo->exec('DELETE FROM coder_schema_migrations WHERE version >= 9');
         $pdo->exec("INSERT INTO coder_jobs (repository, branch, state, current_head, controller_worker_id, controller_lease_token, lease_expires_at, created_at, updated_at) VALUES ('example/repo', 'coder/owned', 'waiting_ci_review', 'head-sha', 1, 'controller-token', 400, 100, 100)");
         $pdo = null;
 
         $upgraded = new Store($this->dir);
-        self::assertSame(11, $upgraded->schemaVersion());
+        self::assertSame(12, $upgraded->schemaVersion());
         $backfilled = $upgraded->controllerLease(1, 1);
         self::assertNotNull($backfilled, 'Migration 9 must backfill the controller lease for an owned row.');
         self::assertSame(1, $backfilled['worker_id']);
@@ -189,7 +193,7 @@ final class StoreTest extends TestCase
 
         try {
             $results = $this->concurrently([$open, $open]);
-            self::assertSame([11, 11], array_column($results, 'version'));
+            self::assertSame([12, 12], array_column($results, 'version'));
             self::assertSame(['wal', 'wal'], array_column(array_column($results, 'settings'), 'journal_mode'));
             self::assertSame([2345, 2345], array_column(array_column($results, 'settings'), 'busy_timeout'));
 
@@ -1127,6 +1131,84 @@ final class StoreTest extends TestCase
         // Worker recovery must never requeue the escalated (controller-owned) job.
         self::assertSame([], $this->store->reconcileExpiredLeases(120));
         self::assertSame(Store::AWAITING_ACTION, $this->job($id)['state']);
+    }
+
+    public function testNotificationRecordingIsIdempotentAndMarkedSentOnlyOnce(): void
+    {
+        $id = $this->store->enqueue('example/repo', 'coder/notify', now: 100);
+
+        $first = $this->store->recordNotification($id, 'quota', 'Top up the balance.', 101);
+        self::assertGreaterThan(0, $first);
+
+        // Recording the same (job, kind) again is a no-op: the same row id, no duplicate send.
+        $again = $this->store->recordNotification($id, 'quota', 'Top up the balance.', 102);
+        self::assertSame($first, $again);
+        self::assertCount(1, $this->store->unsentNotifications());
+
+        $notification = $this->store->unsentNotifications()[0];
+        self::assertSame($id, $notification['job_id']);
+        self::assertSame('quota', $notification['kind']);
+        self::assertSame('Top up the balance.', $notification['text']);
+        self::assertNull($notification['sent_at']);
+
+        self::assertTrue($this->store->markNotificationSent($notification['id'], 103));
+        self::assertFalse($this->store->markNotificationSent($notification['id'], 104), 'A sent request is never marked sent twice.');
+        self::assertSame([], $this->store->unsentNotifications(), 'A sent request is no longer unsent.');
+    }
+
+    public function testCoderJobEventKindsStayRetryAndDispute(): void
+    {
+        $id = $this->store->enqueue('example/repo', 'coder/events', now: 100);
+        $this->store->recordNotification($id, 'rate', 'Repeatedly rate limited.', 101);
+
+        // The notification lives in its own table, never in coder_job_events.
+        self::assertSame([], $this->store->events($id));
+        self::assertCount(1, $this->store->unsentNotifications());
+
+        // The coder_job_events.kind CHECK still rejects a notification kind.
+        $this->store->disconnect();
+        $pdo = new \PDO('sqlite:'.$this->dir.'/coder.sqlite');
+        $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+        $this->expectException(\PDOException::class);
+        $pdo->exec("INSERT INTO coder_job_events (job_id, kind, reason, created_at) VALUES ({$id}, 'notification', 'x', 1)");
+    }
+
+    public function testParkedJobIsNotReassignedBeforeItsRetryAfter(): void
+    {
+        $this->store->registerWorker(1, 100);
+        $id = $this->store->enqueue('example/repo', 'coder/park', now: 100);
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->transition($id, Store::RUNNING, 1, $lease['lease_token'], 101));
+
+        self::assertTrue($this->store->park($id, 1, $lease['lease_token'], 500, 102));
+        $job = $this->job($id);
+        self::assertSame(Store::QUEUED, $job['state']);
+        self::assertNull($job['worker_id'], 'Parking releases the worker slot.');
+        self::assertSame(500, $job['retry_after']);
+        self::assertNull($this->worker(1)['active_job_id']);
+
+        // Before the retry_after moment the job is not assignable.
+        self::assertNull($this->store->assign(1, 300, 499));
+
+        // At the retry_after moment it is assignable again, and the marker is cleared.
+        $next = $this->store->assign(1, 300, 500);
+        self::assertNotNull($next);
+        self::assertSame($id, $next['job_id']);
+        self::assertNull($this->job($id)['retry_after'], 'Assignment clears the retry_after marker.');
+    }
+
+    public function testParkingDoesNotCountAgainstTheRetryCeiling(): void
+    {
+        $this->store->registerWorker(1, 100);
+        $id = $this->store->enqueue('example/repo', 'coder/park-retry', now: 100);
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->transition($id, Store::RUNNING, 1, $lease['lease_token'], 101));
+
+        self::assertTrue($this->store->park($id, 1, $lease['lease_token'], 500, 102));
+
+        self::assertSame(0, $this->job($id)['retry_count'], 'A limit park is a cooldown, not a fix retry.');
     }
 
     /** @return array<string, mixed> */
