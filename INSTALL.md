@@ -305,9 +305,9 @@ Claude; nothing filters the injected memory. The same holds for a Kimi run and t
 | `REPOSITORY_EXECUTORS` | empty | Exclusive repository-to-executor map, comma-separated `owner/repository:openronin` or `owner/repository:coder`. The repositories mapped to `coder` are the standalone intake allowlist; empty disables it |
 | `CODER_INTAKE_AUTHOR` | empty | Trusted human GitHub login whose `openronin:do-it` label event authorizes standalone intake; required with coder routing. Separate from Telegram and executor login settings |
 | `CODER_INTAKE_POLL_SECONDS` | `30` | Seconds between bounded read-only intake passes (minimum `5`) |
-| `CODER_INTAKE_TICK_BUDGET` | `10` | Time budget of one intake pass, seconds |
+| `CODER_INTAKE_TICK_BUDGET` | `30` | Time budget of one intake pass, seconds; a pass runs in the single-threaded Bot loop, so a slow `gh` can delay replies and `/stop` for roughly this long |
 | `CODER_INTAKE_WORK_BUDGET` | `4` | Maximum repository scans and issue records examined per intake pass (maximum `100`) |
-| `CODER_INTAKE_REQUEST_TIMEOUT` | `5` | Timeout of one read-only GitHub request, seconds; cannot exceed the tick budget |
+| `CODER_INTAKE_REQUEST_TIMEOUT` | `10` | Timeout of one read-only GitHub request, seconds; cannot exceed the tick budget |
 | `CODER_CONTROLLER_POLL_SECONDS` | `30` | Seconds between bounded controller passes (minimum `5`) |
 | `CODER_CONTROLLER_TICK_BUDGET` | `10` | Time budget of one controller pass, seconds |
 | `CODER_CONTROLLER_MAX_JOBS` | `2` | Maximum controller-owned jobs processed per pass (maximum `100`) |
@@ -444,6 +444,12 @@ when `CODER_GITHUB_LOGIN`/`CODER_GITHUB_TOKEN` are absent the reaction is skippe
 logged) and intake still starts and creates jobs. Polling otherwise does not push, create pull
 requests, mutate labels, or comment. Request and repository failures retain the durable cursor, are
 logged as warnings, and are retried on a later scheduled pass.
+
+Polling runs inside the single-threaded Bot loop, so an intake pass blocks chat replies and `/stop`
+while its read-only `gh` calls run. A pass is bounded by `CODER_INTAKE_TICK_BUDGET` (default `30`)
+and may run one request past that deadline, so with a slow `gh` the loop can be held for about half a
+minute; passes run every `CODER_INTAKE_POLL_SECONDS`. Lower the tick budget if a snappier bot matters
+more than intake throughput.
 
 Changing `REPOSITORY_EXECUTORS` or the intake settings requires a bot restart (see "Restarting"
 above). On that restart the store automatically applies the pending `CODER_STATE_DIR/coder.sqlite`

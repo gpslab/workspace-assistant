@@ -224,9 +224,8 @@ final class IntakeController
         if ($this->reactor === null) {
             return;
         }
-        // This threshold shares `requestTimeoutSeconds` with the GitHub read timeout, so raising the
-        // default 5 -> 10 also widens when a reaction may run near the tick deadline. That side effect
-        // is accepted, not reverted.
+        // The skip threshold reuses `requestTimeoutSeconds` (also the reactor's timeout), so a reaction
+        // starts only when a full request timeout still fits in the tick budget.
         if (floor($deadline - ($this->clock)()) < $this->config->requestTimeoutSeconds) {
             Log::line("warning: coder intake reaction skipped for {$repository}#{$number}: the time budget is exhausted.");
 
