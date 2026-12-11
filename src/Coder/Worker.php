@@ -260,8 +260,12 @@ final class Worker
                     if (!is_string($mergeBase) || $mergeBase === '') {
                         throw new \RuntimeException('A merge-conflict fix run requires the recorded base head.');
                     }
+                    $baseRef = $job['fix_run_evidence']['base_ref'] ?? null;
+                    if (!is_string($baseRef) || $baseRef === '') {
+                        throw new \RuntimeException('A merge-conflict fix run requires the recorded base branch ref.');
+                    }
                     try {
-                        $merge = $this->worktrees->verifyMergeConflictResolution($path, $head, $mergeBase, $tick);
+                        $merge = $this->worktrees->verifyMergeConflictResolution($path, $head, $mergeBase, $baseRef, $tick);
                     } catch (\RuntimeException $e) {
                         // A conflict the engine cannot resolve without dropping a side (or a rebase)
                         // falls back to `awaiting_action`; only there does a human decide.

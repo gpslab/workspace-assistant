@@ -849,6 +849,79 @@ final class Store
     }
 
     /**
+     * Controller-owned request of a merge-conflict fix run. It records the leasable fix-run flag and the
+     * per-head attempt counter in ONE transaction, so the per-job ceiling can never be bypassed by a crash
+     * between the two writes: either the fix run is requested and the attempt is counted, or neither happens.
+     * The attempt row is inserted directly as `confirmed` — there is no external side effect to reconcile,
+     * the row is only a durable counter.
+     *
+     * @param array<string, mixed> $evidence       immutable evidence ids (`kind`, `base_ref`, `head`, `base`)
+     * @param array<string, mixed> $diagnostics
+     * @param array<string, mixed> $attemptPayload
+     */
+    public function requestConflictResolveFixRun(
+        string $repository,
+        string $idempotencyKey,
+        int $jobId,
+        int $workerId,
+        string $controllerToken,
+        string $head,
+        array $evidence,
+        array $diagnostics,
+        array $attemptPayload,
+        ?string $lastError = null,
+        ?int $now = null,
+    ): bool {
+        if ($head === '') {
+            throw new \InvalidArgumentException('A conflict-resolve fix run needs the head it fixes.');
+        }
+        if ($idempotencyKey === '') {
+            throw new \InvalidArgumentException('A conflict-resolve fix run needs its idempotency key.');
+        }
+        $now ??= time();
+
+        return $this->transaction(function (\PDO $pdo) use ($repository, $idempotencyKey, $jobId, $workerId, $controllerToken, $head, $evidence, $diagnostics, $attemptPayload, $lastError, $now): bool {
+            $stmt = $pdo->prepare(
+                <<<'SQL'
+                UPDATE coder_jobs
+                   SET state = 'running', fix_run_requested = 1, fix_run_head = :head,
+                       fix_run_base_head = current_head,
+                       fix_run_base_generation = lease_generation,
+                       fix_run_evidence = :evidence, diagnostics = :diagnostics, last_error = :error, updated_at = :now
+                 WHERE id = :job AND state = 'waiting_ci_review'
+                   AND controller_worker_id = :worker AND controller_lease_token = :token
+                   AND cancellation_requested = 0
+                SQL
+            );
+            $stmt->execute([
+                'head' => strtolower($head),
+                'evidence' => json_encode($evidence, JSON_THROW_ON_ERROR),
+                'diagnostics' => json_encode($diagnostics, JSON_THROW_ON_ERROR),
+                'error' => $lastError,
+                'now' => $now,
+                'job' => $jobId,
+                'worker' => $workerId,
+                'token' => $controllerToken,
+            ]);
+            if ($stmt->rowCount() !== 1) {
+                return false;
+            }
+            $pdo->prepare(
+                "INSERT OR IGNORE INTO coder_publications (repository, idempotency_key, job_id, action, state, payload, created_at, updated_at)
+                 VALUES (:repository, :key, :job, 'conflict_resolve', 'confirmed', :payload, :now, :now)"
+            )->execute([
+                'repository' => $repository,
+                'key' => $idempotencyKey,
+                'job' => $jobId,
+                'payload' => json_encode($attemptPayload, JSON_THROW_ON_ERROR),
+                'now' => $now,
+            ]);
+
+            return true;
+        });
+    }
+
+    /**
      * Escalate a running conflict-resolution fix run back to `awaiting_action` for a human decision —
      * a conflict the engine cannot resolve without dropping a side, or a rebase. It releases the worker
      * slot and establishes durable controller ownership exactly like a publication request does, so the

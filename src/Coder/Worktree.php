@@ -144,28 +144,39 @@ SHELL;
     }
 
     /**
-     * Verify a merge-conflict resolution after the engine merged the base: the current HEAD must be a
-     * plain merge commit (two parents) and both the pre-merge branch head and the merged base must
-     * remain ancestors of it, so a side can never be silently dropped. A rebase, squash or reset leaves
-     * no second parent, and a side that was dropped is not an ancestor. Semantic preservation is then
-     * verified by the full test suite — this guard only rejects a structurally dropped side.
+     * Verify a merge-conflict resolution after the engine merged the base. The worker (not the engine)
+     * fetches the base ref from origin and requires the merged base to lie on that fetched lineage, so an
+     * engine-authored commit smuggled in as the merge's second parent can never skip the author/subject
+     * gate and the DiffGuard. The merge commit is found by a first-parent walk — the engine may commit a
+     * follow-up fix on top of the merge — and both the pre-merge branch head and the recorded base must
+     * remain ancestors of the merged base, so a side can never be silently dropped.
      *
      * @param string $preMergeHead the branch head before the engine merged the base
      * @param string $base         the base head the controller recorded for the conflict
+     * @param string $baseRef      the base branch ref (e.g. `master`) to fetch from origin
      *
      * @return array{base_head:string, merge_commit:string} the merged base head (the new diff-scope base head) and the merge commit
      */
-    public function verifyMergeConflictResolution(string $path, string $preMergeHead, string $base, ?\Closure $onTick = null): array
+    public function verifyMergeConflictResolution(string $path, string $preMergeHead, string $base, string $baseRef, ?\Closure $onTick = null): array
     {
-        $merge = $this->git($path, ['rev-parse', 'HEAD'], $onTick);
-        $secondParent = Process::run(['git', 'rev-parse', 'HEAD^2'], $path, 30, $this->environment, $onTick);
-        if ($secondParent['exit'] !== 0) {
-            throw new \RuntimeException('The merge conflict was not resolved by a plain merge commit (no second parent); a rebase, squash or reset is not a resolution.');
-        }
-        $this->assertAncestor($path, $preMergeHead, $merge, 'the pre-merge head', $onTick);
-        $this->assertAncestor($path, $base, $merge, 'the merged base', $onTick);
+        // Fetch the base ref ourselves, so the merged base is verified against what origin actually has —
+        // never a commit the untrusted engine picked.
+        $this->git($path, ['fetch', 'origin', $baseRef], $onTick);
+        $remoteBase = $this->git($path, ['rev-parse', 'origin/'.$baseRef], $onTick);
 
-        return ['base_head' => strtolower(trim($secondParent['stdout'])), 'merge_commit' => $merge];
+        $merge = $this->git($path, ['rev-list', '--first-parent', '--merges', '--max-count=1', $preMergeHead.'..HEAD'], $onTick);
+        if ($merge === '') {
+            throw new \RuntimeException('The merge conflict was not resolved by a plain merge commit (no merge commit on the branch); a rebase, squash or reset is not a resolution.');
+        }
+        $secondParent = $this->git($path, ['rev-parse', $merge.'^2'], $onTick);
+
+        $this->assertAncestor($path, $preMergeHead, $merge, 'the pre-merge head', $onTick);
+        // The recorded base must still be an ancestor of the merged base (the resolution did not go backwards).
+        $this->assertAncestor($path, $base, $secondParent, 'the recorded base', $onTick);
+        // The merged base must lie on the fetched base lineage (it is not an engine-authored side commit).
+        $this->assertAncestor($path, $secondParent, $remoteBase, 'the fetched base', $onTick);
+
+        return ['base_head' => strtolower($secondParent), 'merge_commit' => $merge];
     }
 
     /**

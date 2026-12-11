@@ -70,6 +70,10 @@ final class FakeCoderRunner implements AgentRunner
             preg_match('/issue number is (\d+)/', $prompt, $match);
             $issue = $match[1] ?? '7';
             $this->git(['merge', '-m', '#'.$issue.': resolve merge conflict with master', 'master']);
+        } elseif ($this->mode === 'rebase') {
+            // Simulate the engine rebasing instead of merging: HEAD becomes a linear commit with no second
+            // parent, so the worker's topology guard must escalate the resolution to unresolvable.
+            $this->git(['rebase', 'master']);
         } elseif ($this->mode === 'tamper') {
             $composer = json_decode((string) file_get_contents($this->worktree.'/composer.json'), true, 512, JSON_THROW_ON_ERROR);
             $composer['scripts']['test'] = 'true';

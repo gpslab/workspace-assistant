@@ -581,7 +581,9 @@ final class CiControllerTest extends PublicationTestCase
         self::assertSame(Store::AWAITING_ACTION, $job['state']);
         self::assertSame('merge_conflict_ceiling', $job['diagnostics']['ci']['classification'] ?? null);
         self::assertFalse($job['fix_run_requested']);
-        self::assertSame([], $this->transport->comments['acme/repo#70'] ?? []);
+        $comments = $this->transport->comments['acme/repo#70'] ?? [];
+        self::assertCount(1, $comments, 'The ceiling fallback posts one author-visible comment.');
+        self::assertStringContainsString('could not resolve this pull request\'s merge conflict within its attempt limit', $comments[0]['body'] ?? '');
     }
 
     public function testMergeConflictCeilingCountsAttemptsPerJobAcrossHeads(): void

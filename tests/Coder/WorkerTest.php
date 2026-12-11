@@ -1302,6 +1302,7 @@ final class WorkerTest extends TestCase
 
     public function testMergeConflictFixRunMergesBaseAndAdvancesBaseHead(): void
     {
+        $this->seedOrigin();
         $now = time();
         $clock = static function () use (&$now): int { return $now; };
         $worker = $this->worker(clock: $clock);
@@ -1318,6 +1319,7 @@ final class WorkerTest extends TestCase
         file_put_contents($this->repository.'/base.txt', "base\n");
         $this->git($this->repository, ['add', '-A']);
         $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
         $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
         $this->transport->pullRequests['example/repo#70']['base']['sha'] = $base;
         $this->transport->pullRequests['example/repo#70']['mergeable'] = false;
@@ -1344,6 +1346,45 @@ final class WorkerTest extends TestCase
         $published = $this->publicationController($clock)->publish($request, 'Title', 'Body');
         self::assertSame(70, $published['pull_request']['number']);
         self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($id)['state'] ?? null);
+    }
+
+    public function testMergeConflictFixRunEscalatesWhenTheEngineRebases(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        // The base branch moves and the PR becomes definitively conflicted; the controller requests a
+        // merge-conflict fix run.
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->transport->pullRequests['example/repo#70']['base']['sha'] = $base;
+        $this->transport->pullRequests['example/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['example/repo#70']['mergeable_state'] = 'dirty';
+        self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
+
+        // The engine rebases instead of merging: the worker must escalate to awaiting_action (a human
+        // decision) and leave the rebased head unpublished.
+        $second = $this->worker(mode: 'rebase', clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::ESCALATED, $second->status, (string) ($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state'], 'The escalated job parks in awaiting_action for a human.');
+        self::assertSame('merge_conflict_unresolvable', $job['diagnostics']['ci']['classification'] ?? null);
+        self::assertNull($job['worker_id'], 'The worker slot is released by the escalation.');
+        self::assertNotNull($job['controller_worker_id'], 'A fresh controller lease is established.');
     }
 
     public function testFixRunAcceptsLegacyCoderJobSubjectCommit(): void
@@ -1928,6 +1969,20 @@ final class WorkerTest extends TestCase
         self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
 
         return trim($result['stdout']);
+    }
+
+    /** Seed a local bare `origin` for the managed repository, so the worker-side fetch has a real remote. */
+    private function seedOrigin(): void
+    {
+        $origin = $this->root.'/origin.git';
+        $this->git($this->root, ['init', '--bare', '-q', $origin]);
+        $this->git($this->repository, ['remote', 'add', 'origin', $origin]);
+        $this->git($this->repository, ['push', '-q', '-u', 'origin', 'master']);
+    }
+
+    private function pushOriginMaster(): void
+    {
+        $this->git($this->repository, ['push', '-q', 'origin', 'master']);
     }
 
     /** @param list<string> $arguments */

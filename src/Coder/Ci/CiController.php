@@ -32,6 +32,12 @@ final readonly class CiController
     private const string EVENT_REGRESSION = 'regression';
     private const string CONFLICT_RESOLVE_PREFIX = 'ci-conflict-resolve';
 
+    /**
+     * Author-visible, idempotent comment posted on the pull request when automatic merge-conflict
+     * resolution is exhausted (the attempt ceiling) and a human must merge the base instead.
+     */
+    private const string MERGE_CONFLICT_CEILING_MESSAGE = 'The coder could not resolve this pull request\'s merge conflict within its attempt limit. Merge the latest base branch into this branch, resolve the conflicts, and push the result; CI will then run on the new head.';
+
     /** The coder token's `x-oauth-scopes` header carried the literal `workflow` scope. */
     public const string RERUN_CAN = 'can';
     /** The `x-oauth-scopes` header was present but did not carry `workflow`. */
@@ -442,6 +448,9 @@ final readonly class CiController
             $diagnostics = $this->mergeConflictDiagnostics($request, $head, $base, $pr);
             $diagnostics['ci']['classification'] = 'merge_conflict_ceiling';
             $diagnostics['ci']['attempts'] = $attempts;
+            // Post the author-visible comment before the sticky transition (idempotent, retried on the
+            // next poll), so a human is told exactly once that manual base-merge work is required.
+            $this->publication->respondToPullRequest($request, self::MERGE_CONFLICT_CEILING_MESSAGE);
             if (!$this->store->transitionWaitingCi(
                 $request->jobId, Store::AWAITING_ACTION, $request->workerId, $this->controllerToken($request),
                 $diagnostics, 'Coder CI: merge_conflict_ceiling', ($this->clock)(),
@@ -454,23 +463,23 @@ final readonly class CiController
 
         $diagnostics = $this->mergeConflictDiagnostics($request, $head, $base, $pr);
         $baseRef = is_string($pr['base']['ref'] ?? null) && $pr['base']['ref'] !== '' ? $pr['base']['ref'] : 'master';
-        if (!$this->store->requestFixRun(
+        $key = self::CONFLICT_RESOLVE_PREFIX.":{$request->jobId}:{$head}";
+        // Request the fix run and record the per-head attempt in one transaction, so a crash between the
+        // two writes cannot give the engine an uncounted run.
+        if (!$this->store->requestConflictResolveFixRun(
+            $repository,
+            $key,
             $request->jobId,
             $request->workerId,
             $this->controllerToken($request),
             $head,
             ['kind' => 'merge_conflict', 'base_ref' => $baseRef, 'head' => $head, 'base' => $base],
             $diagnostics,
+            ['head' => $head, 'base' => $base],
             'Coder CI: merge_conflict',
             ($this->clock)(),
         )) {
             return null;
-        }
-        // Record the attempt once per head (idempotent) so the per-job ceiling counts it.
-        $key = self::CONFLICT_RESOLVE_PREFIX.":{$request->jobId}:{$head}";
-        $record = $this->store->beginPublication($repository, $key, $request->jobId, 'conflict_resolve', ['head' => $head, 'base' => $base], ($this->clock)());
-        if ($record['state'] !== 'confirmed') {
-            $this->store->confirmPublication($repository, $key, ['head' => $head, 'base' => $base], ($this->clock)());
         }
 
         return Store::RUNNING;

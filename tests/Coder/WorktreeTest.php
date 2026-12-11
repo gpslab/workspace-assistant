@@ -345,6 +345,7 @@ final class WorktreeTest extends TestCase
 
     public function testVerifyMergeConflictResolutionReturnsTheMergedBaseHead(): void
     {
+        $this->seedOrigin();
         $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
         $prepared = $worktrees->prepare(50, 501);
         $path = $prepared['path'];
@@ -356,10 +357,11 @@ final class WorktreeTest extends TestCase
         file_put_contents($this->repository.'/base.txt', "base\n");
         $this->git($this->repository, ['add', '-A']);
         $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
         $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
         $this->git($path, ['merge', '-m', '#501: resolve merge conflict with master', $base]);
 
-        $result = $worktrees->verifyMergeConflictResolution($path, $preMergeHead, $base);
+        $result = $worktrees->verifyMergeConflictResolution($path, $preMergeHead, $base, 'master');
 
         self::assertSame($base, $result['base_head'], 'The merged base head becomes the new diff-scope base.');
         self::assertSame($this->git($path, ['rev-parse', 'HEAD']), $result['merge_commit']);
@@ -372,6 +374,7 @@ final class WorktreeTest extends TestCase
 
     public function testVerifyMergeConflictResolutionRejectsANonMergeHead(): void
     {
+        $this->seedOrigin();
         $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
         $prepared = $worktrees->prepare(51, 511);
         $path = $prepared['path'];
@@ -381,11 +384,12 @@ final class WorktreeTest extends TestCase
         // The engine rebased instead of merging: HEAD is a linear commit with no second parent.
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('not resolved by a plain merge commit');
-        $worktrees->verifyMergeConflictResolution($path, $preMergeHead, $this->baseHead);
+        $worktrees->verifyMergeConflictResolution($path, $preMergeHead, $this->baseHead, 'master');
     }
 
     public function testVerifyMergeConflictResolutionRejectsADroppedCoderSide(): void
     {
+        $this->seedOrigin();
         $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
         $prepared = $worktrees->prepare(52, 521);
         $path = $prepared['path'];
@@ -394,6 +398,7 @@ final class WorktreeTest extends TestCase
         file_put_contents($this->repository.'/base.txt', "base\n");
         $this->git($this->repository, ['add', '-A']);
         $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
         $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
 
         // The engine merged the base into a head that is not the pre-merge head (the coder's tip was
@@ -406,7 +411,7 @@ final class WorktreeTest extends TestCase
 
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('dropped the pre-merge head');
-        $worktrees->verifyMergeConflictResolution($path, $preMergeHead, $base);
+        $worktrees->verifyMergeConflictResolution($path, $preMergeHead, $base, 'master');
     }
 
     public function testMergeCommitWithDefaultSubjectFailsReconciliation(): void
@@ -435,6 +440,7 @@ final class WorktreeTest extends TestCase
 
     public function testVerifyMergeConflictResolutionRejectsADroppedBaseSide(): void
     {
+        $this->seedOrigin();
         $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
         $prepared = $worktrees->prepare(53, 531);
         $path = $prepared['path'];
@@ -447,15 +453,77 @@ final class WorktreeTest extends TestCase
         $this->git($path, ['merge', '-m', '#531: resolve merge conflict with master', $base]);
 
         // The base branch moved again after the engine merged the older base: the recorded base head is
-        // no longer an ancestor of the merge commit, so the base side was dropped.
+        // no longer an ancestor of the merged base, so the base side was dropped.
         file_put_contents($this->repository.'/base2.txt', "base2\n");
         $this->git($this->repository, ['add', '-A']);
         $this->git($this->repository, ['commit', '-q', '-m', 'Another base move']);
+        $this->pushOriginMaster();
         $newer = $this->git($this->repository, ['rev-parse', 'HEAD']);
 
         $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage('dropped the merged base');
-        $worktrees->verifyMergeConflictResolution($path, $preMergeHead, $newer);
+        $this->expectExceptionMessage('dropped the recorded base');
+        $worktrees->verifyMergeConflictResolution($path, $preMergeHead, $newer, 'master');
+    }
+
+    public function testVerifyMergeConflictResolutionRejectsAnEngineAuthoredSecondParent(): void
+    {
+        $this->seedOrigin();
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(55, 551);
+        $path = $prepared['path'];
+        file_put_contents($path.'/coder.txt', "coder\n");
+        $preMergeHead = $worktrees->commit($path, '#551: implement')['head'];
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+
+        // The engine smuggles its own commit in as the merge's second parent: it branches off the base,
+        // commits anything, then merges that commit. It is not on the fetched base lineage, so the guard
+        // must reject it instead of treating it as the new diff-scope base head.
+        $this->git($path, ['checkout', '-q', '-b', 'evil', $base]);
+        file_put_contents($path.'/evil.txt', "evil\n");
+        $this->git($path, ['add', '-A']);
+        $this->git($path, ['commit', '-q', '-m', 'Smuggled commit']);
+        $this->git($path, ['checkout', '-q', $prepared['branch']]);
+        $this->git($path, ['merge', '-m', '#551: resolve merge conflict with master', 'evil']);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('dropped the fetched base');
+        $worktrees->verifyMergeConflictResolution($path, $preMergeHead, $base, 'master');
+    }
+
+    public function testVerifyMergeConflictResolutionAcceptsAFixCommitAfterTheMerge(): void
+    {
+        $this->seedOrigin();
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(56, 561);
+        $path = $prepared['path'];
+        file_put_contents($path.'/coder.txt', "coder\n");
+        $preMergeHead = $worktrees->commit($path, '#561: implement')['head'];
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->git($path, ['merge', '-m', '#561: resolve merge conflict with master', $base]);
+
+        // The engine commits a follow-up fix on top of the merge (the prompt invites it): the merge is
+        // no longer HEAD, so the guard must find it by a first-parent walk, not assume HEAD.
+        file_put_contents($path.'/fix.txt', "fix\n");
+        $this->git($path, ['add', '-A']);
+        $this->git($path, ['commit', '-q', '-m', '#561: fix after the merge']);
+        $merge = $this->git($path, ['rev-parse', 'HEAD^']);
+
+        $result = $worktrees->verifyMergeConflictResolution($path, $preMergeHead, $base, 'master');
+
+        self::assertSame($base, $result['base_head']);
+        self::assertSame($merge, $result['merge_commit'], 'The merge commit is found even with a fix commit on top.');
+
+        // reconcile() gates the fix commit too: base..HEAD holds the coder commit, the merge and the fix.
+        $reconciled = $worktrees->reconcile($path, $prepared['branch'], $result['base_head'], 561, 56);
+        self::assertCount(3, $reconciled['commits']);
     }
 
     public function testTrailerWithShellMetacharactersLandsVerbatimAndIsNotExecuted(): void
@@ -483,6 +551,24 @@ final class WorktreeTest extends TestCase
         self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
 
         return trim($result['stdout']);
+    }
+
+    /**
+     * Seed a local bare `origin` and point the managed repository's `origin` at it, pushing the current
+     * `master`, so the worker-side fetch in `verifyMergeConflictResolution()` has a real remote. A base
+     * move must be pushed to this origin (see `pushOriginMaster()`) before verification.
+     */
+    private function seedOrigin(): void
+    {
+        $origin = $this->root.'/origin.git';
+        $this->git($this->root, ['init', '--bare', '-q', $origin]);
+        $this->git($this->repository, ['remote', 'add', 'origin', $origin]);
+        $this->git($this->repository, ['push', '-q', '-u', 'origin', 'master']);
+    }
+
+    private function pushOriginMaster(): void
+    {
+        $this->git($this->repository, ['push', '-q', 'origin', 'master']);
     }
 
     /** @param list<string> $arguments */

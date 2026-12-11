@@ -43,6 +43,12 @@ final class ControllerDriver
 {
     private const string REFUSAL_RETRY_CEILING = 'retry ceiling exhausted';
 
+    /**
+     * Author-visible, idempotent comment posted on the pull request when the engine could not resolve a
+     * merge conflict without dropping a side (or used a rebase), and a human must merge the base instead.
+     */
+    private const string MERGE_CONFLICT_UNRESOLVABLE_MESSAGE = 'The coder could not resolve this pull request\'s merge conflict without dropping a side. Merge the latest base branch into this branch, resolve the conflicts, and push the result; CI will then run on the new head.';
+
     /** Upper bound of the whole PR body, in bytes (summary plus the `Closes #N` trailer). */
     private const int PR_BODY_MAX_BYTES = 65536;
     /** Sentinel appended when the summary is truncated to fit within {@see self::PR_BODY_MAX_BYTES}. */
@@ -183,6 +189,12 @@ final class ControllerDriver
                 $this->publish($request, $job, $deadline);
 
                 return;
+            }
+            // A merge-conflict fix run the engine could not resolve parks the job for a human. Post one
+            // idempotent author-visible comment before polling lifecycle, so the author is told exactly
+            // once that manual base-merge work is required.
+            if (($job['diagnostics']['ci']['classification'] ?? null) === 'merge_conflict_unresolvable') {
+                $this->publication->respondToPullRequest($request, self::MERGE_CONFLICT_UNRESOLVABLE_MESSAGE);
             }
             // An escalated `awaiting_action` keeps its publication request but has a PR; poll lifecycle
             // so a merged or closed PR still reaches its terminal state and releases the slot.

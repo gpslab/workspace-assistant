@@ -351,6 +351,35 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertSame(Store::DONE, $job['state'], 'An escalated job must observe a merged PR and reach done.');
     }
 
+    public function testEscalatedUnresolvableMergeConflictPostsAuthorComment(): void
+    {
+        $request = $this->job();
+        $driver = $this->driver();
+        $driver->poll(); // publish -> waiting_ci_review with an associated pull request
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        $number = $job['pull_request_number'];
+        self::assertIsInt($number);
+
+        // The worker escalated the fix run: park the controller-owned job in awaiting_action with the
+        // unresolvable classification, then let the driver poll it and notify the author.
+        $token = $this->store->controllerLease($request->jobId, $request->workerId)['token'] ?? null;
+        self::assertNotNull($token);
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['ci'] = ['classification' => 'merge_conflict_unresolvable', 'head' => $request->head, 'at' => $this->now];
+        self::assertTrue($this->store->transitionWaitingCi(
+            $request->jobId, Store::AWAITING_ACTION, $request->workerId, $token,
+            $diagnostics, 'Coder CI: merge_conflict_unresolvable', $this->now,
+        ));
+
+        $this->now = 110; // advance past the driver's poll throttle
+        $driver->poll();
+
+        $comments = $this->transport->comments['acme/repo#'.$number] ?? [];
+        self::assertCount(1, $comments, 'The unresolvable escalation posts one author-visible comment.');
+        self::assertStringContainsString('could not resolve this pull request\'s merge conflict without dropping a side', $comments[0]['body'] ?? '');
+    }
+
     public function testPollsCiForAWaitingCiReviewJob(): void
     {
         $request = $this->job();
