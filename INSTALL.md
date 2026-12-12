@@ -521,6 +521,22 @@ the diagnostic retention (`CODER_DIAGNOSTIC_RETENTION_SECONDS`) are enforced by 
 settings describe the standalone lane only; no production service, OS user, credential or systemd
 install is configured by the package.
 
+The worker runs under a dedicated permission model: a dedicated worker OS user, a member of a shared
+group, with the coder worktrees and the shared `.git` directory setgid to that shared group, so files
+the worker creates there stay group-owned by the shared group and readable/writable by both the author
+and the worker. The concrete user and group names are an operator choice (an M1 operation), never a
+package default. A stray `chown`/`chmod`/`chgrp` on the shared `.git` corrupts its metadata and blocks
+the author's pull, so `Coder\GitMetadataGuard` denies any engine shell command that names `.git` (or a
+path under it) as the target of one of those commands; it runs after the secret guard on every engine
+shell call, on every engine — the assistant's runs and the coder worker's alike. The guard is
+prevention, not repair: it never chowns or chmods the shared `.git` itself, and repairing an
+already-broken shared `.git/objects` ownership stays with the author. After a manual re-init (or any
+ownership/mode repair of the shared `.git`), re-grant the worker's access before the next job —
+re-apply the shared group with group read/write and the setgid bit on `.git` and its contents
+(`chgrp -R <shared-group> .git`, `chmod -R g+rwX .git` and `chmod g+s` on the directories) — otherwise
+the next job fails with `.git/config: Permission denied` and self-heals without touching the shared
+`.git`.
+
 A failed engine run is classified before any further engine work: `Coder\Failure` maps the engine's
 limit signals (persisted by `ProcessSupervisor`) to `quota`/`window`/`long_limit`/`rate`/
 `environmental`/`code`/`unknown`, and `Coder\FailureHandler` maps the limit/environmental classes to
