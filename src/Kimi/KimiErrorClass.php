@@ -26,6 +26,12 @@ enum KimiErrorClass: string
     /** An exhausted balance (`APIProviderQuotaExhaustedError`): shown, no pause — waiting does not refill a balance. */
     case Quota = 'quota';
 
+    /**
+     * The Kimi subscription's rolling window limit (`APIProviderQuotaExhaustedError` whose message
+     * names a "N-hour usage limit" / "window ends"): pauses the queue until the window resets.
+     */
+    case Window = 'window';
+
     /** The model alias is not in `config.toml`: the stderr line is shown verbatim. */
     case ModelNotConfigured = 'model_not_configured';
 
@@ -39,16 +45,17 @@ enum KimiErrorClass: string
     case Unknown = 'unknown';
 
     /**
-     * The value of `RunAnswer::$limitClass`: `rate` pauses the queue, `quota` and every other case
-     * do not, `null` means not a provider limit.
+     * The value of `RunAnswer::$limitClass`: `rate` and `window` pause the queue, `quota` and every
+     * other case do not, `null` means not a provider limit.
      *
-     * @return 'rate'|'quota'|null
+     * @return 'rate'|'quota'|'window'|null
      */
     public function limitClass(): ?string
     {
         return match ($this) {
             self::Rate => 'rate',
             self::Quota => 'quota',
+            self::Window => 'window',
             default => null,
         };
     }

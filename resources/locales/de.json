@@ -176,6 +176,7 @@
     "lang.unknown": "Unbekannte Sprache: {code}\nVerfügbar: {available}",
     "launch.signal_dir_failed": "das Signalverzeichnis {dir} konnte nicht angelegt werden",
     "launch.signal_remove_failed": "das alte Signal {path} konnte nicht entfernt werden",
+    "limit.kimi_window": "⏳ Das Kimi-Nutzungsfenster ist erschöpft — wird um {until} zurückgesetzt",
     "limit.session": "⏳ Das Claude-Limit ist erschöpft — wird um {hour}:{minute} zurückgesetzt",
     "limit.weekly": "⏳ Das Wochenlimit von Claude ist erschöpft — wird am {date} um {hour}:{minute} zurückgesetzt",
     "merge.behind_master": "der PR liegt hinter master",

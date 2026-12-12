@@ -176,6 +176,7 @@
     "lang.unknown": "未知语言：{code}\n可用：{available}",
     "launch.signal_dir_failed": "无法创建信号目录 {dir}",
     "launch.signal_remove_failed": "无法删除旧信号 {path}",
+    "limit.kimi_window": "⏳ Kimi 使用窗口已用尽 — 将于 {until} 重置",
     "limit.session": "⏳ Claude 额度已用尽 — 将于 {hour}:{minute} 重置",
     "limit.weekly": "⏳ Claude 每周额度已用尽 — 将于 {date} {hour}:{minute} 重置",
     "merge.behind_master": "PR 落后于 master",

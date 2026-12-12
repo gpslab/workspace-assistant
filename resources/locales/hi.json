@@ -176,6 +176,7 @@
     "lang.unknown": "अज्ञात भाषा: {code}\nउपलब्ध: {available}",
     "launch.signal_dir_failed": "सिग्नल निर्देशिका {dir} नहीं बनाई जा सकी",
     "launch.signal_remove_failed": "पुराना सिग्नल {path} नहीं हटाया जा सका",
+    "limit.kimi_window": "⏳ Kimi उपयोग विंडो समाप्त — {until} पर रीसेट होगी",
     "limit.session": "⏳ Claude की सीमा समाप्त — {hour}:{minute} पर रीसेट होगी",
     "limit.weekly": "⏳ Claude की साप्ताहिक सीमा समाप्त — {date} को {hour}:{minute} पर रीसेट होगी",
     "merge.behind_master": "PR master से पीछे है",

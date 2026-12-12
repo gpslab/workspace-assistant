@@ -7,12 +7,13 @@ namespace GpsLab\WorkspaceAssistant\Coder;
 use GpsLab\WorkspaceAssistant\ClaudeErrorText;
 use GpsLab\WorkspaceAssistant\Config as BotConfig;
 use GpsLab\WorkspaceAssistant\Kimi\KimiErrorClass;
+use GpsLab\WorkspaceAssistant\Kimi\KimiLimit;
 
 /**
  * Engine-aware classification of a coder engine failure into a closed class set.
  *
  * The engine's own structured signals are read from {@see \GpsLab\WorkspaceAssistant\RunAnswer} and
- * persisted by {@see ProcessSupervisor}: `limit_class` (`rate`/`quota`, produced by
+ * persisted by {@see ProcessSupervisor}: `limit_class` (`rate`/`quota`/`window`, produced by
  * {@see \GpsLab\WorkspaceAssistant\Opencode\OpencodeLimit} and {@see KimiErrorClass::limitClass()}),
  * `error_class` (a {@see KimiErrorClass} value, Kimi only) and `error_text` (the actual engine error).
  * The classifier is deliberately engine-aware:
@@ -24,6 +25,8 @@ use GpsLab\WorkspaceAssistant\Kimi\KimiErrorClass;
  *
  * The window-phrase check runs strictly BEFORE the quota-word check: the verbatim Kimi window message
  * carries both "window ends" and the word "quota", and a quota-word-first check would misclassify it.
+ * The Kimi window detection and window length are the single source of truth in
+ * {@see KimiLimit}, shared with the chat-queue classifier.
  */
 final readonly class Failure
 {
@@ -38,9 +41,6 @@ final readonly class Failure
     public const array CLASSES = [
         self::QUOTA, self::WINDOW, self::LONG_LIMIT, self::RATE, self::ENVIRONMENTAL, self::CODE, self::UNKNOWN,
     ];
-
-    /** Kimi rolling-window duration, seconds, when the error names no "N-hour". */
-    public const int WINDOW_SEC_DEFAULT = 5 * 3600;
 
     /** The engine fingerprint of the default (Claude) engine. */
     private const string ENGINE_CLAUDE = BotConfig::DEFAULT_ENGINE_FINGERPRINT;
@@ -78,7 +78,7 @@ final readonly class Failure
             return new self(
                 self::WINDOW,
                 resetTimestamp: self::claudeResetTimestamp($text, $claudeErrorText),
-                windowSeconds: $engine === self::ENGINE_KIMI ? self::kimiWindowSeconds($text) : null,
+                windowSeconds: $engine === self::ENGINE_KIMI ? KimiLimit::windowSeconds($text) : null,
             );
         }
 
@@ -88,6 +88,9 @@ final readonly class Failure
 
         // The engine's own limit class wins; otherwise the shared foreign-provider text parser.
         $limit = $limitClass ?? $claudeErrorText->foreignLimit($text);
+        if ($limit === self::WINDOW) {
+            return new self(self::WINDOW, windowSeconds: KimiLimit::windowSeconds($text));
+        }
         if ($limit === self::RATE) {
             return new self(self::RATE, retryAfterSeconds: self::retryAfter($text));
         }
@@ -113,13 +116,11 @@ final readonly class Failure
         return preg_match('/permission denied/i', $text) === 1;
     }
 
-    /** A short rolling limit: Kimi "window ends"/"N-hour usage limit" and Claude "session limit". */
+    /** A short rolling limit: Kimi "window"/"N-hour usage limit" and Claude "session limit". */
     private static function isWindow(string $engine, string $text): bool
     {
         if ($engine === self::ENGINE_KIMI) {
-            // "window ends" and the "N-hour usage limit" phrase; a bare "usage limit" would also match
-            // the long-term "monthly usage limit", so the hour window is required.
-            return preg_match('/window ends|hours?\s+usage limit/i', $text) === 1;
+            return KimiLimit::isWindowMessage($text);
         }
         if ($engine === self::ENGINE_CLAUDE) {
             return preg_match('/session limit/i', $text) === 1;
@@ -151,16 +152,6 @@ final readonly class Failure
         $limit = $claudeErrorText->parseLimit($text);
 
         return $limit['reset_at'] ?? null;
-    }
-
-    /** The Kimi window duration from an "N-hour" phrase, else {@see self::WINDOW_SEC_DEFAULT}. */
-    private static function kimiWindowSeconds(string $text): int
-    {
-        if (preg_match('/(\d+)\s*-?\s*hour/i', $text, $m) === 1) {
-            return ((int) $m[1]) * 3600;
-        }
-
-        return self::WINDOW_SEC_DEFAULT;
     }
 
     /** A `Retry-After` value (seconds) the engine surfaced in the error text, when present. */

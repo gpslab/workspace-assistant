@@ -176,6 +176,7 @@
     "lang.unknown": "Невідома мова: {code}\nДоступні: {available}",
     "launch.signal_dir_failed": "не вдалося створити каталог сигналу {dir}",
     "launch.signal_remove_failed": "не вдалося видалити старий сигнал {path}",
+    "limit.kimi_window": "⏳ Вичерпано вікно використання Kimi — скинеться о {until}",
     "limit.session": "⏳ Вичерпано ліміт Claude — скинеться о {hour}:{minute}",
     "limit.weekly": "⏳ Вичерпано тижневий ліміт Claude — скинеться {date} о {hour}:{minute}",
     "merge.behind_master": "PR відстає від master",
