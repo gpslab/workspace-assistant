@@ -1811,8 +1811,8 @@ final class QueueFlowTest extends TestCase
     /**
      * A Kimi subscription window (`limitClass = 'window'`) pauses the whole queue until the window
      * resets, exactly like the Claude limit: the item stays the head and the reply carries both the
-     * window line and the pause line. The horizon is first-seen + the 5-hour window + grace, not
-     * "now + 5 h".
+     * window line and the pause line. On the first hit the marker is unset, so the horizon is
+     * `now + 5h + grace`; the first-seen distinction is exercised by the in-window test below.
      */
     public function testKimiWindowLimitPausesTheQueueUntilTheWindowResets(): void
     {
@@ -1855,6 +1855,50 @@ final class QueueFlowTest extends TestCase
 
         self::assertEqualsWithDelta(time(), $this->db->getKimiWindowFirstSeen(), 5);
         self::assertEqualsWithDelta(time() + 5 * 3600 + 60, $this->db->getLimitPauseUntil(), 5);
+    }
+
+    /**
+     * A marker still inside the window is kept: the horizon stays `marker + window + grace` and the
+     * marker does not move. This is the branch an "always re-arm" mutation would miss.
+     */
+    public function testKimiWindowKeepsAnInWindowMarkerWithoutRearming(): void
+    {
+        $this->useFixedRunner(new RunAnswer(
+            true,
+            "You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends.",
+            's-1',
+            limitClass: 'window',
+        ));
+        $marker = time() - 2 * 3600;
+        $this->db->setKimiWindowFirstSeen($marker);
+
+        $this->say(100, 1, 'hit the window again', 10);
+        $this->call('startQueueHead');
+        $this->finishJob();
+
+        self::assertEqualsWithDelta($marker, $this->db->getKimiWindowFirstSeen(), 5);
+        self::assertEqualsWithDelta($marker + 5 * 3600 + 60, $this->db->getLimitPauseUntil(), 5);
+    }
+
+    /**
+     * The window length is parsed from the engine error (`errorText`), not from `text`: when the
+     * limit hits mid-turn, `text` is the model's partial prose and may name a different hour count.
+     */
+    public function testKimiWindowUsesTheErrorTextNotTheProse(): void
+    {
+        $this->useFixedRunner(new RunAnswer(
+            true,
+            'this migration will take 2 hours…',
+            's-1',
+            limitClass: 'window',
+            errorText: "You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends.",
+        ));
+        $this->say(100, 1, 'will hit the window', 10);
+        $this->call('startQueueHead');
+        $this->finishJob();
+
+        self::assertEqualsWithDelta(time() + 5 * 3600 + 60, $this->db->getLimitPauseUntil(), 5);
+        self::assertCount(1, $this->db->queueWaiting());
     }
 
     /** A window error whose message carries no text has no length to parse: the short fallback pause. */

@@ -620,13 +620,16 @@ final class JobRunner implements JobLauncher, RunControl
                 // A Kimi subscription window pauses the WHOLE queue until the window resets, exactly
                 // like the Claude limit: the item returns as the head and the queue auto-starts at
                 // the pause horizon, so there is no cascade of head-first runs into the same wall.
-                $until = $this->kimiWindowPauseUntil($claude->text);
+                // The real window message is the engine error (`errorText`); `text` is the model's
+                // partial prose when the limit hit mid-turn and may name a different hour count.
+                $limitText = $claude->errorText ?? $claude->text;
+                $until = $this->kimiWindowPauseUntil($limitText);
                 $this->db->setLimitPauseUntil($until);
                 $this->db->queueRelease($queueId);
 
                 return new RunOutcome(
                     $kind, $chatId, $threadId, $queueId,
-                    $claude, true, 'Kimi window limit: '.$claude->text,
+                    $claude, true, 'Kimi window limit: '.$limitText,
                     $this->t('limit.kimi_window', ['until' => date('H:i d.m', $until)])
                         ."\n".$this->t('run.queue_paused_until', ['until' => date('H:i d.m', $until)]),
                     $compactOld, $promptHash, $localeCode, $epicSlug, $epicRun, $prompt, $mode, $promptWarnings,
@@ -1017,11 +1020,13 @@ final class JobRunner implements JobLauncher, RunControl
     }
 
     /**
-     * The pause horizon of a Kimi rolling-window limit: the first moment the window was seen, plus
-     * its length, plus a grace margin, capped at {@see LIMIT_PAUSE_MAX_SEC}. The window started
-     * before the error arrived, so "now + length" would overestimate; the first-seen marker is
-     * re-armed once the previous window has passed (a new wall). When the message carries no text
-     * at all (no length to parse), the pause is the short fallback, like an unparsable Claude reset.
+     * The pause horizon of a Kimi rolling-window limit: the first-seen moment plus the window
+     * length, plus a grace margin, capped at {@see LIMIT_PAUSE_MAX_SEC}. On the first hit the
+     * marker is unset, so it anchors at now (the pause is `now + length`); a repeat hit inside the
+     * same window keeps the marker, so the horizon does not slide forward as retries would
+     * otherwise push it out. Once the previous window has passed the marker re-arms (a new wall).
+     * When the message carries no text at all (no length to parse), the pause is the short
+     * fallback, like an unparsable Claude reset.
      */
     private function kimiWindowPauseUntil(string $text): int
     {

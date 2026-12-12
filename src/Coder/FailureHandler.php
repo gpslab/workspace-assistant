@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace GpsLab\WorkspaceAssistant\Coder;
 
 use GpsLab\WorkspaceAssistant\Config as BotConfig;
+use GpsLab\WorkspaceAssistant\Kimi\KimiLimit;
 
 /**
  * The rule layer: maps a classified {@see Failure} to a {@see FailureAction} without ever invoking an
@@ -73,7 +74,7 @@ final class FailureHandler
         // Kimi: no reset timestamp. Park for the retry interval, repeating until the rolling window
         // elapses (windowSec from the first-seen error); persisting past that point is not a transient
         // window, so the job escalates instead of parking forever.
-        $windowSeconds = $failure->windowSeconds ?? Failure::WINDOW_SEC_DEFAULT;
+        $windowSeconds = $failure->windowSeconds ?? KimiLimit::DEFAULT_WINDOW_SEC;
         $firstSeen = (int) ($state['window_first_seen_at'] ?? $now);
         if ($now - $firstSeen >= $windowSeconds) {
             return new FailureAction(

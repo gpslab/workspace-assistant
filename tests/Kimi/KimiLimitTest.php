@@ -16,6 +16,11 @@ final class KimiLimitTest extends TestCase
         self::assertTrue(KimiLimit::isWindowMessage(
             "You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends.",
         ));
+        // The word "window" alone names the rolling window, as does an "N-hour usage limit" phrase.
+        self::assertTrue(KimiLimit::isWindowMessage('Your quota will reset when the current window ends.'));
+        self::assertTrue(KimiLimit::isWindowMessage('usage limit reached for the next 5 hours'));
+        // A bare "usage limit" without a duration is the long-term "monthly usage limit", not a window.
+        self::assertFalse(KimiLimit::isWindowMessage('You have reached your monthly usage limit'));
         // A true balance exhaustion names no window phrase.
         self::assertFalse(KimiLimit::isWindowMessage('You exceeded your current quota, please check your plan and billing details'));
         self::assertFalse(KimiLimit::isWindowMessage(null));

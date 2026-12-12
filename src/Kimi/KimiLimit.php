@@ -20,9 +20,11 @@ final class KimiLimit
     public const int DEFAULT_WINDOW_SEC = 5 * 3600;
 
     /**
-     * Whether the message names the window limit — the window phrases "N-hour usage limit" and
-     * "… window ends" — as opposed to a true balance exhaustion ("exceeded your current quota").
-     * The match is on the window phrases only, never on the bare words "quota" / "rate limit".
+     * Whether the message names the window limit — the word "window" (the rolling window) or an
+     * "N-hour usage limit" phrase — as opposed to a true balance exhaustion ("exceeded your
+     * current quota"). A bare "usage limit" without a duration is the long-term "monthly usage
+     * limit", which is not a window. The match is on the window phrases only, never on the bare
+     * words "quota" / "rate limit".
      */
     public static function isWindowMessage(?string $message): bool
     {
@@ -30,8 +32,9 @@ final class KimiLimit
             return false;
         }
 
-        return preg_match('/usage limit/i', $message) === 1
-            && preg_match('/window ends|\d+\s*-?\s*hours?\b/i', $message) === 1;
+        return preg_match('/\bwindow\b/i', $message) === 1
+            || (preg_match('/usage limit/i', $message) === 1
+                && preg_match('/\d+\s*-?\s*hours?\b/i', $message) === 1);
     }
 
     /**

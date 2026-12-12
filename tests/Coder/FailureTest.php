@@ -7,6 +7,7 @@ namespace GpsLab\WorkspaceAssistant\Tests\Coder;
 use GpsLab\WorkspaceAssistant\ClaudeErrorText;
 use GpsLab\WorkspaceAssistant\Coder\Failure;
 use GpsLab\WorkspaceAssistant\Kimi\KimiErrorClass;
+use GpsLab\WorkspaceAssistant\Kimi\KimiLimit;
 use GpsLab\WorkspaceAssistant\Locale;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
@@ -86,6 +87,23 @@ final class FailureTest extends TestCase
             Failure::LONG_LIMIT,
             $this->classify(null, null, 'You have reached your monthly usage limit', 'kimi')->class,
         );
+    }
+
+    /** "window ends" names the rolling window even without an "N-hour usage limit" phrase. */
+    public function testKimiWindowEndsAloneIsWindow(): void
+    {
+        $failure = $this->classify(null, null, 'Your quota will reset when the current window ends.', 'kimi');
+
+        self::assertSame(Failure::WINDOW, $failure->class);
+        self::assertSame(KimiLimit::DEFAULT_WINDOW_SEC, $failure->windowSeconds);
+    }
+
+    /** The engine's own `limit_class = window` maps to `WINDOW` even when the text names no phrase. */
+    public function testKimiWindowLimitClassMapsToWindow(): void
+    {
+        $failure = $this->classify('window', KimiErrorClass::Window->value, null, 'kimi');
+
+        self::assertSame(Failure::WINDOW, $failure->class);
     }
 
     public function testKimiLimitClassRateIsRate(): void
