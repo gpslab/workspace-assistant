@@ -152,6 +152,29 @@ final class KimiHookTest extends TestCase
         self::assertSame('pass', $this->records()[0]['outcome']);
     }
 
+    public function testAGitOwnershipChangeIsDenied(): void
+    {
+        $result = $this->runShim(
+            ['tool_name' => 'Bash', 'tool_call_id' => 'tool_bash', 'tool_input' => ['command' => 'chmod -R 777 .git/objects']],
+            ['KIMI_CODE_HOME' => $this->home],
+        );
+
+        self::assertSame(2, $result['code']);
+        self::assertStringContainsString('ownership or permissions', $result['stderr']);
+        self::assertSame('deny', $this->records()[0]['outcome']);
+    }
+
+    public function testACommitMessageMentioningChmodIsNotDenied(): void
+    {
+        $result = $this->runShim(
+            ['tool_name' => 'Bash', 'tool_call_id' => 'tool_bash', 'tool_input' => ['command' => 'git commit -m "#360: forbid .git chown/chmod with a fail-closed guard"']],
+            ['KIMI_CODE_HOME' => $this->home],
+        );
+
+        self::assertSame(0, $result['code'], $result['stderr']);
+        self::assertSame('pass', $this->records()[0]['outcome']);
+    }
+
     public function testAnIssueCreatingCommandInAnUngatedRunPasses(): void
     {
         // No KIND_ENV: the run is not gated, so `gh issue create` is not a gated command and passes.

@@ -10,9 +10,9 @@
  * engine-neutral input and turns their deny into `effect: "deny"` with the reason the hook produced.
  *
  * Every run starts the guard: `guard(event)` runs `bin/secret-guard-hook.php` with the command
- * alone, denies a call that carries a secret or that would chown/chmod/chgrp the shared `.git` (the
- * coder's `src/Coder/GitMetadataGuard.php`, after `src/SecretGuard.php`), and lets every ordinary
- * command pass. This file only starts the hook and translates its deny.
+ * alone, denies a call that carries a secret or that would chown/chmod/chgrp the shared `.git`
+ * (`src/Coder/GitMetadataGuard.php`, after `src/SecretGuard.php`), and lets every ordinary command
+ * pass. This file only starts the hook and translates its deny.
  *
  * Gate mode — the run carries a gate kind (the `pm` and `review` modes, and the epic runs, which are
  * those two modes with the gate kind of the run kind): after the guard it dumps the session history and
