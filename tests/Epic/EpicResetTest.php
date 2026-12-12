@@ -160,6 +160,24 @@ final class EpicResetTest extends TestCase
         self::assertFileExists($this->work.'/unrelated.txt');
     }
 
+    public function testStagedUnrelatedFileDoesNotEnterTheResetCommit(): void
+    {
+        $this->doneEpic();
+        // A change staged elsewhere must not be swept into the reset commit: the commit carries an
+        // explicit pathspec, so the unrelated change stays staged and uncommitted.
+        file_put_contents($this->work.'/unrelated.txt', "unrelated\n");
+        exec('git -C '.escapeshellarg($this->work).' add unrelated.txt');
+
+        $this->reset()->run(self::SLUG);
+
+        $headFiles = trim((string) shell_exec('git -C '.escapeshellarg($this->work).' show --format= --name-only HEAD'));
+        self::assertStringContainsString('context/epics/'.self::SLUG.'.journal.md.round-1', $headFiles);
+        self::assertStringNotContainsString('unrelated.txt', $headFiles);
+        $staged = trim((string) shell_exec('git -C '.escapeshellarg($this->work).' diff --cached --name-only'));
+        self::assertStringContainsString('unrelated.txt', $staged);
+        self::assertNull($this->db->epicGet(self::SLUG));
+    }
+
     public function testRefusesWhenTheTreeHasUnexpectedChanges(): void
     {
         $this->doneEpic();
@@ -205,6 +223,22 @@ final class EpicResetTest extends TestCase
         self::assertStringContainsString('already reset', implode("\n", $output));
     }
 
+    public function testRerunFinishesAnInterruptedStatePhase(): void
+    {
+        $this->doneEpic();
+        $this->reset()->run(self::SLUG);
+        // The git and DB phases finished, but the state phase was interrupted: the record is gone and
+        // the failure log still holds the previous round's failures.
+        file_put_contents($this->root.'/state/epics/'.self::SLUG.'/failures.log', "leftover\n");
+        file_put_contents($this->root.'/state/epics/'.self::SLUG.'/signal.json', '{}');
+
+        $output = $this->reset()->run(self::SLUG);
+
+        self::assertStringContainsString('already reset', implode("\n", $output));
+        self::assertSame('', file_get_contents($this->root.'/state/epics/'.self::SLUG.'/failures.log'));
+        self::assertFileDoesNotExist($this->root.'/state/epics/'.self::SLUG.'/signal.json');
+    }
+
     public function testRefusesAnUnknownEpic(): void
     {
         $this->doneEpic();
@@ -239,5 +273,20 @@ final class EpicResetTest extends TestCase
         }
 
         self::assertSame('done', $this->db->epicGet(self::SLUG)['status'] ?? null);
+    }
+
+    public function testOwnerCheckRefusesWhenStateSqliteDoesNotExist(): void
+    {
+        $stateDir = $this->root.'/empty-state';
+        mkdir($stateDir);
+
+        try {
+            EpicReset::assertStateSqliteOwner($stateDir, 999_999_999);
+            self::fail('expected a refusal');
+        } catch (EpicResetRefusal $e) {
+            self::assertStringContainsString('does not exist', $e->getMessage());
+        }
+
+        self::assertFileDoesNotExist($stateDir.'/state.sqlite');
     }
 }

@@ -10,6 +10,11 @@ use GpsLab\WorkspaceAssistant\Database;
 /**
  * Maintainer-only reset of a finished (`done`) epic, driven by `bin/epic-reset.php`.
  *
+ * Run it with the bot stopped: the tool commits, `pull --rebase`s, pushes and deletes DB rows in the
+ * same working tree the running bot uses. A concurrent bot run can collide (for example, `rebase
+ * --abort` here undoing a rebase the bot started, or the bot's `add -A` picking up the half-staged
+ * rotation).
+ *
  * A `done` epic is one-shot: every `/epic start` path refuses on the persisted record, and the
  * journal rotation of a re-run is the only way to start the same plan again. The rotation must never
  * touch product behaviour — the start guards stay as they are; this tool only makes the finished
@@ -18,29 +23,55 @@ use GpsLab\WorkspaceAssistant\Database;
  * The ordered, idempotent plan:
  *
  *  1. **Pre-flight** (each refusal throws {@see EpicResetRefusal}, nothing changed): the slug matches
- *     {@see ChatSurface::EPIC_SLUG_RE}; the effective uid owns `state.sqlite`; the epic exists with
- *     `status = 'done'`; the managed tree is clean except for the journal rotation itself (a scoped
- *     `git status` over the arcs dir).
+ *     {@see ChatSurface::EPIC_SLUG_RE}; the effective uid owns `state.sqlite` (checked before the
+ *     database is opened — see {@see assertStateSqliteOwner()}); the epic exists with `status = 'done'`;
+ *     the managed tree is clean except for the journal rotation itself (a scoped `git status` over the
+ *     arcs dir).
  *  2. **Git phase**: rotate `<slug>.journal.md` → `<slug>.journal.md.round-<n>` (next free `n`, outside
  *     the `/epic` candidates' `*.md` glob by construction) and commit exactly the two journal paths —
  *     never `GitManager::commitAndPush()`, whose `add -A` would sweep unrelated dirt in — then push.
- *     A non-fast-forward push is retried once after `pull --rebase`; a second failure aborts before the
+ *     The commit carries an explicit pathspec, so dirt staged elsewhere never enters it. A
+ *     non-fast-forward push is retried once after `pull --rebase`; a second failure aborts before the
  *     DB phase. An already-rotated journal (an interrupted run) is skipped.
  *  3. **DB phase**: one transaction deleting the slug's rows from `epics`, `epic_tasks`, `epic_releases`.
  *  4. **State phase**: truncate `failures.log`, delete `signal.json`, keep `cold-*.json`.
  *
- * A rerun after a completed reset reports "already reset" instead of refusing.
+ * A rerun after a completed reset reports "already reset" and still finishes an interrupted state
+ * phase (the state cleanup is idempotent). Note the `pull --rebase` retry needs a tree without
+ * unstaged changes: unstaged dirt outside the arcs dir, which the pre-flight allows, makes the rebase
+ * refuse to run, so the retry path fails in exactly the case the pre-flight lets through — the tool
+ * still aborts safely before the DB phase.
  */
 final class EpicReset
 {
-    private readonly ?int $euid;
-
     public function __construct(
         private readonly Config $config,
         private readonly Database $db,
-        ?int $euid = null,
+        private readonly ?int $euid = null,
     ) {
-        $this->euid = $euid ?? (function_exists('posix_geteuid') ? posix_geteuid() : null);
+    }
+
+    /**
+     * The owner guard of `state.sqlite`, shared with `bin/epic-reset.php` so it runs **before** the
+     * {@see Database} is constructed: opening the DB creates it (and runs migrations) under the wrong
+     * uid when the file is missing, which a later check would not catch.
+     *
+     * @throws EpicResetRefusal when the file does not exist, or is not owned by the effective uid
+     */
+    public static function assertStateSqliteOwner(string $stateDir, ?int $euid = null): void
+    {
+        $euid ??= function_exists('posix_geteuid') ? posix_geteuid() : null;
+        if ($euid === null) {
+            return; // posix unavailable: the ownership cannot be verified here
+        }
+        $path = $stateDir.'/state.sqlite';
+        $owner = @fileowner($path);
+        if ($owner === false) {
+            throw new EpicResetRefusal("{$path} does not exist — the bot has not created the state yet; run it once first");
+        }
+        if ($owner !== $euid) {
+            throw new EpicResetRefusal("{$path} is owned by uid {$owner}, not by the effective uid {$euid} — run as the service user");
+        }
     }
 
     /**
@@ -55,7 +86,7 @@ final class EpicReset
         if (preg_match(ChatSurface::EPIC_SLUG_RE, $slug) !== 1) {
             throw new EpicResetRefusal("invalid epic slug '{$slug}'");
         }
-        $this->assertOwner();
+        self::assertStateSqliteOwner($this->config->stateDir, $this->euid);
 
         $epicsDir = $this->config->epicsDir;
         $repoPath = $this->config->repoPath;
@@ -66,7 +97,11 @@ final class EpicReset
         $epic = $this->db->epicGet($slug);
         if ($epic === null) {
             if ($rotation['name'] !== null) {
-                return ["epic reset: '{$slug}' is already reset — the record is gone and the journal is rotated to {$rotation['name']}. Nothing to do."];
+                // The git and DB phases finished on an earlier run; still finish an interrupted state phase.
+                $output = ["epic reset: '{$slug}' is already reset — the record is gone and the journal is rotated to {$rotation['name']}."];
+                array_push($output, ...$this->statePhase($slug));
+
+                return $output;
             }
 
             throw new EpicResetRefusal("unknown epic '{$slug}': there is no record in the database");
@@ -106,20 +141,6 @@ final class EpicReset
         $output[] = "epic reset: '{$slug}' is reset — /epic start {$slug} now works.";
 
         return $output;
-    }
-
-    private function assertOwner(): void
-    {
-        if ($this->euid === null) {
-            return; // posix unavailable: the ownership cannot be verified here
-        }
-        $path = $this->config->stateDir.'/state.sqlite';
-        $owner = fileowner($path);
-        if ($owner === false || $owner === $this->euid) {
-            return;
-        }
-
-        throw new EpicResetRefusal("{$path} is owned by uid {$owner}, not by the effective uid {$this->euid} — run as the service user");
     }
 
     /**
@@ -198,14 +219,34 @@ final class EpicReset
             $lines[] = "journal: {$journalRel} -> {$targetRel}";
         }
 
-        $this->stage([$journalRel, $targetRel]);
-        if ($this->git(['diff', '--cached', '--quiet'])['exit'] !== 0) {
-            $commit = $this->git(['commit', '-m', "reset epic {$slug}: rotate the journal"]);
+        // Stage the two journal paths, path-scoped. The source may already be committed as deleted (a
+        // rerun) or never tracked (the journal was never committed), in which case git does not know it.
+        $sourceTracked = $this->tracked($journalRel);
+        $this->stage($targetRel);
+        if ($sourceTracked) {
+            $this->stage($journalRel);
+        }
+
+        // Commit only the journal paths, with an explicit pathspec, so dirt staged elsewhere never
+        // enters the reset commit. The source is in the pathspec whenever it was tracked (its deletion
+        // is staged now), which lets git record the rotation as a rename.
+        $paths = [$targetRel];
+        if ($sourceTracked) {
+            $paths[] = $journalRel;
+        }
+        if ($this->git(['diff', '--cached', '--quiet', '--', ...$paths])['exit'] !== 0) {
+            $commit = $this->git(['commit', '-m', "reset epic {$slug}: rotate the journal", '--', ...$paths]);
             if ($commit['exit'] !== 0) {
                 throw new EpicResetRefusal('git commit failed: '.trim($commit['stderr']));
             }
             $lines[] = 'committed the journal rotation (the two journal paths only)';
         }
+
+        // The rotation must actually be committed before anything is reported as pushed.
+        if ($this->git(['status', '--porcelain', '--', $targetRel])['stdout'] !== '') {
+            throw new EpicResetRefusal("the journal rotation {$targetRel} was not committed — refusing to continue");
+        }
+
         if (!$this->push()) {
             throw new EpicResetRefusal("could not push the journal rotation: the commit stays local and the bot's next pull --rebase recovers it — nothing else was changed");
         }
@@ -215,20 +256,21 @@ final class EpicReset
     }
 
     /**
-     * Stages exactly the given paths (`git add -A -- <paths>`). A path that is already gone from the
-     * index (a journal already committed as deleted) makes git report "did not match"; that is not an
-     * error for a reset — the remaining path is staged and the rerun stays idempotent.
-     *
-     * @param list<string> $paths
+     * Stages one path (`git add -A -- <path>`). The path is known to git or exists on disk, so the
+     * pathspec always matches.
      */
-    private function stage(array $paths): void
+    private function stage(string $path): void
     {
-        $res = $this->git(['add', '-A', '--', ...$paths]);
-        if ($res['exit'] === 0 || str_contains($res['stderr'].$res['stdout'], 'did not match')) {
-            return;
+        $res = $this->git(['add', '-A', '--', $path]);
+        if ($res['exit'] !== 0) {
+            throw new EpicResetRefusal('git add failed: '.trim($res['stderr']."\n".$res['stdout']));
         }
+    }
 
-        throw new EpicResetRefusal('git add failed: '.trim($res['stderr']."\n".$res['stdout']));
+    /** Whether the path is tracked in the index. */
+    private function tracked(string $path): bool
+    {
+        return $this->git(['ls-files', '--error-unmatch', '--', $path])['exit'] === 0;
     }
 
     private function push(): bool

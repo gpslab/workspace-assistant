@@ -7,6 +7,9 @@ namespace GpsLab\WorkspaceAssistant;
 /*
  * Maintainer-only reset tool for a finished epic: php bin/epic-reset.php <slug> [--dry-run].
  *
+ * Stop the bot before running this: the tool commits, pull --rebases, pushes and deletes DB rows in
+ * the same working tree and database the running bot uses, and a concurrent bot run can collide.
+ *
  * A `done` epic is one-shot; every start path refuses on the persisted record. This tool removes that
  * record so the same plan can be started again with `/epic start <slug>`: it rotates the journal
  * (`<slug>.journal.md` -> `<slug>.journal.md.round-<n>`, committed and pushed), deletes the epic's DB
@@ -40,6 +43,9 @@ if ($slug === '') {
 try {
     $envPath = getenv(GitHooks::ENV_FILE_ENV) ?: __DIR__.'/../.env';
     $config = Config::fromEnv(Env::load($envPath));
+    // The ownership guard runs before the DB is opened: opening it would create state.sqlite (and run
+    // migrations) under the wrong uid when the file is missing.
+    Epic\EpicReset::assertStateSqliteOwner($config->stateDir);
     $db = new Database($config->stateDir);
     $output = (new Epic\EpicReset($config, $db))->run($slug, $dryRun);
 
