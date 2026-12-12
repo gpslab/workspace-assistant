@@ -76,6 +76,71 @@ final readonly class CleanupJanitor
         return $removed;
     }
 
+    /**
+     * Remove stale scratch from the coder's own tmpDir. It touches only direct children of the
+     * tmpDir (regular and dot entries alike), never the managed repository or the worktrees, and it
+     * leaves the `phpstan` cache entry alone: that cache is bounded by size, not age, so its
+     * eviction is handled by {@see removeOversizedPhpstanCache()}. The live directories the worker
+     * itself caches for its whole lifetime — the credential-free config directory and the empty git
+     * hooks directory — are never removed either.
+     */
+    public function removeExpiredTmpDir(string $tmpDir, int $retentionSeconds, ?int $now = null): int
+    {
+        $now ??= time();
+        if ($retentionSeconds < 1) {
+            throw new \InvalidArgumentException('The coder tmp retention must be positive.');
+        }
+        if (!is_dir($tmpDir)) {
+            return 0;
+        }
+        $live = array_values(array_filter(
+            [ExecutionEnvironment::configDirectory(), GitNeutralizer::emptyHooksDirectory()],
+            static fn (?string $path): bool => $path !== null,
+        ));
+        $removed = 0;
+        // scandir lists regular and dot entries without treating the tmpDir path as a glob pattern
+        // (a `*`/`?`/`[`/`{` in CODER_TMPDIR must not match children of other directories), and it
+        // does not depend on GLOB_BRACE, which is unavailable on non-GNU libc.
+        foreach (scandir($tmpDir) ?: [] as $name) {
+            if ($name === '.' || $name === '..' || $name === 'phpstan') {
+                continue;
+            }
+            $path = $tmpDir.'/'.$name;
+            if (in_array($path, $live, true)) {
+                continue;
+            }
+            $mtime = @filemtime($path);
+            if (is_int($mtime) && $mtime > 0 && $mtime + $retentionSeconds <= $now) {
+                if (is_dir($path) && !is_link($path)) {
+                    self::removeTree($path);
+                } else {
+                    @unlink($path);
+                }
+                ++$removed;
+            }
+        }
+
+        return $removed;
+    }
+
+    /** Remove the PHPStan cache when it outgrows the configured size cap; returns whether it was removed. */
+    public function removeOversizedPhpstanCache(string $tmpDir, int $maxBytes): bool
+    {
+        $phpstan = $tmpDir.'/phpstan';
+        if (is_link($phpstan)) {
+            // A symlink is not a real cache: unlink the link itself, never the target it points at.
+            @unlink($phpstan);
+
+            return true;
+        }
+        if (!is_dir($phpstan) || self::dirSize($phpstan) <= $maxBytes) {
+            return false;
+        }
+        self::removeTree($phpstan);
+
+        return true;
+    }
+
     private function removeWorktree(int $jobId, string $path): bool
     {
         $root = realpath($this->worktreeRoot);
@@ -109,6 +174,24 @@ final readonly class CleanupJanitor
             $item->isDir() ? @rmdir($item->getPathname()) : @unlink($item->getPathname());
         }
         @rmdir($path);
+    }
+
+    private static function dirSize(string $path): int
+    {
+        if (!is_dir($path)) {
+            return 0;
+        }
+        $size = 0;
+        $items = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($path, \FilesystemIterator::SKIP_DOTS),
+        );
+        foreach ($items as $item) {
+            if ($item->isFile()) {
+                $size += (int) $item->getSize();
+            }
+        }
+
+        return $size;
     }
 
     private static function inside(string $path, string $parent): bool

@@ -120,6 +120,54 @@ final class ConfigTest extends TestCase
         self::assertSame('.kimi-code', $config->kimiHome);
     }
 
+    public function testTmpRetentionAndPhpstanCapAreReadFromTheCoderEnv(): void
+    {
+        $config = $this->config("CODER_TMP_RETENTION_SECONDS=3600\nCODER_TMP_PHPSTAN_MAX_BYTES=1048576");
+
+        self::assertSame(3600, $config->tmpRetentionSeconds);
+        self::assertSame(1048576, $config->phpstanCacheMaxBytes);
+    }
+
+    public function testTmpRetentionAndPhpstanCapDefaultToOneDayAndHalfAGibibyte(): void
+    {
+        $config = $this->config('');
+
+        self::assertSame(86400, $config->tmpRetentionSeconds);
+        self::assertSame(536870912, $config->phpstanCacheMaxBytes);
+    }
+
+    public function testNonNumericTmpRetentionIsRejected(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('CODER_TMP_RETENTION_SECONDS must be a positive integer.');
+
+        $this->config('CODER_TMP_RETENTION_SECONDS=1d');
+    }
+
+    public function testNonPositiveTmpRetentionIsRejected(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('CODER_TMP_RETENTION_SECONDS must be a positive integer.');
+
+        $this->config('CODER_TMP_RETENTION_SECONDS=0');
+    }
+
+    public function testNonNumericPhpstanCapIsRejected(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('CODER_TMP_PHPSTAN_MAX_BYTES must be a positive integer.');
+
+        $this->config('CODER_TMP_PHPSTAN_MAX_BYTES=512M');
+    }
+
+    public function testNonPositivePhpstanCapIsRejected(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('CODER_TMP_PHPSTAN_MAX_BYTES must be a positive integer.');
+
+        $this->config('CODER_TMP_PHPSTAN_MAX_BYTES=0');
+    }
+
     private function config(string $extra): Config
     {
         $file = $this->root.'/coder.env';

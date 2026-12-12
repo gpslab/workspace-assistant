@@ -400,6 +400,45 @@ final class WorkerRunnerTest extends TestCase
         self::assertSame(2, $resources->admitCalls, 'The loop must retry the iteration that threw.');
     }
 
+    public function testJanitorBoundsTheCoderTmpDir(): void
+    {
+        $tmpDir = $this->root.'/coder-tmp';
+        mkdir($tmpDir, 0700, true);
+        $stale = $tmpDir.'/claude-run-stale';
+        file_put_contents($stale, 'x');
+        touch($stale, time() - 7200);
+        $phpstan = $tmpDir.'/phpstan';
+        mkdir($phpstan.'/cache/ab/cd', 0700, true);
+        file_put_contents($phpstan.'/resultCache.php', str_repeat('x', 1000));
+        file_put_contents($phpstan.'/cache/ab/cd/blob', str_repeat('x', 1000));
+
+        $config = new Config(
+            repository: $this->repository,
+            stateDir: $this->stateDir,
+            worktreeDir: $this->worktreeDir,
+            authorName: 'Coder Fixture',
+            authorEmail: 'coder@example.test',
+            claudeBin: $this->claude,
+            tmpDir: $tmpDir,
+            tmpRetentionSeconds: 3600,
+            phpstanCacheMaxBytes: 1500,
+        );
+        $calls = 0;
+        $runner = new WorkerRunner(
+            $config,
+            $this->store,
+            null,
+            stopFlag: static function () use (&$calls): bool {
+                return ++$calls > 1;
+            },
+            sleepSeconds: 0,
+        );
+
+        self::assertSame(0, $runner->run(), 'The janitor must bound the coder tmpDir without stopping the worker.');
+        self::assertFileDoesNotExist($stale, 'The janitor must remove stale tmpDir scratch.');
+        self::assertDirectoryDoesNotExist($phpstan, 'The janitor must remove an oversized PHPStan cache.');
+    }
+
     private const string FAKE_CLAUDE = <<<'PHP'
         #!/usr/bin/env php
         <?php

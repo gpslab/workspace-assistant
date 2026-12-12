@@ -729,7 +729,8 @@ protects. `CODER_DIAGNOSTIC_RETENTION_SECONDS` bounds how long run diagnostics a
 These components are wired by the standalone worker entry point `bin/coder-worker.php`, which
 constructs the `Worker` with a `ResourceAdmission` built from `ResourceBudget::fromEnv()`, runs
 `CleanupJanitor` periodically and reads `Config::$retentionSeconds` for diagnostic retention. The
-`CODER_RESOURCE_*`, `CODER_TMPDIR` and `CODER_DIAGNOSTIC_RETENTION_SECONDS` settings therefore apply
+`CODER_RESOURCE_*`, `CODER_TMPDIR`, `CODER_DIAGNOSTIC_RETENTION_SECONDS`, `CODER_TMP_RETENTION_SECONDS`
+and `CODER_TMP_PHPSTAN_MAX_BYTES` settings therefore apply
 to the standalone worker lane. The worker is never started automatically and the intake allowlist
 stays empty by default; it is an explicitly invoked process that reads only a named, credential-free
 coder env file (see [coder.md](#deployment-templates)).
@@ -745,6 +746,21 @@ and controller-cancelled jobs. `Store::scheduleCleanup()` accepts the three term
 `pendingCleanups()` lists scheduled-but-unfinished cleanups and `completeCleanup()` records a finished
 one without touching the job's diagnostics. `removeExpiredDiagnostics()` removes only run directories
 older than the retention period, so required recent diagnostics are preserved.
+
+The janitor also bounds the coder's own scratch in `Config::$tmpDir` (`CODER_TMPDIR`, default next to
+the managed repository). `removeExpiredTmpDir()` removes stale direct children of the tmpDir — regular
+and dot entries alike — whose `mtime` is older than `CODER_TMP_RETENTION_SECONDS` (default 86400, one
+day), but never the `phpstan` entry and never anything outside the tmpDir. `removeOversizedPhpstanCache()`
+removes the whole `phpstan/` cache once its total size exceeds `CODER_TMP_PHPSTAN_MAX_BYTES` (default
+536870912, 512 MiB): a size cap rather than an age rule, because `resultCache.php` is rewritten on every
+analysis and so would always look fresh under an age rule while the compiled-container blobs grow without
+bound. The janitor runs only between jobs (a single worker runs `runNext()` synchronously), so no live
+*engine* child process holds any tmpDir entry during cleanup. The worker process itself, however, keeps
+two tmpDir directories for its whole lifetime — the credential-free config directory
+(`ExecutionEnvironment::configDirectory()`, backing `GH_CONFIG_DIR`/`GLAB_CONFIG_DIR`/`XDG_CONFIG_HOME`)
+and the guaranteed-empty git hooks directory (`GitNeutralizer::emptyHooksDirectory()`, backing
+`core.hooksPath`) — and `removeExpiredTmpDir()` skips both of them, so it never deletes a directory the
+worker still points at. Cleanup is best-effort: a failure is logged and never fatal to the worker.
 
 ## Read-only status report
 
