@@ -162,9 +162,9 @@ final class KimiErrorClassifierTest extends TestCase
     }
 
     /**
-     * The fixture messages themselves carry "quota" and "rate limit", so a classifier that reads the
-     * text before the code and the name would answer on those words. Replacing the message with a
-     * neutral one must not change the verdict.
+     * The `30-mock-quota` message names no window phrase, so its `name` still decides the verdict:
+     * replacing the message with a neutral one (also window-less) keeps it `quota`. A message that
+     * DOES carry the window phrases flips the same name to `window` (see the pair test below).
      */
     public function testTheQuotaFixtureIsQuotaByNameWhateverItsMessageSays(): void
     {
@@ -173,11 +173,76 @@ final class KimiErrorClassifierTest extends TestCase
         self::assertSame(KimiErrorClass::Quota, $class);
     }
 
+    /**
+     * The window limit arrives through the `name = APIProviderQuotaExhaustedError` branch — the same
+     * name a true balance exhaustion carries — and is told apart from it only by the message text.
+     * The window-phrase check runs before any quota reading: the verbatim message also contains the
+     * word "quota", so a quota-word-first classifier would misclassify it forever.
+     */
+    public function testTheQuotaNameWithWindowPhrasesIsWindow(): void
+    {
+        $wireError = new KimiTurnError(
+            'provider.api_error',
+            "You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends.",
+            'APIProviderQuotaExhaustedError',
+            false,
+            429,
+        );
+
+        $class = KimiErrorClassifier::classify(1, 'error: generic failure', self::emptyStream(), $wireError, $this->text());
+
+        self::assertSame(KimiErrorClass::Window, $class);
+        self::assertSame('window', $class->limitClass());
+    }
+
+    /**
+     * The verbatim message of the real incident (captured from a `turn.ended` wire record): it must
+     * classify as `window`, never as `quota`, even though it carries both the window phrases and the
+     * word "quota". This is the test a "window check after the quota-word check" mutation reds.
+     */
+    public function testTheVerbatimKimiWindowIncidentIsWindow(): void
+    {
+        $wireError = new KimiTurnError(
+            'provider.api_error',
+            "You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/settings/subscription?tab=quota",
+            'APIProviderQuotaExhaustedError',
+            false,
+            429,
+        );
+
+        $class = KimiErrorClassifier::classify(1, 'error: generic failure', self::emptyStream(), $wireError, $this->text());
+
+        self::assertSame(KimiErrorClass::Window, $class);
+        self::assertSame('window', $class->limitClass());
+    }
+
     public function testTheRateFixtureIsRateByCodeWhateverItsMessageSays(): void
     {
         $class = $this->classifyWithNeutralMessage('30-mock-rate');
 
         self::assertSame(KimiErrorClass::Rate, $class);
+    }
+
+    /**
+     * The verbatim window text keeps its current verdict on the two paths the window check does not
+     * touch: a name-less wire error (the shared text path, where the word "quota" still wins) and a
+     * `provider.rate_limit` code (which beats the message, whatever it says).
+     */
+    public function testTheVerbatimWindowTextKeepsItsVerdictOnTheOtherPaths(): void
+    {
+        $verbatim = "You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/settings/subscription?tab=quota";
+
+        $nameless = new KimiTurnError('provider.api_error', $verbatim, 'APIStatusError', false, 500);
+        self::assertSame(
+            KimiErrorClass::Quota,
+            KimiErrorClassifier::classify(1, 'error: generic failure', self::emptyStream(), $nameless, $this->text()),
+        );
+
+        $rateLimited = new KimiTurnError('provider.rate_limit', $verbatim, 'APIProviderRateLimitError', true, 429);
+        self::assertSame(
+            KimiErrorClass::Rate,
+            KimiErrorClassifier::classify(1, 'error: generic failure', self::emptyStream(), $rateLimited, $this->text()),
+        );
     }
 
     public function testTheAuthFixtureIsAuthWhateverItsMessageSays(): void
@@ -195,8 +260,10 @@ final class KimiErrorClassifierTest extends TestCase
     }
 
     /**
-     * The message of a wire error is consulted only when its code and name give no class — the last
-     * wire signal before stderr, which is not consulted at all while a wire error exists.
+     * The message of a wire error whose code and name give no class is the last wire signal before
+     * stderr, which is not consulted at all while a wire error exists. (The `name =
+     * APIProviderQuotaExhaustedError` branch is the one exception that sub-classifies by the message;
+     * these errors carry `APIStatusError`, so their message goes through the shared text path.).
      */
     public function testAWireMessageThatNamesALimitIsUsedWhenTheCodeAndNameGiveNoClass(): void
     {
@@ -233,12 +300,13 @@ final class KimiErrorClassifierTest extends TestCase
         );
     }
 
-    public function testOnlyRateAndQuotaPauseTheQueue(): void
+    public function testOnlyRateQuotaAndWindowHaveALimitClass(): void
     {
         self::assertSame('rate', KimiErrorClass::Rate->limitClass());
         self::assertSame('quota', KimiErrorClass::Quota->limitClass());
+        self::assertSame('window', KimiErrorClass::Window->limitClass());
 
-        $pausing = [KimiErrorClass::Rate, KimiErrorClass::Quota];
+        $pausing = [KimiErrorClass::Rate, KimiErrorClass::Quota, KimiErrorClass::Window];
         foreach (KimiErrorClass::cases() as $class) {
             if (!in_array($class, $pausing, true)) {
                 self::assertNull($class->limitClass(), $class->name);
