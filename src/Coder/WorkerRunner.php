@@ -91,6 +91,15 @@ final class WorkerRunner
                 $this->config->retentionSeconds,
                 $this->now(),
             );
+            $janitor->removeExpiredTmpDir(
+                $this->config->tmpDir,
+                $this->config->tmpRetentionSeconds,
+                $this->now(),
+            );
+            $janitor->removeOversizedPhpstanCache(
+                $this->config->tmpDir,
+                $this->config->phpstanCacheMaxBytes,
+            );
         } catch (\Throwable $e) {
             Log::line('warning: coder cleanup janitor failed: '.$e->getMessage());
         }
