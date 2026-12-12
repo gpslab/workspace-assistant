@@ -397,6 +397,15 @@ jobs) without writing to it or leaving `-wal`/`-shm` side files — it never cre
 applies a pending migration, and an idle worker's process liveness is not decidable from the store.
 The same report is available in the chat as `/coder_status`.
 
+**Permission model.** The worker runs under a dedicated OS identity — user `coder`, a member of group
+`coder-share` — with the coder worktrees and the shared `.git` setgid `coder-share`, so the coder can
+read/write the repository metadata without owning the repository. A stray `chown`/`chmod`/`chgrp` on
+`.git` would corrupt that metadata and block your own pull, so the coder's `GitMetadataGuard` denies
+any engine shell command that names `.git` (or a path under it) as the target of one of those commands.
+Repairing an already-broken `.git/objects` ownership is the author's job, and after a manual re-init you
+must re-grant the coder's access (group `coder-share` with group read/write and the setgid bit on
+`.git` and its contents) before the next job — see [INSTALL.md](INSTALL.md#standalone-coder-worker).
+
 The full `.env` keys, the controller-pass disable behaviour and the GitHub gotchas of the optional
 review gate (fine-grained PAT limits, a ruleset's "Required reviewers" accepting only teams, and what
 makes a review blocking) are in [INSTALL.md](INSTALL.md#minimal-coder-setup-quick-start) and
