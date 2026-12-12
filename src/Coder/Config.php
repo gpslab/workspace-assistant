@@ -64,6 +64,9 @@ final readonly class Config
         if ($retentionSeconds < 1) {
             throw new \InvalidArgumentException('The coder diagnostic retention must be positive.');
         }
+        if ($tmpRetentionSeconds < 1 || $phpstanCacheMaxBytes < 1) {
+            throw new \InvalidArgumentException('The coder tmp retention and the PHPStan cache cap must be positive.');
+        }
     }
 
     public static function fromEnv(Env $env, string $baseDir, string $envFile): self
@@ -104,8 +107,8 @@ final readonly class Config
             providerEnv: $env->providerEnv(),
             tmpDir: rtrim(BotConfig::resolvePath((string) $env->get('CODER_TMPDIR', dirname($repository).'/coder-tmp'), $baseDir), '/'),
             retentionSeconds: max(1, (int) $env->get('CODER_DIAGNOSTIC_RETENTION_SECONDS', '604800')),
-            tmpRetentionSeconds: (int) $env->get('CODER_TMP_RETENTION_SECONDS', '86400'),
-            phpstanCacheMaxBytes: (int) $env->get('CODER_TMP_PHPSTAN_MAX_BYTES', '536870912'),
+            tmpRetentionSeconds: self::positiveInt($env, 'CODER_TMP_RETENTION_SECONDS', 86400),
+            phpstanCacheMaxBytes: self::positiveInt($env, 'CODER_TMP_PHPSTAN_MAX_BYTES', 536870912),
             commitTrailers: array_values($env->list('CODER_COMMIT_TRAILERS')),
             engine: $effectiveEngine,
             opencodeBin: trim((string) $env->get('OPENCODE_BIN', 'opencode')) ?: 'opencode',
@@ -124,5 +127,19 @@ final readonly class Config
             'BASH_DEFAULT_TIMEOUT_MS' => (string) self::BASH_DEFAULT_TIMEOUT_MS,
             'BASH_MAX_TIMEOUT_MS' => (string) self::BASH_MAX_TIMEOUT_MS,
         ];
+    }
+
+    /**
+     * Read a positive-integer coder setting, failing fast on non-numeric input instead of silently
+     * casting a typo such as `1d` or `512M` to a wrong (and harmful) value.
+     */
+    private static function positiveInt(Env $env, string $key, int $default): int
+    {
+        $raw = (string) $env->get($key, (string) $default);
+        if (!ctype_digit($raw) || (int) $raw < 1) {
+            throw new \RuntimeException("{$key} must be a positive integer.");
+        }
+
+        return (int) $raw;
     }
 }
