@@ -9,9 +9,10 @@
  * one is covered by phpunit. This plugin therefore holds no such logic: it starts the PHP hooks with the
  * engine-neutral input and turns their deny into `effect: "deny"` with the reason the hook produced.
  *
- * Every run starts the secret guard: `guard(event)` runs `bin/secret-guard-hook.php` with the command
- * alone, denies a call that carries a secret and lets every ordinary command pass. The rule itself is
- * `src/SecretGuard.php`; this file only starts the hook and translates its deny.
+ * Every run starts the guard: `guard(event)` runs `bin/secret-guard-hook.php` with the command
+ * alone, denies a call that carries a secret or that would chown/chmod/chgrp the shared `.git` (the
+ * coder's `src/Coder/GitMetadataGuard.php`, after `src/SecretGuard.php`), and lets every ordinary
+ * command pass. This file only starts the hook and translates its deny.
  *
  * Gate mode — the run carries a gate kind (the `pm` and `review` modes, and the epic runs, which are
  * those two modes with the gate kind of the run kind): after the guard it dumps the session history and
@@ -164,8 +165,9 @@ function runHook(script, args, input, failure = FAILURE_REASON) {
 }
 
 /**
- * The secret guard of every run, with or without a gate kind: the hook denies a command that carries a
- * secret and allows every ordinary one. No session history is read: the guard needs none.
+ * The guard of every run, with or without a gate kind: the hook denies a command that carries a
+ * secret or that would chown/chmod/chgrp the shared `.git`, and allows every ordinary one. No session
+ * history is read: the guard needs none.
  *
  * @param {any} event
  * @returns {Decision}
