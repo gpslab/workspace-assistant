@@ -3,18 +3,18 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Workspace Assistant: Claude Code in your git repository, driven from Telegram</title>
-  <meta name="description" content="A Telegram bot that runs Claude Code in a git repository of documents, records every decision in git, and drives epics of GitHub tasks from design to merged pull requests.">
+  <title>Workspace Assistant: the assistant in your git repository, driven from Telegram</title>
+  <meta name="description" content="A Telegram bot that runs the assistant in a git repository of documents, records every decision in git, and drives epics of GitHub tasks from design to merged pull requests.">
   <meta name="color-scheme" content="light dark">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Workspace Assistant">
-  <meta property="og:description" content="Edit a git knowledge base from Telegram with Claude Code, and drive epics of tasks from design to merged pull requests.">
+  <meta property="og:description" content="Edit a git knowledge base from Telegram with the assistant, and drive epics of tasks from design to merged pull requests.">
   <meta property="og:url" content="https://gpslab.github.io/workspace-assistant/">
   <meta property="og:image" content="https://gpslab.github.io/workspace-assistant/assets/hero.jpg">
   <meta property="og:image:alt" content="An illustrated team at a long table passing documents along: the path of a task from design to final check">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Workspace Assistant">
-  <meta name="twitter:description" content="Edit a git knowledge base from Telegram with Claude Code, and drive epics of tasks from design to merged pull requests.">
+  <meta name="twitter:description" content="Edit a git knowledge base from Telegram with the assistant, and drive epics of tasks from design to merged pull requests.">
   <meta name="twitter:image" content="https://gpslab.github.io/workspace-assistant/assets/hero.jpg">
   <link rel="stylesheet" href="style.css">
 </head>
@@ -24,7 +24,7 @@
   <div class="wrap">
     <p class="eyebrow">Open source · MIT · PHP 8.4+</p>
     <h1>Workspace Assistant</h1>
-    <p class="lead">A Telegram bot that runs Claude Code in your git repository, records every decision
+    <p class="lead">A Telegram bot that runs the assistant in your git repository, records every decision
       in its history and drives epics of tasks from design to merged pull requests.</p>
     <p class="actions">
       <a class="button primary" href="https://github.com/gpslab/workspace-assistant/blob/master/INSTALL.md">Install</a>
@@ -45,9 +45,9 @@
       <h2>A knowledge base you edit from your phone</h2>
       <p>The bot works in a git repository of documents, the <em>managed repository</em>: notes,
         decisions, plans, task texts. You write to the bot in Telegram; the message goes to
-        <code>claude -p</code> in the context of that repository, the changes are committed and pushed
+        the engine CLI in the context of that repository, the changes are committed and pushed
         right away, and the reply links to the commit.</p>
-      <pre class="flow"><code>Telegram ↔ bot ↔ claude -p ↔ git push</code></pre>
+      <pre class="flow"><code>Telegram ↔ bot ↔ the engine CLI ↔ git push</code></pre>
       <p>Every decision is recorded the moment it is made, so the history of the repository shows how your
         decisions evolved. It is meant for documents, not for a code base: code lives in separate
         repositories, and changes there go through pull requests.</p>
@@ -55,7 +55,7 @@
     <figure class="phone">
       <img src="assets/screenshot-topics.jpg" width="640" height="1424" loading="lazy"
            alt="A Telegram forum group with Workspace Assistant: one topic per task, the bot is replying in the i18n topic">
-      <figcaption>Each forum topic is a separate Claude session.</figcaption>
+      <figcaption>Each forum topic is a separate session with the assistant.</figcaption>
     </figure>
   </section>
 
