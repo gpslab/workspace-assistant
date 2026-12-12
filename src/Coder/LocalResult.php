@@ -12,6 +12,8 @@ final readonly class LocalResult
     public const string LEASE_LOST = 'lease_lost';
     /** The job hit a provider limit and was parked back on the queue until the cooldown/reset. */
     public const string PARKED = 'parked';
+    /** The job failed a `code`/`unknown` check and was requeued for a bounded diagnosis-guided retry. */
+    public const string RETRIED = 'retried';
     /** The job moved to `awaiting_action` for a human decision (no publication request). */
     public const string ESCALATED = 'escalated';
 

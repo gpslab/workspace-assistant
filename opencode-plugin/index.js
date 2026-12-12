@@ -57,6 +57,9 @@ const PHP_ENV = "WORKSPACE_ASSISTANT_GATE_PHP";
 const REVIEW_ENV = "WORKSPACE_ASSISTANT_REVIEW_COMMIT_GATE";
 const GIT_PHP_ENV = "WORKSPACE_ASSISTANT_PHP";
 
+/** Read-only diagnosis runs: set to "1" they deny every tool call (see GitHooks::DIAGNOSIS_ENV). */
+const DIAGNOSIS_ENV = "WORKSPACE_ASSISTANT_DIAGNOSIS";
+
 /** What the model sees when the shim or a hook fails without a reason of its own. */
 const FAILURE_REASON = "The command was blocked: the gate failed.";
 
@@ -331,7 +334,16 @@ export default {
      */
     setup(ctx) {
         ctx.permission.hook("evaluate", (event) => {
-            if (event === null || typeof event !== "object" || event.action !== "shell") {
+            if (event === null || typeof event !== "object") {
+                return undefined;
+            }
+            // A read-only diagnosis run denies every tool call, shell or not, before any other check:
+            // its prompt carries untrusted failure text and it must not change files or run commands.
+            if (env(DIAGNOSIS_ENV) === "1") {
+                apply(event, {deny: true, reason: "The command was blocked: the diagnosis run is read-only."});
+                return undefined;
+            }
+            if (event.action !== "shell") {
                 return undefined;
             }
             return evaluate(ctx, event);

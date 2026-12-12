@@ -112,6 +112,21 @@ final class KimiHookTest extends TestCase
         ], $this->records());
     }
 
+    public function testADiagnosisRunDeniesEveryToolCall(): void
+    {
+        // A read-only diagnosis run denies even a non-Bash tool (Read), which normally passes.
+        $result = $this->runShim(
+            ['tool_name' => 'Read', 'tool_call_id' => 'tool_read', 'tool_input' => ['path' => 'x']],
+            ['KIMI_CODE_HOME' => $this->home, GitHooks::DIAGNOSIS_ENV => '1'],
+        );
+
+        self::assertSame(2, $result['code'], $result['stderr']);
+        self::assertStringContainsString('read-only', $result['stderr']);
+        self::assertSame([
+            ['event' => 'PreToolUse', 'tool_call_id' => 'tool_read', 'tool_name' => 'Read', 'agent_name' => null, 'outcome' => 'deny'],
+        ], $this->records());
+    }
+
     public function testASecretInAShellCommandIsDenied(): void
     {
         $token = 'ghp_'.substr(str_repeat('aB3dE5gH7jK9mN1pQ4rS', 2), 0, 36);

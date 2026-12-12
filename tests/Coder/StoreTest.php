@@ -39,8 +39,8 @@ final class StoreTest extends TestCase
         self::assertFileExists($this->dir.'/state.sqlite');
         self::assertFileExists($this->dir.'/coder.sqlite');
         self::assertSame($this->dir.'/coder.sqlite', $other->path());
-        self::assertSame(12, $other->schemaVersion());
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], $other->migrationVersions());
+        self::assertSame(13, $other->schemaVersion());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], $other->migrationVersions());
         self::assertSame(
             ['journal_mode' => 'wal', 'busy_timeout' => 4321, 'foreign_keys' => 1],
             $other->connectionSettings()
@@ -100,7 +100,7 @@ final class StoreTest extends TestCase
     {
         $this->store->enqueue('example/repo', 'coder/one');
         $this->store->reconnect();
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], $this->store->migrationVersions());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], $this->store->migrationVersions());
         self::assertCount(1, $this->store->jobs());
 
         $this->store->disconnect();
@@ -128,7 +128,7 @@ final class StoreTest extends TestCase
         $pdo = null;
 
         $upgraded = new Store($this->dir);
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], $upgraded->migrationVersions());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], $upgraded->migrationVersions());
         $index = $upgraded->connectionSettings();
         self::assertSame('wal', $index['journal_mode']);
         $pdo = new \PDO('sqlite:'.$this->dir.'/coder.sqlite');
@@ -158,7 +158,7 @@ final class StoreTest extends TestCase
         $pdo = null;
 
         $upgraded = new Store($this->dir);
-        self::assertSame(12, $upgraded->schemaVersion());
+        self::assertSame(13, $upgraded->schemaVersion());
         $backfilled = $upgraded->controllerLease(1, 1);
         self::assertNotNull($backfilled, 'Migration 9 must backfill the controller lease for an owned row.');
         self::assertSame(1, $backfilled['worker_id']);
@@ -193,7 +193,7 @@ final class StoreTest extends TestCase
 
         try {
             $results = $this->concurrently([$open, $open]);
-            self::assertSame([12, 12], array_column($results, 'version'));
+            self::assertSame([13, 13], array_column($results, 'version'));
             self::assertSame(['wal', 'wal'], array_column(array_column($results, 'settings'), 'journal_mode'));
             self::assertSame([2345, 2345], array_column(array_column($results, 'settings'), 'busy_timeout'));
 
@@ -1171,6 +1171,76 @@ final class StoreTest extends TestCase
         $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
         $this->expectException(\PDOException::class);
         $pdo->exec("INSERT INTO coder_job_events (job_id, kind, reason, created_at) VALUES ({$id}, 'notification', 'x', 1)");
+    }
+
+    public function testRecordNotificationAcceptsTheCodeKind(): void
+    {
+        $id = $this->store->enqueue('example/repo', 'coder/code-notify', now: 100);
+
+        $this->store->recordNotification($id, 'code', 'The coder task stopped.', 101);
+
+        $notification = $this->store->unsentNotifications()[0];
+        self::assertSame('code', $notification['kind']);
+    }
+
+    public function testAttemptProvenanceSurvivesAProcessRestart(): void
+    {
+        $id = $this->store->enqueue('example/repo', 'coder/attempt', now: 100);
+        $this->store->recordAttempt($id, 1, 'composer stan exit 1', 'code', 'a missing import', 101);
+
+        // A fresh store instance (a new process) reads the same durable provenance.
+        $reopened = new Store($this->dir);
+        try {
+            self::assertSame(1, $reopened->attemptCount($id));
+            $last = $reopened->lastAttempt($id);
+            self::assertNotNull($last);
+            self::assertSame(1, $last['attempt']);
+            self::assertSame('composer stan exit 1', $last['signature']);
+            self::assertSame('code', $last['class']);
+            self::assertSame('a missing import', $last['reason']);
+        } finally {
+            $reopened->disconnect();
+        }
+    }
+
+    public function testRetryFailureRequeuesAndRecordsTheAttemptInOneTransaction(): void
+    {
+        $this->store->registerWorker(1, 100);
+        $id = $this->store->enqueue('example/repo', 'coder/retry-failure', now: 100);
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->transition($id, Store::RUNNING, 1, $lease['lease_token'], 101));
+
+        self::assertTrue($this->store->retryFailure(
+            $id, 1, $lease['lease_token'], 1, 'composer stan exit 1', 'code', 'a missing import',
+            ['failure' => ['diagnosis' => ['reason' => 'a missing import']]], 102,
+        ));
+
+        $job = $this->job($id);
+        self::assertSame(Store::QUEUED, $job['state'], 'The retry continues the same job on the queue.');
+        self::assertNull($job['worker_id'], 'The retry releases the worker slot.');
+        self::assertNull($job['retry_after'], 'A retry is not a rate-limit cooldown.');
+        self::assertNull($this->worker(1)['active_job_id']);
+        self::assertSame('a missing import', $job['diagnostics']['failure']['diagnosis']['reason'] ?? null);
+
+        $attempts = $this->store->attempts($id);
+        self::assertCount(1, $attempts);
+        self::assertSame(1, $attempts[0]['attempt']);
+        self::assertSame('composer stan exit 1', $attempts[0]['signature']);
+        self::assertSame('code', $attempts[0]['class']);
+
+        // A second retry appends a second attempt, so the plateau/ceiling comparison reads both.
+        $lease2 = $this->store->assign(1, 300, 102);
+        self::assertNotNull($lease2);
+        self::assertTrue($this->store->transition($id, Store::RUNNING, 1, $lease2['lease_token'], 103));
+        self::assertTrue($this->store->retryFailure(
+            $id, 1, $lease2['lease_token'], 2, 'composer stan exit 1', 'code', 'a missing import',
+            ['failure' => ['diagnosis' => ['reason' => 'a missing import']]], 104,
+        ));
+        self::assertSame(2, $this->store->attemptCount($id));
+        $last = $this->store->lastAttempt($id);
+        self::assertNotNull($last);
+        self::assertSame(2, $last['attempt']);
     }
 
     public function testParkedJobIsNotReassignedBeforeItsRetryAfter(): void

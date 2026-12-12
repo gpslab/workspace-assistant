@@ -47,6 +47,21 @@ final class ConfigTest extends TestCase
         self::assertSame('claude', $this->config('')->engine);
     }
 
+    public function testMaxRetriesDefaultsToThree(): void
+    {
+        self::assertSame(3, $this->config('')->maxRetries);
+    }
+
+    public function testMaxRetriesIsReadFromTheCoderEnv(): void
+    {
+        self::assertSame(5, $this->config('CODER_MAX_RETRIES=5')->maxRetries);
+    }
+
+    public function testMaxRetriesIsClampedToAtLeastOne(): void
+    {
+        self::assertSame(1, $this->config('CODER_MAX_RETRIES=0')->maxRetries);
+    }
+
     public function testCoderEngineOverridesEngine(): void
     {
         self::assertSame('opencode', $this->config("ENGINE=claude\nCODER_ENGINE=opencode")->engine);

@@ -176,6 +176,12 @@ try {
         exit(2);
     };
 
+    // A read-only diagnosis run denies every tool call, not only Bash: its prompt carries untrusted
+    // failure text and it must not change files or run commands.
+    if (getenv(GitHooks::DIAGNOSIS_ENV) === '1') {
+        $deny('The command was blocked: the diagnosis run is read-only.');
+    }
+
     // Only a shell command is gated; every other tool passes.
     if ($toolName !== 'Bash') {
         $appendRecord($record(KimiHook::OUTCOME_PASS));

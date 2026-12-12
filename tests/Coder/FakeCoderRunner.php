@@ -83,7 +83,7 @@ final class FakeCoderRunner implements AgentRunner
         } elseif ($this->mode === 'php') {
             mkdir($this->worktree.'/src', 0700, true);
             file_put_contents($this->worktree.'/src/Fixture.php', "<?php\nfinal class Fixture {}\n");
-        } elseif (!in_array($this->mode, ['block', 'crash', 'quota', 'rate', 'env', 'claude', 'timeout'], true)) {
+        } elseif (!in_array($this->mode, ['block', 'crash', 'quota', 'rate', 'env', 'claude', 'timeout', 'code'], true)) {
             file_put_contents($this->worktree.'/coder.txt', $prompt."\n");
         }
 
@@ -98,7 +98,7 @@ final class FakeCoderRunner implements AgentRunner
 
         if ($this->mode === 'forge_checks') {
             $this->forgeTargetedCheckReport($prompt);
-        } elseif ($this->mode !== 'skip_checks' && !in_array($this->mode, ['expire', 'block', 'crash', 'quota', 'rate', 'env', 'claude', 'timeout'], true)) {
+        } elseif ($this->mode !== 'skip_checks' && !in_array($this->mode, ['expire', 'block', 'crash', 'quota', 'rate', 'env', 'claude', 'timeout', 'code'], true)) {
             $this->runTargetedChecks($prompt, $this->mode === 'tolerate_targeted_failure');
             $checkLog = getenv('CODER_TEST_CHECK_LOG');
             if (is_string($checkLog) && $checkLog !== '') {
@@ -147,6 +147,15 @@ final class FakeCoderRunner implements AgentRunner
         if ($result['exit'] !== 0) {
             throw new \RuntimeException('The fake engine git operation failed: '.$result['stderr']);
         }
+    }
+
+    /** The scripted code failure error text, so a test can vary the signature between runs. */
+    private function scriptedCodeError(): string
+    {
+        $path = $this->logDir.'/code-error.txt';
+        $error = is_file($path) ? (string) file_get_contents($path) : '';
+
+        return $error !== '' ? $error : 'The coder engine failed.';
     }
 
     private function runTargetedChecks(string $prompt, bool $tolerateFailure = false): void
@@ -220,6 +229,7 @@ final class FakeCoderRunner implements AgentRunner
             // The default Claude engine's real failure shape: `isError` with only `text`, no
             // `errorText`/`limitClass`/`errorClass` (RunAnswer::fromJson() never sets them).
             'claude' => new RunAnswer(true, "You've hit your session limit · resets 3pm (UTC)", 'coder-session-1'),
+            'code' => new RunAnswer(true, 'Engine failed.', 'coder-session-1', errorText: $this->scriptedCodeError()),
             default => new RunAnswer(false, 'Fake engine finished.', 'coder-session-1'),
         };
     }

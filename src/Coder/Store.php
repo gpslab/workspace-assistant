@@ -241,6 +241,33 @@ final class Store
             CREATE INDEX IF NOT EXISTS coder_notifications_unsent ON coder_notifications(sent_at, id);
             CREATE UNIQUE INDEX IF NOT EXISTS coder_notifications_one_per_job_kind ON coder_notifications(job_id, kind);
             SQL,
+        13 => <<<'SQL'
+            CREATE TABLE IF NOT EXISTS coder_job_attempts (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id     INTEGER NOT NULL REFERENCES coder_jobs(id) ON DELETE CASCADE,
+                attempt    INTEGER NOT NULL,
+                signature  TEXT NOT NULL,
+                class      TEXT NOT NULL,
+                reason     TEXT,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS coder_job_attempts_job ON coder_job_attempts(job_id, attempt);
+
+            CREATE TABLE IF NOT EXISTS coder_notifications_v13 (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id     INTEGER NOT NULL REFERENCES coder_jobs(id) ON DELETE CASCADE,
+                kind       TEXT NOT NULL CHECK (kind IN ('quota', 'window', 'long_limit', 'rate', 'environmental', 'code')),
+                text       TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                sent_at    INTEGER
+            );
+            INSERT INTO coder_notifications_v13 (id, job_id, kind, text, created_at, sent_at)
+                SELECT id, job_id, kind, text, created_at, sent_at FROM coder_notifications;
+            DROP TABLE coder_notifications;
+            ALTER TABLE coder_notifications_v13 RENAME TO coder_notifications;
+            CREATE INDEX IF NOT EXISTS coder_notifications_unsent ON coder_notifications(sent_at, id);
+            CREATE UNIQUE INDEX IF NOT EXISTS coder_notifications_one_per_job_kind ON coder_notifications(job_id, kind);
+            SQL,
     ];
 
     private ?\PDO $pdo = null;
@@ -1421,7 +1448,7 @@ final class Store
      */
     public function recordNotification(int $jobId, string $kind, string $text, ?int $now = null): int
     {
-        if (!in_array($kind, ['quota', 'window', 'long_limit', 'rate', 'environmental'], true)) {
+        if (!in_array($kind, ['quota', 'window', 'long_limit', 'rate', 'environmental', 'code'], true)) {
             throw new \InvalidArgumentException("Unknown coder notification kind '{$kind}'.");
         }
         $now ??= time();
@@ -1460,6 +1487,106 @@ final class Store
         $stmt->execute(['now' => $now ?? time(), 'id' => $id]);
 
         return $stmt->rowCount() === 1;
+    }
+
+    /** @return list<array{id:int, job_id:int, attempt:int, signature:string, class:string, reason:?string, created_at:int}> */
+    public function attempts(int $jobId): array
+    {
+        $stmt = $this->connection()->prepare('SELECT * FROM coder_job_attempts WHERE job_id = :job ORDER BY attempt');
+        $stmt->execute(['job' => $jobId]);
+
+        return array_values(array_map(self::attemptRow(...), $stmt->fetchAll()));
+    }
+
+    public function attemptCount(int $jobId): int
+    {
+        $stmt = $this->connection()->prepare('SELECT COUNT(*) FROM coder_job_attempts WHERE job_id = :job');
+        $stmt->execute(['job' => $jobId]);
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    /** @return array{id:int, job_id:int, attempt:int, signature:string, class:string, reason:?string, created_at:int}|null */
+    public function lastAttempt(int $jobId): ?array
+    {
+        $stmt = $this->connection()->prepare('SELECT * FROM coder_job_attempts WHERE job_id = :job ORDER BY attempt DESC LIMIT 1');
+        $stmt->execute(['job' => $jobId]);
+        $row = $stmt->fetch();
+
+        return $row === false ? null : self::attemptRow($row);
+    }
+
+    /** Record one diagnosis attempt without changing the job state (the terminal plateau/ceiling path). */
+    public function recordAttempt(int $jobId, int $attempt, string $signature, string $class, ?string $reason, ?int $now = null): int
+    {
+        if ($attempt < 1) {
+            throw new \InvalidArgumentException('A coder attempt number must be positive.');
+        }
+        $now ??= time();
+        $this->connection()->prepare(
+            'INSERT INTO coder_job_attempts (job_id, attempt, signature, class, reason, created_at) VALUES (:job, :attempt, :signature, :class, :reason, :now)'
+        )->execute([
+            'job' => $jobId, 'attempt' => $attempt, 'signature' => $signature, 'class' => $class, 'reason' => $reason, 'now' => $now,
+        ]);
+
+        return (int) $this->connection()->lastInsertId();
+    }
+
+    /**
+     * Record a diagnosis attempt and requeue the job for a bounded retry in one transaction. The retry
+     * continues the same `session_id` and worktree (never a new session or a transcript replay), and the
+     * attempt provenance is durable so the plateau/ceiling comparison survives a process restart. The
+     * worker slot and lease are released exactly like `park()`, but without a `retry_after` cooldown: the
+     * next assignment is immediate.
+     *
+     * @param array<string, mixed> $diagnostics
+     */
+    public function retryFailure(
+        int $jobId,
+        int $workerId,
+        string $leaseToken,
+        int $attempt,
+        string $signature,
+        string $class,
+        ?string $reason,
+        array $diagnostics,
+        ?int $now = null,
+        ?string $sessionId = null,
+    ): bool {
+        if ($attempt < 1) {
+            throw new \InvalidArgumentException('A coder attempt number must be positive.');
+        }
+        $now ??= time();
+
+        return $this->transaction(function (\PDO $pdo) use ($jobId, $workerId, $leaseToken, $attempt, $signature, $class, $reason, $diagnostics, $now, $sessionId): bool {
+            $stmt = $pdo->prepare(
+                <<<'SQL'
+                UPDATE coder_jobs
+                   SET state = 'queued', worker_id = NULL, lease_token = NULL,
+                       leased_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL,
+                       diagnostics = :diagnostics, session_id = COALESCE(:session, session_id), updated_at = :now
+                 WHERE id = :job AND worker_id = :worker AND lease_token = :token
+                   AND state IN ('starting', 'running') AND lease_expires_at > :now AND cancellation_requested = 0
+                SQL
+            );
+            $stmt->execute([
+                'diagnostics' => json_encode($diagnostics, JSON_THROW_ON_ERROR),
+                'session' => $sessionId,
+                'now' => $now, 'job' => $jobId, 'worker' => $workerId, 'token' => $leaseToken,
+            ]);
+            if ($stmt->rowCount() !== 1) {
+                return false;
+            }
+            $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE id = :worker AND active_job_id = :job')
+                ->execute(['now' => $now, 'worker' => $workerId, 'job' => $jobId]);
+            $pdo->prepare(
+                'INSERT INTO coder_job_attempts (job_id, attempt, signature, class, reason, created_at) VALUES (:job, :attempt, :signature, :class, :reason, :now)'
+            )->execute([
+                'job' => $jobId, 'attempt' => $attempt, 'signature' => $signature, 'class' => $class, 'reason' => $reason, 'now' => $now,
+            ]);
+
+            return true;
+        });
     }
 
     /**
@@ -2170,6 +2297,22 @@ final class Store
             'active_job_id' => $row['active_job_id'] === null ? null : (int) $row['active_job_id'],
             'created_at' => (int) $row['created_at'],
             'updated_at' => (int) $row['updated_at'],
+        ];
+    }
+
+    /** @param array<string, mixed> $row
+     * @return array{id:int, job_id:int, attempt:int, signature:string, class:string, reason:?string, created_at:int}
+     */
+    private static function attemptRow(array $row): array
+    {
+        return [
+            'id' => (int) $row['id'],
+            'job_id' => (int) $row['job_id'],
+            'attempt' => (int) $row['attempt'],
+            'signature' => (string) $row['signature'],
+            'class' => (string) $row['class'],
+            'reason' => $row['reason'] === null ? null : (string) $row['reason'],
+            'created_at' => (int) $row['created_at'],
         ];
     }
 }
