@@ -153,6 +153,35 @@ final class KeyboardsTest extends TestCase
         ]]], $keyboard->markup);
     }
 
+    public function testForkEncodesThreadAndLabel(): void
+    {
+        $keyboard = Keyboards::fork(4323, ['A', 'B', 'C']);
+
+        self::assertFalse($keyboard->skipped);
+        self::assertSame(['inline_keyboard' => [[
+            ['text' => 'A', 'callback_data' => 'fork:4323:A'],
+            ['text' => 'B', 'callback_data' => 'fork:4323:B'],
+            ['text' => 'C', 'callback_data' => 'fork:4323:C'],
+        ]]], $keyboard->markup);
+    }
+
+    public function testForkSkipsLabelOverTheLimitButKeepsExactFit(): void
+    {
+        $fits = str_repeat('a', 64 - strlen('fork:7:'));
+        $keyboard = Keyboards::fork(7, [$fits, $fits.'b']);
+
+        self::assertTrue($keyboard->skipped);
+        self::assertSame([[['text' => $fits, 'callback_data' => "fork:7:{$fits}"]]], $keyboard->markup['inline_keyboard']);
+    }
+
+    public function testForkWithNoLabelsIsEmpty(): void
+    {
+        $keyboard = Keyboards::fork(0, []);
+
+        self::assertFalse($keyboard->skipped);
+        self::assertTrue($keyboard->isEmpty());
+    }
+
     public function testRemove(): void
     {
         $keyboard = Keyboards::remove();

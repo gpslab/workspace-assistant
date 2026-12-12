@@ -7,6 +7,7 @@ namespace GpsLab\WorkspaceAssistant\Tests;
 use GpsLab\WorkspaceAssistant\Bot;
 use GpsLab\WorkspaceAssistant\Callback\DirtyTreeDecision;
 use GpsLab\WorkspaceAssistant\Callback\EpicHandler;
+use GpsLab\WorkspaceAssistant\Callback\ForkHandler;
 use GpsLab\WorkspaceAssistant\Callback\Handler;
 use GpsLab\WorkspaceAssistant\Callback\LangHandler;
 use GpsLab\WorkspaceAssistant\Callback\ModeHandler;
@@ -21,6 +22,7 @@ use PHPUnit\Framework\TestCase;
 
 #[CoversClass(Bot::class)]
 #[CoversClass(DirtyTreeDecision::class)]
+#[CoversClass(ForkHandler::class)]
 final class CallbackHandlerOrderTest extends TestCase
 {
     /**
@@ -30,7 +32,7 @@ final class CallbackHandlerOrderTest extends TestCase
     public function testStatelessHandlersPrecedeTheDecisionHandler(): void
     {
         self::assertSame(
-            [ModeHandler::class, ModelHandler::class, LangHandler::class, EpicHandler::class, DirtyTreeDecision::class],
+            [ModeHandler::class, ModelHandler::class, LangHandler::class, EpicHandler::class, ForkHandler::class, DirtyTreeDecision::class],
             array_map(static fn (Handler $handler): string => $handler::class, $this->handlers()),
         );
     }
@@ -52,6 +54,7 @@ final class CallbackHandlerOrderTest extends TestCase
         self::assertSame(ModelHandler::class, $firstSupporting($handlers, 'model:pick:0:opus[1m]'));
         self::assertSame(LangHandler::class, $firstSupporting($handlers, 'lang:en'));
         self::assertSame(EpicHandler::class, $firstSupporting($handlers, 'epic:resume:0'));
+        self::assertSame(ForkHandler::class, $firstSupporting($handlers, 'fork:0:A'));
         self::assertSame(DirtyTreeDecision::class, $firstSupporting($handlers, 'commit'));
         self::assertSame(DirtyTreeDecision::class, $firstSupporting($handlers, 'discard'));
         self::assertSame(DirtyTreeDecision::class, $firstSupporting($handlers, 'anything'));

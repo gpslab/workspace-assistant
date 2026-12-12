@@ -32,6 +32,22 @@ final class RunResult implements DecisionHost
     public function sendResult(int $chatId, int $threadId, RunAnswer $claude, string $prompt, string $mode, array $promptWarnings = []): void
     {
         $text = $claude->text !== '' ? $claude->text : $this->t('result.empty');
+
+        // A PM reply that needs the author to pick one option ends with a `fork` block (see
+        // role_pm.md.dist). Only PM parses it: an arch/review reply that quotes a ```fork block
+        // (a doc excerpt, an explanation of this feature) must keep it as text, not turn it into
+        // live buttons. Parse before warnings/links are glued on, strip the block and render its
+        // labels as inline buttons. Zero blocks, or more than one, → no keyboard.
+        $replyMarkup = null;
+        if ($mode === SystemPrompt::MODE_PM) {
+            $fork = Fork::parseBlock($text);
+            if ($fork !== null) {
+                $text = $fork['text'] !== '' ? $fork['text'] : $this->t('result.empty');
+                $keyboard = Keyboards::fork($threadId, $fork['labels']);
+                $replyMarkup = $keyboard->isEmpty() ? null : $keyboard->markup;
+            }
+        }
+
         foreach ($promptWarnings as $warning) {
             $text .= "\n\n⚠️ ".$warning;
         }
@@ -102,7 +118,7 @@ final class RunResult implements DecisionHost
             $text .= "\n\n".$this->tokensFooter($claude->totals);
         }
 
-        $this->delivery->deliver($chatId, $threadId, $text, null, $this->delivery->overflowCaption($mode));
+        $this->delivery->deliver($chatId, $threadId, $text, $replyMarkup, $this->delivery->overflowCaption($mode));
         if ($blocked !== null) {
             $this->secretBlocker->block($chatId, $threadId, $blocked);
         }

@@ -29,6 +29,9 @@ final class FakeTelegram extends TelegramClient
     /** @var list<array{chat: int, message_id: int, text: string, markup: array<string, mixed>|null}> */
     public array $edits = [];
 
+    /** @var list<array{chat: int, message_id: int, markup: array<string, mixed>|null}> */
+    public array $markupEdits = [];
+
     /** @var list<int> */
     public array $deleted = [];
 
@@ -117,6 +120,11 @@ final class FakeTelegram extends TelegramClient
         return $this->editStatus;
     }
 
+    public function editMessageReplyMarkup(int $chatId, int $messageId, ?array $replyMarkup): void
+    {
+        $this->markupEdits[] = ['chat' => $chatId, 'message_id' => $messageId, 'markup' => $replyMarkup];
+    }
+
     public function pinChatMessage(int $chatId, int $messageId): bool
     {
         if (!$this->pinOk) {
@@ -142,7 +150,10 @@ final class FakeTelegram extends TelegramClient
         $this->answers[] = $text;
     }
 
-    public function sendFile(int $chatId, string $path, string $caption, string $mimeType, int $threadId = 0, ?string $filename = null): void
+    /**
+     * @param array<string, mixed>|null $replyMarkup
+     */
+    public function sendFile(int $chatId, string $path, string $caption, string $mimeType, int $threadId = 0, ?string $filename = null, ?array $replyMarkup = null): void
     {
         if ($this->fileFails) {
             throw new TelegramApiException('sendDocument', 'Bad Request: boom');
