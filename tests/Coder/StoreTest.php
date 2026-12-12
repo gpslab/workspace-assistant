@@ -39,8 +39,8 @@ final class StoreTest extends TestCase
         self::assertFileExists($this->dir.'/state.sqlite');
         self::assertFileExists($this->dir.'/coder.sqlite');
         self::assertSame($this->dir.'/coder.sqlite', $other->path());
-        self::assertSame(13, $other->schemaVersion());
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], $other->migrationVersions());
+        self::assertSame(14, $other->schemaVersion());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], $other->migrationVersions());
         self::assertSame(
             ['journal_mode' => 'wal', 'busy_timeout' => 4321, 'foreign_keys' => 1],
             $other->connectionSettings()
@@ -100,7 +100,7 @@ final class StoreTest extends TestCase
     {
         $this->store->enqueue('example/repo', 'coder/one');
         $this->store->reconnect();
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], $this->store->migrationVersions());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], $this->store->migrationVersions());
         self::assertCount(1, $this->store->jobs());
 
         $this->store->disconnect();
@@ -116,6 +116,7 @@ final class StoreTest extends TestCase
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN controller_lease_token');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN controller_lease_expires_at');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN cleanup_completed_at');
+        $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN cleanup_claimed_at');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_requested');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_head');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_base_head');
@@ -128,7 +129,7 @@ final class StoreTest extends TestCase
         $pdo = null;
 
         $upgraded = new Store($this->dir);
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], $upgraded->migrationVersions());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], $upgraded->migrationVersions());
         $index = $upgraded->connectionSettings();
         self::assertSame('wal', $index['journal_mode']);
         $pdo = new \PDO('sqlite:'.$this->dir.'/coder.sqlite');
@@ -152,13 +153,14 @@ final class StoreTest extends TestCase
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN fix_run_base_generation');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN do_it_label_resolved_at');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN retry_after');
+        $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN cleanup_claimed_at');
         $pdo->exec('DROP TABLE coder_notifications');
         $pdo->exec('DELETE FROM coder_schema_migrations WHERE version >= 9');
         $pdo->exec("INSERT INTO coder_jobs (repository, branch, state, current_head, controller_worker_id, controller_lease_token, lease_expires_at, created_at, updated_at) VALUES ('example/repo', 'coder/owned', 'waiting_ci_review', 'head-sha', 1, 'controller-token', 400, 100, 100)");
         $pdo = null;
 
         $upgraded = new Store($this->dir);
-        self::assertSame(13, $upgraded->schemaVersion());
+        self::assertSame(14, $upgraded->schemaVersion());
         $backfilled = $upgraded->controllerLease(1, 1);
         self::assertNotNull($backfilled, 'Migration 9 must backfill the controller lease for an owned row.');
         self::assertSame(1, $backfilled['worker_id']);
@@ -193,7 +195,7 @@ final class StoreTest extends TestCase
 
         try {
             $results = $this->concurrently([$open, $open]);
-            self::assertSame([13, 13], array_column($results, 'version'));
+            self::assertSame([14, 14], array_column($results, 'version'));
             self::assertSame(['wal', 'wal'], array_column(array_column($results, 'settings'), 'journal_mode'));
             self::assertSame([2345, 2345], array_column(array_column($results, 'settings'), 'busy_timeout'));
 
@@ -1308,12 +1310,16 @@ final class StoreTest extends TestCase
         self::assertSame('head-sha', $this->job($id)['fix_run_head']);
         self::assertSame('head-sha', $this->job($id)['fix_run_base_head']);
 
-        // A scheduled cleanup and an unsent notification are the markers a stale background pass
-        // would act on; the resume must clear both.
+        // The janitor already completed the cleanup, so the worktree is gone and the resumed fix run
+        // is rebuilt by the worker's `prepare()`; the resume must clear those completed markers.
         self::assertTrue($this->store->scheduleCleanup($id, '/tmp/worktree-failed', 113));
-        $this->store->recordNotification($id, 'code', 'Coder task stopped.', 114);
+        self::assertTrue($this->store->completeCleanup($id, 114));
+        $this->store->recordNotification($id, 'code', 'Coder task stopped.', 115);
+        // An unrelated job's unsent notification must survive the resume: the delete is scoped.
+        $other = $this->store->enqueue('example/repo', 'coder/other-notify', now: 116);
+        $this->store->recordNotification($other, 'quota', 'Top up the balance.', 117);
 
-        self::assertTrue($this->store->resumeJob($id, 115));
+        self::assertTrue($this->store->resumeJob($id, 118));
 
         $job = $this->job($id);
         self::assertSame(Store::RUNNING, $job['state'], 'A failed fix run resumes as running.');
@@ -1327,9 +1333,17 @@ final class StoreTest extends TestCase
         self::assertNull($job['cleanup_scheduled_at']);
         self::assertNull($job['cleanup_path']);
         self::assertNull($job['cleanup_completed_at']);
-        self::assertSame([], $this->store->unsentNotifications());
-        self::assertNull($this->worker(1)['active_job_id']);
-        self::assertSame(115, $job['updated_at']);
+        self::assertSame(118, $job['updated_at']);
+
+        $unsent = $this->store->unsentNotifications();
+        self::assertCount(1, $unsent, 'Only the resumed job\'s notification is cleared.');
+        self::assertSame($other, $unsent[0]['job_id']);
+
+        // A resumed fix run is re-acquired by assignFixRun(), not merely shaped like a leasable row.
+        $reacquired = $this->store->assignFixRun(1, 300, 119);
+        self::assertNotNull($reacquired, 'A resumed fix run is re-acquired by assignFixRun().');
+        self::assertSame($id, $reacquired['job_id']);
+        self::assertSame($id, $this->worker(1)['active_job_id']);
     }
 
     public function testResumeJobReturnsANonFixRunFailedJobToQueued(): void
@@ -1364,11 +1378,19 @@ final class StoreTest extends TestCase
         self::assertNotNull($lease);
         self::assertTrue($this->store->fail($id, 1, $lease['lease_token'], 'engine crashed', null, 110));
         $this->store->recordNotification($id, 'code', 'Coder task stopped.', 111);
-        self::assertCount(1, $this->store->unsentNotifications());
 
-        self::assertTrue($this->store->resumeJob($id, 112));
+        // An unrelated job's unsent notification must survive the resume: the delete is scoped to
+        // the job, never `WHERE sent_at IS NULL` across the table.
+        $other = $this->store->enqueue('example/repo', 'coder/other', now: 112);
+        $this->store->recordNotification($other, 'quota', 'Top up the balance.', 113);
 
-        self::assertSame([], $this->store->unsentNotifications(), 'A resumed job has no stale unsent notification.');
+        self::assertCount(2, $this->store->unsentNotifications());
+
+        self::assertTrue($this->store->resumeJob($id, 114));
+
+        $unsent = $this->store->unsentNotifications();
+        self::assertCount(1, $unsent, 'Only the resumed job\'s notification is cleared.');
+        self::assertSame($other, $unsent[0]['job_id']);
     }
 
     public function testResumeJobReleasesAWorkerSlotThatStillPointsAtTheJob(): void
@@ -1443,6 +1465,101 @@ final class StoreTest extends TestCase
         $job = $this->job($id);
         self::assertSame(Store::FAILED, $job['state'], 'A stale-head fix run stays failed.');
         self::assertSame('engine crashed', $job['last_error']);
+    }
+
+    public function testResumeJobAllowsASecondFailureToBeNotified(): void
+    {
+        $this->store->registerWorker(1, 100);
+        $id = $this->store->enqueue('example/repo', 'coder/renotify', now: 100);
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->fail($id, 1, $lease['lease_token'], 'first failure', null, 110));
+        $first = $this->store->recordNotification($id, 'code', 'Coder task stopped.', 111);
+        self::assertTrue($this->store->markNotificationSent($first, 112));
+        self::assertSame([], $this->store->unsentNotifications());
+
+        self::assertTrue($this->store->resumeJob($id, 113));
+
+        // The resumed job fails again with the same kind; the (job, kind) row must be gone so the
+        // controller delivers the second failure rather than re-seeing the already-sent first one.
+        $next = $this->store->assign(1, 300, 114);
+        self::assertNotNull($next);
+        self::assertTrue($this->store->fail($id, 1, $next['lease_token'], 'second failure', null, 115));
+        $this->store->recordNotification($id, 'code', 'Coder task stopped.', 116);
+
+        $unsent = $this->store->unsentNotifications();
+        self::assertCount(1, $unsent);
+        self::assertSame($id, $unsent[0]['job_id']);
+        self::assertSame('code', $unsent[0]['kind']);
+        self::assertNull($unsent[0]['sent_at']);
+    }
+
+    public function testResumeJobFailsClosedWhenAnotherJobForTheSameIssueIsActive(): void
+    {
+        $this->store->registerWorker(1, 100);
+        $id = $this->store->enqueue('example/repo', 'coder/issue-7', issueNumber: 7, now: 100);
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->fail($id, 1, $lease['lease_token'], 'engine crashed', null, 110));
+
+        // A successor job for the same issue is now active (a fresh retryIntake()).
+        $this->store->enqueue('example/repo', 'coder/issue-7', issueNumber: 7, now: 111);
+
+        self::assertFalse($this->store->resumeJob($id, 112));
+        self::assertSame(Store::FAILED, $this->job($id)['state'], 'A superseded job is never revived next to its active successor.');
+    }
+
+    public function testResumeJobFailsClosedWhenANewerJobForTheSameIssueExists(): void
+    {
+        $this->store->registerWorker(1, 100);
+        $id = $this->store->enqueue('example/repo', 'coder/issue-7', issueNumber: 7, now: 100);
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->fail($id, 1, $lease['lease_token'], 'engine crashed', null, 110));
+
+        // A newer job for the same issue was created and delivered (terminal done).
+        $successor = $this->store->enqueue('example/repo', 'coder/issue-7', issueNumber: 7, now: 111);
+        $successorLease = $this->store->assign(1, 300, 111);
+        self::assertNotNull($successorLease);
+        self::assertTrue($this->store->complete($successor, 1, $successorLease['lease_token'], [], 112));
+
+        self::assertFalse($this->store->resumeJob($id, 113));
+        self::assertSame(Store::FAILED, $this->job($id)['state'], 'A superseded job is never revived after its successor was delivered.');
+    }
+
+    public function testResumeJobFailsClosedWhenCleanupIsScheduledButIncomplete(): void
+    {
+        $this->store->registerWorker(1, 100);
+        $id = $this->store->enqueue('example/repo', 'coder/cleanup-pending', now: 100);
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->fail($id, 1, $lease['lease_token'], 'engine crashed', null, 110));
+        self::assertTrue($this->store->scheduleCleanup($id, '/tmp/worktree-cleanup-pending', 111));
+
+        self::assertFalse($this->store->resumeJob($id, 112));
+
+        $job = $this->job($id);
+        self::assertSame(Store::FAILED, $job['state'], 'A job with a pending cleanup is never revived.');
+        self::assertSame(111, $job['cleanup_scheduled_at'], 'The scheduled cleanup is unchanged.');
+    }
+
+    public function testClaimCleanupSucceedsOnlyForAStillTerminalScheduledCleanup(): void
+    {
+        $this->store->registerWorker(1, 100);
+        $id = $this->store->enqueue('example/repo', 'coder/claim', now: 100);
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->fail($id, 1, $lease['lease_token'], 'engine crashed', null, 110));
+
+        // Not scheduled yet: nothing to claim.
+        self::assertFalse($this->store->claimCleanup($id, 111));
+
+        self::assertTrue($this->store->scheduleCleanup($id, '/tmp/worktree-claim', 112));
+        self::assertTrue($this->store->claimCleanup($id, 113));
+        self::assertFalse($this->store->claimCleanup($id, 114), 'An already-claimed cleanup is not claimed twice.');
+
+        self::assertTrue($this->store->releaseCleanupClaim($id, 115));
+        self::assertTrue($this->store->claimCleanup($id, 116), 'A released claim is claimable again.');
     }
 
     /** @return array<string, mixed> */

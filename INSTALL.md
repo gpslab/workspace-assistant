@@ -558,11 +558,14 @@ state directory also comes from `CODER_STATE_DIR`), calls `Store::resumeJob()` a
 A failed fix run (`fix_run_requested = 1`) resumes as `running` so `Store::assignFixRun()` re-acquires
 it and continues the fix run on the same `session_id`; any other failed job resumes as `queued` so
 `Store::assign()` re-acquires it as an in-place resume by `session_id`/`engine_complete`. The resume
-clears the worker lease, the worker's `active_job_id`, the scheduled cleanup markers and the job's
-unsent notifications, so neither `CleanupJanitor` nor the controller notification pass acts on the
-revived job. It fails closed: a missing or non-`failed` job, a `cancellation_requested` job, or a
-fix run with a stale head exits non-zero and changes nothing. It reads no `.env` and no GitHub
-credential.
+clears the worker lease, the worker's `active_job_id`, the cleanup markers and the job's notification
+rows (sent and unsent), so neither `CleanupJanitor` nor the controller notification pass acts on the
+revived job, and a second failure of the same kind is re-notified. It fails closed: a missing or
+non-`failed` job, a `cancellation_requested` job, a fix run with a stale head, a job whose cleanup is
+still scheduled-but-incomplete (the janitor may still delete that worktree; once the cleanup is
+complete the worker's `prepare()` rebuilds it), or a job that is not the latest job for its issue
+(with no other active job for the same issue) exits non-zero and changes nothing. It reads no `.env`
+and no GitHub credential.
 
 ### Epic run models
 

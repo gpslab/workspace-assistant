@@ -28,13 +28,22 @@ final readonly class CleanupJanitor
         foreach ($this->store->pendingCleanups() as $job) {
             $jobId = (int) $job['id'];
             try {
-                if ($this->removeWorktree($jobId, (string) ($job['cleanup_path'] ?? ''))) {
-                    $this->store->completeCleanup($jobId, $now);
-                    $cleaned[] = $jobId;
+                // Re-check at removal time: a job resumed since the snapshot must not lose its
+                // worktree. The claim succeeds only while the job is still terminal and its cleanup
+                // is still scheduled-but-incomplete.
+                if (!$this->store->claimCleanup($jobId, $now)) {
+                    continue;
                 }
+                if (!$this->removeWorktree($jobId, (string) ($job['cleanup_path'] ?? ''))) {
+                    $this->store->releaseCleanupClaim($jobId, $now);
+                    continue;
+                }
+                $this->store->completeCleanup($jobId, $now);
+                $cleaned[] = $jobId;
             } catch (\Throwable $e) {
                 // One rejected row must not block the other terminal worktrees. Leave it pending:
                 // it is retried on the next run and may become valid if the root is restored.
+                $this->store->releaseCleanupClaim($jobId, $now);
                 Log::line('warning: coder cleanup skipped for job '.$jobId.': '.$e->getMessage());
             }
         }
