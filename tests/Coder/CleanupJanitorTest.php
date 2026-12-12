@@ -212,6 +212,28 @@ final class CleanupJanitorTest extends TestCase
         }
     }
 
+    public function testRemoveExpiredTmpDirTreatsTheTmpDirPathLiterallyNotAsAGlob(): void
+    {
+        // A tmpDir path containing a glob metacharacter must not leak the age cleanup into sibling
+        // directories whose names happen to match the pattern.
+        $tmpDir = $this->root.'/tmp*d';
+        mkdir($tmpDir, 0700, true);
+        $stale = $tmpDir.'/claude-run-stale';
+        mkdir($stale, 0700, true);
+        touch($stale, time() - 7200);
+
+        $sibling = $this->root.'/tmpVICTIMd';
+        mkdir($sibling, 0700, true);
+        $victim = $sibling.'/precious.txt';
+        file_put_contents($victim, 'precious');
+        touch($victim, time() - 7200);
+
+        $janitor = new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot);
+        self::assertSame(1, $janitor->removeExpiredTmpDir($tmpDir, 3600));
+        self::assertDirectoryDoesNotExist($stale, 'The stale child of the tmpDir itself is removed.');
+        self::assertFileExists($victim, 'A sibling directory matching the glob must not be touched.');
+    }
+
     public function testJanitorRefusesANonDeterministicWorktreePath(): void
     {
         $workerId = $this->store->registerWorker(null, 100);

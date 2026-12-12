@@ -89,11 +89,14 @@ final readonly class CleanupJanitor
             static fn (?string $path): bool => $path !== null,
         ));
         $removed = 0;
-        foreach (glob($tmpDir.'/{,.}*', GLOB_BRACE) ?: [] as $path) {
-            $name = basename($path);
+        // scandir lists regular and dot entries without treating the tmpDir path as a glob pattern
+        // (a `*`/`?`/`[`/`{` in CODER_TMPDIR must not match children of other directories), and it
+        // does not depend on GLOB_BRACE, which is unavailable on non-GNU libc.
+        foreach (scandir($tmpDir) ?: [] as $name) {
             if ($name === '.' || $name === '..' || $name === 'phpstan') {
                 continue;
             }
+            $path = $tmpDir.'/'.$name;
             if (in_array($path, $live, true)) {
                 continue;
             }
