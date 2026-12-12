@@ -17,6 +17,7 @@ final class CleanupJanitorTest extends TestCase
     private string $repository;
     private string $worktreeRoot;
     private string $stateDir;
+    private string $tmpDir;
     private Store $store;
 
     protected function setUp(): void
@@ -25,6 +26,7 @@ final class CleanupJanitorTest extends TestCase
         $this->repository = $this->root.'/repository';
         $this->worktreeRoot = $this->root.'/worktrees';
         $this->stateDir = $this->root.'/state';
+        $this->tmpDir = $this->root.'/tmp';
         mkdir($this->repository, 0700, true);
         mkdir($this->worktreeRoot, 0700, true);
         $this->store = new Store($this->stateDir);
@@ -72,6 +74,95 @@ final class CleanupJanitorTest extends TestCase
         self::assertSame(1, $janitor->removeExpiredDiagnostics($runRoot, 1800));
         self::assertDirectoryDoesNotExist($old, 'Expired diagnostics must be removed.');
         self::assertDirectoryExists($recent, 'Recent diagnostics are retained.');
+    }
+
+    public function testRemoveExpiredTmpDirRemovesStaleChildrenAndPreservesFreshAndPhpstan(): void
+    {
+        mkdir($this->tmpDir, 0700, true);
+        $stale = $this->tmpDir.'/claude-run-stale';
+        $fresh = $this->tmpDir.'/claude-run-fresh';
+        $phpstan = $this->tmpDir.'/phpstan';
+        mkdir($stale, 0700, true);
+        mkdir($fresh, 0700, true);
+        mkdir($phpstan, 0700, true);
+        file_put_contents($stale.'/x', 'x');
+        file_put_contents($fresh.'/x', 'x');
+        file_put_contents($phpstan.'/resultCache.php', 'cache');
+        touch($stale, time() - 7200);
+        touch($fresh, time());
+        touch($phpstan, time() - 7200);
+
+        $janitor = new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot);
+        self::assertSame(1, $janitor->removeExpiredTmpDir($this->tmpDir, 3600));
+        self::assertDirectoryDoesNotExist($stale, 'A stale direct child must be removed.');
+        self::assertDirectoryExists($fresh, 'A fresh direct child is retained.');
+        self::assertDirectoryExists($phpstan, 'The phpstan entry is size-capped, not age-evicted.');
+    }
+
+    public function testRemoveExpiredTmpDirRemovesStaleFileAndDotEntryChildren(): void
+    {
+        mkdir($this->tmpDir, 0700, true);
+        $staleFile = $this->tmpDir.'/claude-run-stale.txt';
+        $staleDot = $this->tmpDir.'/.bun-stale';
+        $freshFile = $this->tmpDir.'/fresh.txt';
+        file_put_contents($staleFile, 'x');
+        file_put_contents($staleDot, 'x');
+        file_put_contents($freshFile, 'x');
+        touch($staleFile, time() - 7200);
+        touch($staleDot, time() - 7200);
+        touch($freshFile, time());
+
+        $janitor = new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot);
+        self::assertSame(2, $janitor->removeExpiredTmpDir($this->tmpDir, 3600));
+        self::assertFileDoesNotExist($staleFile, 'A stale plain file child must be removed.');
+        self::assertFileDoesNotExist($staleDot, 'A stale dot-entry child must be removed.');
+        self::assertFileExists($freshFile, 'A fresh child is retained.');
+    }
+
+    public function testRemoveExpiredTmpDirReturnsZeroForAMissingTmpDir(): void
+    {
+        $janitor = new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot);
+        self::assertSame(0, $janitor->removeExpiredTmpDir($this->root.'/missing', 3600));
+    }
+
+    public function testRemoveExpiredTmpDirRejectsANonPositiveRetention(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+
+        $janitor = new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot);
+        $janitor->removeExpiredTmpDir($this->tmpDir, 0);
+    }
+
+    public function testRemoveOversizedPhpstanCacheRemovesItWhenOverTheCap(): void
+    {
+        mkdir($this->tmpDir, 0700, true);
+        $phpstan = $this->tmpDir.'/phpstan';
+        mkdir($phpstan.'/cache/ab/cd', 0700, true);
+        file_put_contents($phpstan.'/resultCache.php', str_repeat('x', 1000));
+        file_put_contents($phpstan.'/cache/ab/cd/blob', str_repeat('x', 1000));
+
+        $janitor = new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot);
+        self::assertTrue($janitor->removeOversizedPhpstanCache($this->tmpDir, 1500));
+        self::assertDirectoryDoesNotExist($phpstan, 'An oversized PHPStan cache must be removed.');
+    }
+
+    public function testRemoveOversizedPhpstanCacheKeepsItUnderTheCap(): void
+    {
+        mkdir($this->tmpDir, 0700, true);
+        $phpstan = $this->tmpDir.'/phpstan';
+        mkdir($phpstan.'/cache/ab/cd', 0700, true);
+        file_put_contents($phpstan.'/resultCache.php', str_repeat('x', 100));
+        file_put_contents($phpstan.'/cache/ab/cd/blob', str_repeat('x', 100));
+
+        $janitor = new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot);
+        self::assertFalse($janitor->removeOversizedPhpstanCache($this->tmpDir, 100000));
+        self::assertDirectoryExists($phpstan, 'A PHPStan cache under the cap is kept.');
+    }
+
+    public function testRemoveOversizedPhpstanCacheReturnsFalseForAMissingCache(): void
+    {
+        $janitor = new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot);
+        self::assertFalse($janitor->removeOversizedPhpstanCache($this->root.'/missing', 100));
     }
 
     public function testJanitorRefusesANonDeterministicWorktreePath(): void
