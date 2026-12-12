@@ -375,33 +375,38 @@ feature was enabled stops appending trailers once the operator turns it off.
 These measures reduce but do not replace OS-user separation and file-permission boundaries, which M1
 verifies.
 
-## `.git` ownership guard and the coder permission model
+## `.git` ownership guard and the worker permission model
 
-The coder runs under a dedicated OS permission model, never the author's account. The worker process
-is OS user `coder`, a member of group `coder-share`; the coder worktrees and the shared `.git`
-directory the linked worktrees point into are setgid `coder-share`, so every file and directory the
-coder creates inside them is group-owned by `coder-share` and stays readable and writable by both the
-author and the coder. The author owns the repository working tree; `coder-share` is what grants the
-coder read/write access to the shared `.git` metadata without making the coder the repository's owner.
+The coder worker runs under a dedicated OS permission model, never the author's account: a dedicated
+worker OS user, a member of a shared group, with the coder worktrees and the shared `.git` directory
+the linked worktrees point into setgid to that shared group. Every file and directory the worker
+creates inside them is group-owned by the shared group and stays readable and writable by both the
+author and the worker. The author owns the repository working tree; the shared group is what grants the
+worker read/write access to the shared `.git` metadata without making the worker the repository's
+owner. The concrete user and group names are an operator choice (an M1 deployment operation), never a
+package default.
 
 A stray `chown`, `chmod` or `chgrp` on the shared `.git` (or any path under it) corrupts that metadata
 and blocks the author's own pull, and a manual `git init` re-run then "fixes" it by dropping the
-coder's group access again, repeating the cycle. `Coder\GitMetadataGuard` prevents the command instead
-of repairing its damage: it runs after the secret guard on every engine shell call (the OpenCode plugin
-and the Claude PreToolUse hook both start `bin/secret-guard-hook.php`; the Kimi shim starts
-`bin/kimi-hook.php`) and denies a command that names `.git` (or a path under it) as the target of
-`chown`, `chmod` or `chgrp`. It is a text inspection, exactly like the secret guard: a command the
-guard can read is denied fail-closed, and a command that hides its `.git` target through a file, an
-indirection or an unspelled `-R .` walk is the accepted cost. Only the literal `.git` path component is
-matched, so a chmod of a directory named `fixture.git` or of a `.gitignore` file is allowed, and a
-chmod/chown/chgrp whose target lies outside `.git` (restore mode, `composer install`) is never blocked.
+worker's group access again, repeating the cycle. `Coder\GitMetadataGuard` prevents the command instead
+of repairing its damage: it runs after the secret guard on every engine shell call, on every engine —
+the OpenCode plugin and the Claude PreToolUse hook both start `bin/secret-guard-hook.php`, the Kimi
+shim starts `bin/kimi-hook.php` — so it applies to the assistant's own runs and the coder worker's runs
+alike, not only to coder jobs. It denies a command that names `.git` (or a path under it) as the target
+of `chown`, `chmod` or `chgrp`, and only when the forbidden word is in command position with `.git` in
+that command's arguments, so a commit message, a grep pattern or a chmod/chown/chgrp whose target lies
+outside `.git` (restore mode, `composer install`) is never blocked. It is a text inspection, exactly
+like the secret guard: a command the guard can read is denied fail-closed, and a command that hides its
+`.git` target through a file, an indirection or an unspelled `-R .` walk is the accepted cost. Only the
+literal `.git` path component is matched, so a chmod of a directory named `fixture.git` or of a
+`.gitignore` file is allowed.
 
 The guard is prevention, not repair, and it never chowns or chmods the shared `.git` itself (the worker
 has no sudo). Repairing an already-broken shared `.git/objects` ownership stays with the author: after
-a manual re-init or any ownership/mode repair of the shared `.git`, re-grant the coder's access before
-the next coder job — re-apply group `coder-share` with group read/write and the setgid bit on `.git`
-and its contents (for example `chgrp -R coder-share .git`, `chmod -R g+rwX .git` and `chmod g+s` on
-the directories) — otherwise the next job fails with `.git/config: Permission denied` and self-heals
+a manual re-init or any ownership/mode repair of the shared `.git`, re-grant the worker's access before
+the next job — re-apply the shared group with group read/write and the setgid bit on `.git` and its
+contents (for example `chgrp -R <shared-group> .git`, `chmod -R g+rwX .git` and `chmod g+s` on the
+directories) — otherwise the next job fails with `.git/config: Permission denied` and self-heals
 without touching the shared `.git`. The guard and the permission model are OS-user boundaries the same
 M1 deployment operation verifies.
 
