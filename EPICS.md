@@ -144,7 +144,7 @@ The forum topic is created by the author; the bot does not create topics and doe
 | `/epic pause`        | Pause (`paused`) |
 | `/epic resume`       | Clears `paused` and `blocked` on the epic and `blocked` on tasks (including on a `running` epic when the reply names tasks). For the unblocked tasks the `REQUEST_CHANGES` ceiling counter and `conflict_head`/`conflict_changes` are reset: the author answered in the topic (a chat run recorded the decision in the journal) and explicitly resumed the epic. It also resets the stagnation counter (`stale_ticks = 0`, the last-activity moment is set to now), so the next timer tick comes `EPIC_TICK_MINUTES` after the resume (ticks driven by attention are immediate), and the merge gate's `merge_failures` counters. A task blocked by a repeated failed review run gets `review_failures` and `reviewed_head` cleared too, so the next poll queues the review of that head again |
 | `/epic status`       | State of the topic's epic: status, tasks, hold, blocked, time of the last GitHub poll, journal path |
-| `/epic`              | Without an argument: a keyboard of the actions that apply to the topic's epic now, under the same conditions as the text commands: pause if the epic is neither `paused` nor `done`; resume if the epic is not `done` and is either not running or has blocked tasks; status whenever the topic has an epic (including `done`); start if the topic has no epic or it is `done`, and there are plans that can be started. Start takes two steps: a plan list, then a confirmation. The list holds `EPICS_DIR/*.md` files that are not journals, have a valid slug and have no epic yet, new ones first, at most 10; if the chosen plan is invalid, the bot shows the error and no start button. A button whose `callback_data` would exceed Telegram's 64 bytes is not shown; if it is a plan in the list, a hint is printed under the list; with a long slug such actions are available only as text commands. With no buttons left, `/epic` replies with `epic.nothing_to_do` and `epic.usage` below it. Every press re-reads the state: a stale keyboard gets only a toast when the topic no longer has that epic (none or another one), or when start is no longer possible at the list or plan-choice step; otherwise the reply is the same as for the matching text command |
+| `/epic`              | Without an argument: a keyboard of the actions that apply to the topic's epic now, under the same conditions as the text commands: pause if the epic is neither `paused` nor `done`; resume if the epic is not `done` and is either not running or has blocked tasks; status whenever the topic has an epic (including `done`); start if the topic has no epic, or its epic is `done` and a different plan can be started — a `done` epic is one-shot and is never re-started. Start takes two steps: a plan list, then a confirmation. The list holds `EPICS_DIR/*.md` files that are not journals, have a valid slug and have no epic yet, new ones first, at most 10; if the chosen plan is invalid, the bot shows the error and no start button. A button whose `callback_data` would exceed Telegram's 64 bytes is not shown; if it is a plan in the list, a hint is printed under the list; with a long slug such actions are available only as text commands. With no buttons left, `/epic` replies with `epic.nothing_to_do` and `epic.usage` below it. Every press re-reads the state: a stale keyboard gets only a toast when the topic no longer has that epic (none or another one), or when start is no longer possible at the list or plan-choice step; otherwise the reply is the same as for the matching text command |
 
 The text forms `/epic start|pause|resume|status` work as described above.
 
@@ -589,3 +589,20 @@ Then:
 The directory `state/epics/<slug>/` holds: `signal.json` (the signal of the last run),
 `dirty-<ts>.patch` (saved dirt of failed runs), `failures.log` (failure log) and
 `cold-<repo>-<n>.json` (cold reviewer findings and the review head).
+
+## A done epic is one-shot
+
+A `done` epic is never re-started, and the refusal on every start path is the norm, not a bug. All three
+paths read `Database::epicGet`, which filters by slug only, and a `done` epic's row stays in `epics`: the
+text form `/epic start <slug>` answers `epic.exists`, the keyboard candidate list omits the slug, and the
+keyboard confirmation refuses it. A `done` topic may start only a **different** epic — a new plan, a new
+slug — which is exactly what the candidate list offers.
+
+Re-running a closed plan does no work: all its tasks are closed and the tick goes straight to `final`; a
+new round of work on the same subject is a **new plan** (a new slug), not a re-run of the finished epic.
+
+To run a fresh arc under the same slug, the maintainer resets the epic: rotate the journal
+(`<EPICS_DIR>/<slug>.journal.md` is archived under a new name, so the new run starts with an empty
+journal) and reset the epic's database record, so `epicGet` no longer finds the `done` row and the slug
+is startable again. Both steps are done by the maintainer reset tool, which ships first in #240 and is
+cross-referenced here once it exists.
