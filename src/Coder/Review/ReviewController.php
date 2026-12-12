@@ -22,9 +22,11 @@ use GpsLab\WorkspaceAssistant\Log;
  *
  * The polling pass collects trusted findings from a ready pull request, skips non-blocking findings
  * (those whose body opens with a non-blocking severity label) at collection, and drives a bounded,
- * idempotent coder fix run for the remaining blocking findings, mirroring the CI pass. A rebuttal
- * requires engine judgement and stays on the engine-mediated path (`respond()` / `dispute()`), never an
- * autonomous controller verdict.
+ * idempotent coder fix run for the remaining blocking findings, mirroring the CI pass. A trusted
+ * top-level `changes_requested` review that landed on an already-outdated commit is additionally
+ * flagged with one idempotent coder comment on the pull request, so the stale-review state is never
+ * invisible to a human. A rebuttal requires engine judgement and stays on the engine-mediated path
+ * (`respond()` / `dispute()`), never an autonomous controller verdict.
  */
 final readonly class ReviewController
 {
@@ -125,24 +127,37 @@ final readonly class ReviewController
             throw new \RuntimeException('The coder pull request has no resolvable head SHA.');
         }
 
-        $findings = $this->collectFindings($repository, $number, $head);
-        if ($findings !== []) {
-            $this->collect($request->jobId, $head, $findings);
+        $collected = $this->collectFindings($repository, $number, $head);
+        if ($collected['findings'] !== []) {
+            $this->collect($request->jobId, $head, $collected['findings']);
+        }
+        foreach ($collected['stale_reviews'] as $stale) {
+            $this->publication->respondToStaleReview($request, $stale['review_id'], $stale['old_sha'], $head);
         }
 
         return $this->requestFixes($request, $repository, $head);
     }
 
     /**
-     * @return list<Finding> trusted findings of the ready pull request, in source order
+     * Collect the trusted findings of the ready pull request in source order, plus the trusted
+     * top-level `changes_requested` reviews whose `commit_id` no longer equals the current head.
+     *
+     * @return array{findings: list<Finding>, stale_reviews: list<array{review_id:string, old_sha:string}>}
      */
     private function collectFindings(string $repository, int $number, string $head): array
     {
         $findings = [];
+        $staleReviews = [];
         foreach ($this->clients->polling()->reviews($repository, $number) as $review) {
             $finding = $this->findingFromReview($review, $head);
             if ($finding !== null && !self::isNonBlocking($finding->body)) {
                 $findings[] = $finding;
+            }
+            // A trusted top-level `changes_requested` review bound to a non-head commit is stale: its
+            // finding is still collected as outdated below, but the PR must also carry one coder comment
+            // so the stale-review state is not invisible to a human.
+            if ($finding !== null && $finding->outdated) {
+                $staleReviews[] = ['review_id' => $finding->sourceId, 'old_sha' => $finding->commitId];
             }
         }
         foreach ($this->clients->polling()->reviewComments($repository, $number) as $comment) {
@@ -152,7 +167,7 @@ final readonly class ReviewController
             }
         }
 
-        return $findings;
+        return ['findings' => $findings, 'stale_reviews' => $staleReviews];
     }
 
     /** @param array<string, mixed> $review */
