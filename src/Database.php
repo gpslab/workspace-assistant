@@ -1453,6 +1453,23 @@ final class Database
         return (int) ($this->kvGet('limit_pause_until') ?? 0);
     }
 
+    /** First moment (unix) the Kimi rolling window limit was seen; 0 when it has not been seen. */
+    public function setKimiWindowFirstSeen(int $timestamp): void
+    {
+        $this->kvSet('kimi_window_first_seen', (string) $timestamp);
+    }
+
+    public function getKimiWindowFirstSeen(): int
+    {
+        return (int) ($this->kvGet('kimi_window_first_seen') ?? 0);
+    }
+
+    /** The window is open again (a Kimi run ended without error): drop the first-seen marker. */
+    public function clearKimiWindowFirstSeen(): void
+    {
+        $this->kvDelete('kimi_window_first_seen');
+    }
+
     /** Retry of the head after a transient start failure: the item and the unix time of the retry. */
     public function setRetry(int $itemId, int $at, bool $notified): void
     {
