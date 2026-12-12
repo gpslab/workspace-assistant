@@ -1179,6 +1179,63 @@ final class Store
         return $stmt->rowCount() === 1;
     }
 
+    /**
+     * Explicit maintainer override that returns a failed job to its resumable state in one
+     * transaction. A failed fix run (`fix_run_requested = 1`) resumes as `running` so
+     * `assignFixRun()` re-acquires it and continues the fix run on the same session and pull
+     * request; any other failed job resumes as `queued` so `assign()` re-acquires it as an in-place
+     * resume by `session_id`/`engine_complete` rather than a replay of the original prompt.
+     *
+     * The override clears every marker that would let a background pass act on the revived job: the
+     * worker lease and its timestamps, the worker's `active_job_id` when it still points at the job,
+     * the scheduled cleanup markers (`pendingCleanups()` selects scheduled-but-incomplete cleanups
+     * with no state filter), and the job's unsent notifications (`unsentNotifications()` likewise has
+     * no state filter). It is fail-closed: nothing changes unless the job is currently `failed`, is
+     * not `cancellation_requested`, and — for a fix run — `fix_run_head` still equals
+     * `fix_run_base_head` (a stale head is defense in depth only; `assignFixRun()` already consumes a
+     * stale request before the job can fail).
+     */
+    public function resumeJob(int $jobId, ?int $now = null): bool
+    {
+        $now ??= time();
+
+        return $this->transaction(function (\PDO $pdo) use ($jobId, $now): bool {
+            $job = $this->job($jobId);
+            if ($job === null || $job['state'] !== self::FAILED || $job['cancellation_requested']) {
+                return false;
+            }
+            $target = self::QUEUED;
+            if ($job['fix_run_requested']) {
+                $fixHead = $job['fix_run_head'];
+                $baseHead = $job['fix_run_base_head'];
+                if ($fixHead !== null && $baseHead !== null && !hash_equals(strtolower($fixHead), strtolower($baseHead))) {
+                    return false;
+                }
+                $target = self::RUNNING;
+            }
+            $stmt = $pdo->prepare(
+                <<<'SQL'
+                UPDATE coder_jobs
+                   SET state = :state, worker_id = NULL, completed_at = NULL, last_error = NULL,
+                       lease_token = NULL, leased_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL,
+                       cleanup_scheduled_at = NULL, cleanup_path = NULL, cleanup_completed_at = NULL,
+                       updated_at = :now
+                 WHERE id = :job AND state = 'failed' AND cancellation_requested = 0
+                SQL
+            );
+            $stmt->execute(['state' => $target, 'now' => $now, 'job' => $jobId]);
+            if ($stmt->rowCount() !== 1) {
+                return false;
+            }
+            $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE active_job_id = :job')
+                ->execute(['now' => $now, 'job' => $jobId]);
+            $pdo->prepare('DELETE FROM coder_notifications WHERE job_id = :job AND sent_at IS NULL')
+                ->execute(['job' => $jobId]);
+
+            return true;
+        });
+    }
+
     /** A failed reconciliation is terminal and retains the diagnostics needed for manual recovery. */
     public function failReconciliation(int $jobId, string $error, ?int $now = null): bool
     {

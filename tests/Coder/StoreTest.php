@@ -1281,6 +1281,170 @@ final class StoreTest extends TestCase
         self::assertSame(0, $this->job($id)['retry_count'], 'A limit park is a cooldown, not a fix retry.');
     }
 
+    public function testResumeJobReturnsAFailedFixRunToRunningAndClearsRevivalMarkers(): void
+    {
+        $this->store->registerWorker(1);
+        $id = $this->store->enqueue('example/repo', 'coder/fix-run-failed');
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->updateContext($id, 1, $lease['lease_token'], currentHead: 'head-sha', diagnostics: [
+            'prompt' => 'Implement', 'local_result' => ['kind' => 'publication_request'],
+        ], now: 101));
+        self::assertTrue($this->store->transition($id, Store::AWAITING_ACTION, 1, $lease['lease_token'], 102));
+        $controller = $this->store->controllerLease($id, 1);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->transitionToWaitingCiReview($id, 1, $controller['token'], 103));
+        self::assertTrue($this->store->requestFixRun(
+            $id, 1, $controller['token'], 'head-sha', ['kind' => 'ci', 'event_key' => 'ci:regression:1:head-sha:100'],
+            ['ci' => ['classification' => 'regression']], null, 104,
+        ));
+        $fixLease = $this->store->assignFixRun(1, 300, 110);
+        self::assertNotNull($fixLease);
+        self::assertTrue($this->store->transition($id, Store::RUNNING, 1, $fixLease['lease_token'], 111));
+        // The fix run crashes mid-run and the engine classifies it as terminal.
+        self::assertTrue($this->store->fail($id, 1, $fixLease['lease_token'], 'fix run crashed', null, 112));
+        self::assertSame(Store::FAILED, $this->job($id)['state']);
+        self::assertTrue($this->job($id)['fix_run_requested']);
+        self::assertSame('head-sha', $this->job($id)['fix_run_head']);
+        self::assertSame('head-sha', $this->job($id)['fix_run_base_head']);
+
+        // A scheduled cleanup and an unsent notification are the markers a stale background pass
+        // would act on; the resume must clear both.
+        self::assertTrue($this->store->scheduleCleanup($id, '/tmp/worktree-failed', 113));
+        $this->store->recordNotification($id, 'code', 'Coder task stopped.', 114);
+
+        self::assertTrue($this->store->resumeJob($id, 115));
+
+        $job = $this->job($id);
+        self::assertSame(Store::RUNNING, $job['state'], 'A failed fix run resumes as running.');
+        self::assertTrue($job['fix_run_requested'], 'The fix-run request survives the resume.');
+        self::assertNull($job['worker_id']);
+        self::assertNull($job['completed_at']);
+        self::assertNull($job['last_error']);
+        self::assertNull($job['leased_at']);
+        self::assertNull($job['heartbeat_at']);
+        self::assertNull($job['lease_expires_at']);
+        self::assertNull($job['cleanup_scheduled_at']);
+        self::assertNull($job['cleanup_path']);
+        self::assertNull($job['cleanup_completed_at']);
+        self::assertSame([], $this->store->unsentNotifications());
+        self::assertNull($this->worker(1)['active_job_id']);
+        self::assertSame(115, $job['updated_at']);
+    }
+
+    public function testResumeJobReturnsANonFixRunFailedJobToQueued(): void
+    {
+        $this->store->registerWorker(1, 100);
+        $id = $this->store->enqueue('example/repo', 'coder/failed', now: 100);
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->fail($id, 1, $lease['lease_token'], 'engine crashed', null, 110));
+        self::assertSame(Store::FAILED, $this->job($id)['state']);
+        self::assertFalse($this->job($id)['fix_run_requested']);
+
+        self::assertTrue($this->store->resumeJob($id, 111));
+
+        $job = $this->job($id);
+        self::assertSame(Store::QUEUED, $job['state'], 'A non-fix-run failed job resumes as queued.');
+        self::assertNull($job['worker_id']);
+        self::assertNull($job['completed_at']);
+        self::assertNull($job['last_error']);
+
+        // The resumed job is assignable again: an in-place resume, not a replay.
+        $next = $this->store->assign(1, 300, 112);
+        self::assertNotNull($next);
+        self::assertSame($id, $next['job_id']);
+    }
+
+    public function testResumeJobClearsTheJobsUnsentNotifications(): void
+    {
+        $this->store->registerWorker(1, 100);
+        $id = $this->store->enqueue('example/repo', 'coder/notify', now: 100);
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->fail($id, 1, $lease['lease_token'], 'engine crashed', null, 110));
+        $this->store->recordNotification($id, 'code', 'Coder task stopped.', 111);
+        self::assertCount(1, $this->store->unsentNotifications());
+
+        self::assertTrue($this->store->resumeJob($id, 112));
+
+        self::assertSame([], $this->store->unsentNotifications(), 'A resumed job has no stale unsent notification.');
+    }
+
+    public function testResumeJobReleasesAWorkerSlotThatStillPointsAtTheJob(): void
+    {
+        $this->store->registerWorker(1, 100);
+        $id = $this->store->enqueue('example/repo', 'coder/worker-slot', now: 100);
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->fail($id, 1, $lease['lease_token'], 'engine crashed', null, 110));
+
+        // finish() leaves worker_id set while it releases the worker slot; simulate the hand-edited
+        // store where the worker's active_job_id still points at the failed job.
+        $this->store->disconnect();
+        $pdo = new \PDO('sqlite:'.$this->dir.'/coder.sqlite');
+        $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+        $pdo->exec("UPDATE coder_workers SET active_job_id = {$id} WHERE id = 1");
+        $pdo = null;
+
+        self::assertTrue($this->store->resumeJob($id, 111));
+        self::assertNull($this->job($id)['worker_id']);
+        self::assertNull($this->worker(1)['active_job_id'], 'The revived job releases the worker slot.');
+    }
+
+    public function testResumeJobFailsClosedOnANonFailedJob(): void
+    {
+        $id = $this->store->enqueue('example/repo', 'coder/queued', now: 100);
+        self::assertSame(Store::QUEUED, $this->job($id)['state']);
+
+        self::assertFalse($this->store->resumeJob($id, 101));
+        self::assertSame(Store::QUEUED, $this->job($id)['state'], 'A queued job is unchanged by a resume.');
+    }
+
+    public function testResumeJobFailsClosedOnACancellationRequestedFailedJob(): void
+    {
+        $this->store->registerWorker(1, 100);
+        $id = $this->store->enqueue('example/repo', 'coder/cancel', now: 100);
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->fail($id, 1, $lease['lease_token'], 'engine crashed', null, 110));
+
+        // A failed job that a controller pass marked cancellation-requested is never revived.
+        $this->store->disconnect();
+        $pdo = new \PDO('sqlite:'.$this->dir.'/coder.sqlite');
+        $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+        $pdo->exec("UPDATE coder_jobs SET cancellation_requested = 1, cancellation_requested_at = 110 WHERE id = {$id}");
+        $pdo = null;
+
+        self::assertFalse($this->store->resumeJob($id, 111));
+        $job = $this->job($id);
+        self::assertSame(Store::FAILED, $job['state'], 'A cancellation-requested job stays failed.');
+        self::assertSame('engine crashed', $job['last_error']);
+        self::assertSame(110, $job['completed_at']);
+    }
+
+    public function testResumeJobFailsClosedOnAStaleFixRunHead(): void
+    {
+        $this->store->registerWorker(1, 100);
+        $id = $this->store->enqueue('example/repo', 'coder/stale', now: 100);
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->fail($id, 1, $lease['lease_token'], 'engine crashed', null, 110));
+
+        // Simulate the practically-unreachable stale-head state: a failed fix run whose requested
+        // head no longer matches the head the job had when the run was requested.
+        $this->store->disconnect();
+        $pdo = new \PDO('sqlite:'.$this->dir.'/coder.sqlite');
+        $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+        $pdo->exec("UPDATE coder_jobs SET fix_run_requested = 1, fix_run_head = 'head-a', fix_run_base_head = 'head-b' WHERE id = {$id}");
+        $pdo = null;
+
+        self::assertFalse($this->store->resumeJob($id, 111));
+        $job = $this->job($id);
+        self::assertSame(Store::FAILED, $job['state'], 'A stale-head fix run stays failed.');
+        self::assertSame('engine crashed', $job['last_error']);
+    }
+
     /** @return array<string, mixed> */
     private function job(int $id): array
     {
