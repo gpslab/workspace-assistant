@@ -601,11 +601,14 @@ slug — which is exactly what the candidate list offers.
 Re-running a closed plan does no work: all its tasks are closed and the tick goes straight to `final`; a
 new round of work on the same subject is a **new plan** (a new slug), not a re-run of the finished epic.
 
-To run a fresh arc under the same slug, a maintainer clears the epic's state by hand (there is no reset
-command): in `state/state.sqlite`, delete the `epics` row, the `epic_tasks` rows and the `epic_releases`
-rows for the slug; remove the `state/epics/<slug>/` directory (the `cold-*.json` findings, `signal.json`,
-`failures.log` and saved dirt of the previous arc); and rotate the journal
-(`<EPICS_DIR>/<slug>.journal.md`, archived under a new name so the new run starts with an empty journal).
-Everything must go: a leftover `epic_releases` row collides on its `(slug, repo, version)` primary key when
-the new plan carries releases and makes `/epic start` fail, and leftover `closed` task rows send the
-"fresh" arc straight to `final`. Only after all of it is gone is the slug startable again.
+To run a fresh arc under the same slug, a maintainer resets the finished epic with the maintainer-only
+tool `php bin/epic-reset.php <slug>` (see #240). Run it with the bot stopped — the tool commits, pushes
+and deletes database rows in the same working tree the bot uses, and a concurrent bot run can collide.
+`--dry-run` prints the ordered plan and changes nothing. It rotates the journal
+(`<EPICS_DIR>/<slug>.journal.md` → `<EPICS_DIR>/<slug>.journal.md.round-<n>`, committed and pushed),
+deletes the slug's rows from `epics`, `epic_tasks` and `epic_releases` in one transaction, and truncates
+`failures.log` / deletes `signal.json` (keeping `cold-*.json`). Only a `done` epic is reset; afterwards
+`/epic start <slug>` works again. The reset must be complete — a leftover `epic_releases` row collides on
+its `(slug, repo, version)` primary key when the new plan carries releases and makes `/epic start` fail,
+and leftover `closed` task rows send the "fresh" arc straight to `final` — which is why the tool deletes
+all of it in one transaction instead of leaving a maintainer to clear the state by hand.
