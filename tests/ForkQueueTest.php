@@ -61,6 +61,9 @@ final class ForkQueueTest extends TestCase
 
         $items = $this->db->queueWaiting();
         self::assertCount(1, $items);
+        // The second tap must be deduplicated, not merged: with the messageId keying reverted the
+        // two taps would merge into one item with two parts ('A\nA').
+        self::assertCount(1, $items[0]['parts']);
         self::assertSame('A', $items[0]['parts'][0]['text']);
     }
 
