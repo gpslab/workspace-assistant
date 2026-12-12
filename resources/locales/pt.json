@@ -176,6 +176,7 @@
     "lang.unknown": "Idioma desconhecido: {code}\nDisponíveis: {available}",
     "launch.signal_dir_failed": "não foi possível criar o diretório do sinal {dir}",
     "launch.signal_remove_failed": "não foi possível remover o sinal antigo {path}",
+    "limit.kimi_window": "⏳ A janela de uso do Kimi se esgotou — será renovada às {until}",
     "limit.session": "⏳ O limite do Claude se esgotou — será renovado às {hour}:{minute}",
     "limit.weekly": "⏳ O limite semanal do Claude se esgotou — será renovado em {date} às {hour}:{minute}",
     "merge.behind_master": "o PR está atrás do master",

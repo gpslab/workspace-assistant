@@ -176,6 +176,7 @@
     "lang.unknown": "Noma'lum til: {code}\nMavjud: {available}",
     "launch.signal_dir_failed": "{dir} signal katalogini yaratib bo'lmadi",
     "launch.signal_remove_failed": "{path} eski signalini o'chirib bo'lmadi",
+    "limit.kimi_window": "⏳ Kimi foydalanish oynasi tugadi — {until} da tiklanadi",
     "limit.session": "⏳ Claude limiti tugadi — {hour}:{minute} da tiklanadi",
     "limit.weekly": "⏳ Claude haftalik limiti tugadi — {date} kuni {hour}:{minute} da tiklanadi",
     "merge.behind_master": "PR master'dan orqada",

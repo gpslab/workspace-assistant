@@ -176,6 +176,7 @@
     "lang.unknown": "不明な言語です：{code}\n利用可能：{available}",
     "launch.signal_dir_failed": "シグナルディレクトリ {dir} を作成できませんでした",
     "launch.signal_remove_failed": "古いシグナル {path} を削除できませんでした",
+    "limit.kimi_window": "⏳ Kimi の使用ウィンドウに達しました — {until} にリセットされます",
     "limit.session": "⏳ Claude の制限に達しました — {hour}:{minute} にリセットされます",
     "limit.weekly": "⏳ Claude の週間制限に達しました — {date} の {hour}:{minute} にリセットされます",
     "merge.behind_master": "PR が master より遅れています",

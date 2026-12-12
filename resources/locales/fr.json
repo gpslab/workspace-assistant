@@ -176,6 +176,7 @@
     "lang.unknown": "Langue inconnue : {code}\nDisponibles : {available}",
     "launch.signal_dir_failed": "impossible de créer le répertoire du signal {dir}",
     "launch.signal_remove_failed": "impossible de supprimer l'ancien signal {path}",
+    "limit.kimi_window": "⏳ La fenêtre d'utilisation Kimi est épuisée — réinitialisation à {until}",
     "limit.session": "⏳ La limite de Claude est atteinte — réinitialisation à {hour}:{minute}",
     "limit.weekly": "⏳ La limite hebdomadaire de Claude est atteinte — réinitialisation le {date} à {hour}:{minute}",
     "merge.behind_master": "la PR est en retard sur master",

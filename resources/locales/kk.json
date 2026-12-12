@@ -176,6 +176,7 @@
     "lang.unknown": "Белгісіз тіл: {code}\nҚолжетімді: {available}",
     "launch.signal_dir_failed": "{dir} сигнал каталогын құру мүмкін болмады",
     "launch.signal_remove_failed": "{path} ескі сигналын жою мүмкін болмады",
+    "limit.kimi_window": "⏳ Kimi пайдалану терезесі таусылды — {until} уақытында жаңарады",
     "limit.session": "⏳ Claude лимиті таусылды — {hour}:{minute} уақытында жаңарады",
     "limit.weekly": "⏳ Claude апталық лимиті таусылды — {date} күні {hour}:{minute} уақытында жаңарады",
     "merge.behind_master": "PR master-дан артта қалған",
