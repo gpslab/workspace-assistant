@@ -833,6 +833,27 @@ final class Database
     }
 
     /**
+     * Delete every row of the epic — `epics`, `epic_tasks`, `epic_releases` — in one transaction.
+     * Used by the maintainer reset tool (`bin/epic-reset.php`); nothing in the bot's own flow calls it.
+     */
+    public function epicDelete(string $slug): void
+    {
+        $this->pdo->beginTransaction();
+        try {
+            $this->pdo->prepare('DELETE FROM epic_releases WHERE slug = :slug')->execute(['slug' => $slug]);
+            $this->pdo->prepare('DELETE FROM epic_tasks WHERE slug = :slug')->execute(['slug' => $slug]);
+            $this->pdo->prepare('DELETE FROM epics WHERE slug = :slug')->execute(['slug' => $slug]);
+            $this->pdo->commit();
+        } catch (\Throwable $e) {
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+
+            throw $e;
+        }
+    }
+
+    /**
      * @param list<string> $after
      */
     private function epicInsertTask(string $slug, string $task, string $source, array $after): bool
