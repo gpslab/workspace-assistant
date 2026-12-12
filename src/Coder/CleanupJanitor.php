@@ -71,7 +71,9 @@ final readonly class CleanupJanitor
      * Remove stale scratch from the coder's own tmpDir. It touches only direct children of the
      * tmpDir (regular and dot entries alike), never the managed repository or the worktrees, and it
      * leaves the `phpstan` cache entry alone: that cache is bounded by size, not age, so its
-     * eviction is handled by {@see removeOversizedPhpstanCache()}.
+     * eviction is handled by {@see removeOversizedPhpstanCache()}. The live directories the worker
+     * itself caches for its whole lifetime — the credential-free config directory and the empty git
+     * hooks directory — are never removed either.
      */
     public function removeExpiredTmpDir(string $tmpDir, int $retentionSeconds, ?int $now = null): int
     {
@@ -82,10 +84,17 @@ final readonly class CleanupJanitor
         if (!is_dir($tmpDir)) {
             return 0;
         }
+        $live = array_values(array_filter(
+            [ExecutionEnvironment::configDirectory(), GitNeutralizer::emptyHooksDirectory()],
+            static fn (?string $path): bool => $path !== null,
+        ));
         $removed = 0;
         foreach (glob($tmpDir.'/{,.}*', GLOB_BRACE) ?: [] as $path) {
             $name = basename($path);
             if ($name === '.' || $name === '..' || $name === 'phpstan') {
+                continue;
+            }
+            if (in_array($path, $live, true)) {
                 continue;
             }
             $mtime = @filemtime($path);
@@ -106,6 +115,12 @@ final readonly class CleanupJanitor
     public function removeOversizedPhpstanCache(string $tmpDir, int $maxBytes): bool
     {
         $phpstan = $tmpDir.'/phpstan';
+        if (is_link($phpstan)) {
+            // A symlink is not a real cache: unlink the link itself, never the target it points at.
+            @unlink($phpstan);
+
+            return true;
+        }
         if (!is_dir($phpstan) || self::dirSize($phpstan) <= $maxBytes) {
             return false;
         }

@@ -117,7 +117,7 @@ final class GitNeutralizer
     {
         $pairs = [];
         foreach (self::NEUTRALIZED as $key => $value) {
-            $pairs[] = [$key, $value ?? self::emptyHooksDirectory()];
+            $pairs[] = [$key, $value ?? self::ensureEmptyHooksDirectory()];
         }
         $pairs[] = ['safe.directory', self::canonical($directory)];
 
@@ -212,8 +212,19 @@ final class GitNeutralizer
         return $names;
     }
 
+    /**
+     * The guaranteed-empty git hooks directory cached for this process, or null before it is created.
+     *
+     * The worker points `core.hooksPath` at this directory for its whole lifetime, so the cleanup
+     * janitor must never delete it.
+     */
+    public static function emptyHooksDirectory(): ?string
+    {
+        return self::$emptyHooks;
+    }
+
     /** A guaranteed-empty directory used to disable repository-local hooks. */
-    private static function emptyHooksDirectory(): string
+    private static function ensureEmptyHooksDirectory(): string
     {
         if (self::$emptyHooks !== null) {
             return self::$emptyHooks;

@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace GpsLab\WorkspaceAssistant\Tests\Coder;
 
 use GpsLab\WorkspaceAssistant\Coder\CleanupJanitor;
+use GpsLab\WorkspaceAssistant\Coder\ExecutionEnvironment;
+use GpsLab\WorkspaceAssistant\Coder\GitNeutralizer;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
@@ -163,6 +165,51 @@ final class CleanupJanitorTest extends TestCase
     {
         $janitor = new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot);
         self::assertFalse($janitor->removeOversizedPhpstanCache($this->root.'/missing', 100));
+    }
+
+    public function testRemoveOversizedPhpstanCacheUnlinksASymlinkWithoutFollowingIt(): void
+    {
+        mkdir($this->tmpDir, 0700, true);
+        $outside = $this->root.'/outside';
+        mkdir($outside, 0700, true);
+        $precious = $outside.'/precious.txt';
+        file_put_contents($precious, str_repeat('x', 1000));
+        $link = $this->tmpDir.'/phpstan';
+        self::assertTrue(symlink($outside, $link));
+
+        $janitor = new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot);
+        self::assertTrue($janitor->removeOversizedPhpstanCache($this->tmpDir, 10));
+        self::assertFalse(is_link($link), 'The phpstan symlink must be removed, not followed.');
+        self::assertSame(str_repeat('x', 1000), file_get_contents($precious), 'The symlink target must survive.');
+    }
+
+    public function testRemoveExpiredTmpDirPreservesTheLiveWorkerDirectories(): void
+    {
+        mkdir($this->tmpDir, 0700, true);
+        $configDir = $this->tmpDir.'/workspace-assistant-coder-config-live';
+        $hooksDir = $this->tmpDir.'/workspace-assistant-empty-hooks-live';
+        mkdir($configDir.'/gh', 0700, true);
+        mkdir($hooksDir, 0700, true);
+        touch($configDir, time() - 7200);
+        touch($hooksDir, time() - 7200);
+        $stale = $this->tmpDir.'/claude-run-stale';
+        mkdir($stale, 0700, true);
+        touch($stale, time() - 7200);
+
+        $configProperty = new \ReflectionProperty(ExecutionEnvironment::class, 'configDirectory');
+        $hooksProperty = new \ReflectionProperty(GitNeutralizer::class, 'emptyHooks');
+        $configProperty->setValue(null, $configDir);
+        $hooksProperty->setValue(null, $hooksDir);
+        try {
+            $janitor = new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot);
+            self::assertSame(1, $janitor->removeExpiredTmpDir($this->tmpDir, 3600));
+            self::assertDirectoryExists($configDir, 'The live credential-free config directory must survive.');
+            self::assertDirectoryExists($hooksDir, 'The live empty git hooks directory must survive.');
+            self::assertDirectoryDoesNotExist($stale, 'Ordinary stale scratch is still removed.');
+        } finally {
+            $configProperty->setValue(null, null);
+            $hooksProperty->setValue(null, null);
+        }
     }
 
     public function testJanitorRefusesANonDeterministicWorktreePath(): void

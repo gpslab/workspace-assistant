@@ -31,7 +31,7 @@ final class ExecutionEnvironment
         }
 
         // Forge CLIs otherwise read saved credentials from these locations even with all token variables removed.
-        $configDirectory = self::configDirectory();
+        $configDirectory = self::ensureConfigDirectory();
         $environment['GH_CONFIG_DIR'] = $configDirectory.'/gh';
         $environment['GLAB_CONFIG_DIR'] = $configDirectory.'/glab';
         $environment['XDG_CONFIG_HOME'] = $configDirectory.'/xdg';
@@ -76,7 +76,18 @@ final class ExecutionEnvironment
         }
     }
 
-    private static function configDirectory(): string
+    /**
+     * The credential-free config directory cached for this process, or null before it is created.
+     *
+     * The worker keeps this directory (and the `GH_CONFIG_DIR` / `GLAB_CONFIG_DIR` / `XDG_CONFIG_HOME`
+     * paths derived from it) for its whole lifetime, so the cleanup janitor must never delete it.
+     */
+    public static function configDirectory(): ?string
+    {
+        return self::$configDirectory;
+    }
+
+    private static function ensureConfigDirectory(): string
     {
         if (self::$configDirectory !== null) {
             return self::$configDirectory;
