@@ -98,6 +98,7 @@
     "claude.recovered_unusable": "Claude қорытынды нәтижесіз аяқталды; жауапты мұнда қолдануға болмайды.",
     "claude.recovered_note": "⚠️ Claude қорытынды нәтижесіз аяқталды; бұл соңғы хабарлама, ол толық болмауы мүмкін.",
     "command.cancel": "Тоқтату және кезекті тазалау",
+    "command.coder_status": "Кодер статусы",
     "command.compact": "Сессияны қысу",
     "command.epic": "Эпик: бастау, кідірту, күй",
     "command.help": "Анықтама",

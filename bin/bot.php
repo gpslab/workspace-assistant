@@ -62,7 +62,7 @@ try {
         )
         : null;
 
-    $bot = new Bot($config, $db, $tg, $git, $sessionFiles, $github, $locale, coderIntake: $coderIntake, coderController: $coderController);
+    $bot = new Bot($config, $db, $tg, $git, $sessionFiles, $github, $locale, coderIntake: $coderIntake, coderController: $coderController, coderStateDir: $coderStateDir);
     $bot->run();
 } catch (\Throwable $e) {
     Log::line('fatal error: '.$e->getMessage());

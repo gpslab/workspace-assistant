@@ -541,7 +541,10 @@ missing store and never applies a pending migration, and reads no `.env` and no 
 absent store exits non-zero with `no coder state`; an unreadable or corrupt one exits non-zero with
 `coder state unreadable: <reason>`. The report lists workers, per-job state / progress /
 diagnostics phase / engine pid + pgid / head / lease with a liveness verdict, the counts across all
-states, and the last few terminal jobs. Liveness is decidable only for a job that holds a lease: an
+states, and the last few terminal jobs. The same report is reachable in the chat as `/coder_status`
+(one message, the same read model, gated by the existing `ALLOWED_USER_IDS` allowlist; a missing
+store replies `no coder state`, an unreadable one `coder state unreadable: <reason>`). Liveness is
+decidable only for a job that holds a lease: an
 idle worker has no lease, so its process liveness is not decidable from the store (check
 `systemctl status workspace-assistant-coder.service`).
 

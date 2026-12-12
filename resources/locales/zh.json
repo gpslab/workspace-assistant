@@ -98,6 +98,7 @@
     "claude.recovered_unusable": "Claude 结束时没有最终结果；此处无法使用该回答。",
     "claude.recovered_note": "⚠️ Claude 结束时没有最终结果；这是最后一条消息，可能不完整。",
     "command.cancel": "停止并清空队列",
+    "command.coder_status": "Coder 状态",
     "command.compact": "压缩会话",
     "command.epic": "史诗：开始、暂停、状态",
     "command.help": "帮助",
