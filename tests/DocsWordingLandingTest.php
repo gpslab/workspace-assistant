@@ -28,6 +28,7 @@ final class DocsWordingLandingTest extends TestCase
         yield 'open graph and twitter descriptions run Claude Code' => ['docs/index.html', 'with Claude Code, and drive epics'];
         yield 'context and flow name the Claude CLI command' => ['docs/index.html', 'claude -p'];
         yield 'topics caption claims a separate Claude session' => ['docs/index.html', 'separate Claude session'];
+        yield 'sessions card claims its own Claude session' => ['docs/index.html', 'own Claude session'];
     }
 
     #[DataProvider('stalePhrases')]
