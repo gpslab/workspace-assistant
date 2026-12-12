@@ -548,6 +548,22 @@ decidable only for a job that holds a lease: an
 idle worker has no lease, so its process liveness is not decidable from the store (check
 `systemctl status workspace-assistant-coder.service`).
 
+### Standalone coder resume
+
+`php bin/coder-resume.php <job-id> [--state-dir=<dir>]` is the explicit maintainer override that
+returns a `failed` coder job to work on the *same* job, branch and pull request, instead of a fresh
+`openronin:do-it` label event (`Store::retryIntake()`, which opens a new job on a new branch and a new
+PR and discards the review context) or hand-editing `coder.sqlite`. It opens the store read-write (the
+state directory also comes from `CODER_STATE_DIR`), calls `Store::resumeJob()` and prints the outcome.
+A failed fix run (`fix_run_requested = 1`) resumes as `running` so `Store::assignFixRun()` re-acquires
+it and continues the fix run on the same `session_id`; any other failed job resumes as `queued` so
+`Store::assign()` re-acquires it as an in-place resume by `session_id`/`engine_complete`. The resume
+clears the worker lease, the worker's `active_job_id`, the scheduled cleanup markers and the job's
+unsent notifications, so neither `CleanupJanitor` nor the controller notification pass acts on the
+revived job. It fails closed: a missing or non-`failed` job, a `cancellation_requested` job, or a
+fix run with a stale head exits non-zero and changes nothing. It reads no `.env` and no GitHub
+credential.
+
 ### Epic run models
 
 The three `MODEL_EPIC_*` keys choose the model of an epic run per run kind; each non-empty value must be a

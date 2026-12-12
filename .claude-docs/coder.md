@@ -162,7 +162,8 @@ Publication, pull-request
 binding, the final `waiting_ci_review` transition, readiness, response and label operations are
 authorized by the controller lease; terminal label cleanup, branch deletion, author cancellation and
 terminal release accept the same controller identity. A job with neither a publication request nor a
-PR keeps the original crash reconciliation and requeue. Terminal states never return to assignment.
+PR keeps the original crash reconciliation and requeue. Terminal states never return to assignment,
+except via the `resumeJob()` maintainer override (`Store::resumeJob()`, invoked by `bin/coder-resume.php`).
 
 A worker's local commit is not `done`. The worker persists a `PublicationRequest`, moves to
 `awaiting_action` and returns the worker id, lease generation and lease token only in the in-memory
