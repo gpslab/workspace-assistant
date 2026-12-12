@@ -35,6 +35,10 @@ final readonly class Config
         public array $providerEnv = [],
         public string $tmpDir = '',
         public int $retentionSeconds = 604800,
+        /** Age threshold for stale scratch in the coder tmpDir (`CODER_TMP_RETENTION_SECONDS`). */
+        public int $tmpRetentionSeconds = 86400,
+        /** Size cap for the PHPStan cache in the coder tmpDir (`CODER_TMP_PHPSTAN_MAX_BYTES`). */
+        public int $phpstanCacheMaxBytes = 536870912,
         public array $commitTrailers = [],
         /** Effective coder engine: `CODER_ENGINE` when non-empty, else `ENGINE` from the coder env, else claude. */
         public string $engine = BotConfig::DEFAULT_ENGINE_FINGERPRINT,
@@ -100,6 +104,8 @@ final readonly class Config
             providerEnv: $env->providerEnv(),
             tmpDir: rtrim(BotConfig::resolvePath((string) $env->get('CODER_TMPDIR', dirname($repository).'/coder-tmp'), $baseDir), '/'),
             retentionSeconds: max(1, (int) $env->get('CODER_DIAGNOSTIC_RETENTION_SECONDS', '604800')),
+            tmpRetentionSeconds: (int) $env->get('CODER_TMP_RETENTION_SECONDS', '86400'),
+            phpstanCacheMaxBytes: (int) $env->get('CODER_TMP_PHPSTAN_MAX_BYTES', '536870912'),
             commitTrailers: array_values($env->list('CODER_COMMIT_TRAILERS')),
             engine: $effectiveEngine,
             opencodeBin: trim((string) $env->get('OPENCODE_BIN', 'opencode')) ?: 'opencode',
