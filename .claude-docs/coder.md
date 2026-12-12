@@ -719,8 +719,12 @@ removes the whole `phpstan/` cache once its total size exceeds `CODER_TMP_PHPSTA
 536870912, 512 MiB): a size cap rather than an age rule, because `resultCache.php` is rewritten on every
 analysis and so would always look fresh under an age rule while the compiled-container blobs grow without
 bound. The janitor runs only between jobs (a single worker runs `runNext()` synchronously), so no live
-engine process holds any tmpDir entry during cleanup — the same invariant `removeExpiredDiagnostics()`
-relies on. Cleanup is best-effort: a failure is logged and never fatal to the worker.
+*engine* child process holds any tmpDir entry during cleanup. The worker process itself, however, keeps
+two tmpDir directories for its whole lifetime — the credential-free config directory
+(`ExecutionEnvironment::configDirectory()`, backing `GH_CONFIG_DIR`/`GLAB_CONFIG_DIR`/`XDG_CONFIG_HOME`)
+and the guaranteed-empty git hooks directory (`GitNeutralizer::emptyHooksDirectory()`, backing
+`core.hooksPath`) — and `removeExpiredTmpDir()` skips both of them, so it never deletes a directory the
+worker still points at. Cleanup is best-effort: a failure is logged and never fatal to the worker.
 
 ## Read-only status report
 
