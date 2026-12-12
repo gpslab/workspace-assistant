@@ -11,22 +11,22 @@
   <em>An <a href="EPICS.md">epic</a> from start to finish: design → issues → pull requests → review → merge → final check.</em>
 </p>
 
-A Telegram bot that turns chat messages into Claude Code
-runs inside a git repository, the *managed repository*. It is meant to be a knowledge base: a repository
-of documents that you edit through chat, not a code base. You write to the bot from your phone; the
-message goes to `claude -p` in the context of the managed repository, the changes are committed and
-pushed automatically (unless `AUTO_COMMIT=0`), and the reply contains a link to the commit. See
-[How it works](#how-it-works) for what exactly is committed and pushed.
+A Telegram bot that turns chat messages into runs of the engine CLI (Claude Code by default, OpenCode or
+Kimi Code when `ENGINE` selects them) inside a git repository, the *managed repository*. It is meant to
+be a knowledge base: a repository of documents that you edit through chat, not a code base. You write to
+the bot from your phone; the message goes to the engine CLI in the context of the managed repository, the
+changes are committed and pushed automatically (unless `AUTO_COMMIT=0`), and the reply contains a link to
+the commit. See [How it works](#how-it-works) for what exactly is committed and pushed.
 
 ```
-Telegram <-> bot (long polling) <-> claude -p --resume <session> <-> git push
+Telegram <-> bot (long polling) <-> the engine CLI <-> git push
 ```
 
 <p align="center">
   <img src="docs/assets/screenshot-topics.jpg" width="320"
        alt="A Telegram forum group with Workspace Assistant: one topic per task, the bot is replying in the i18n topic">
   <br>
-  <em>Each forum topic is a separate Claude session; the bot is replying in <code>i18n</code> right now.</em>
+  <em>Each forum topic is a separate session; the bot is replying in <code>i18n</code> right now.</em>
 </p>
 
 > ## ⚠️ Security warning
@@ -42,14 +42,14 @@ Telegram <-> bot (long polling) <-> claude -p --resume <session> <-> git push
 
 ## Features
 
-- Per-chat Claude sessions that continue between messages (`--resume`).
+- Per-chat sessions that continue between messages.
 - Before each run: clean-tree check and `git pull --rebase`; after a successful run: commit and push of the managed repository. With `AUTO_COMMIT=0` the bot does none of this in the managed repository.
 - A request that arrives while the bot is busy is queued, not rejected.
 - Live progress: the "Thinking..." message is updated with what Claude says and which tools it calls.
 - 13 interface languages; each user picks the language of Claude's replies with `/lang`. See
   [Languages](#languages).
-- Files in both directions: files sent to the bot are handed to Claude (inbox); files Claude puts
-  into the outbox are sent back to the chat.
+- Files in both directions: files sent to the bot are handed to the assistant (inbox); files the
+  assistant puts into the outbox are sent back to the chat.
 - Modes (`arch`, `review`, `pm`) with replaceable personas, interface locales, and *epics*: sets of
   GitHub tasks with dependencies that the bot's `Orchestrator` drives to completion — independent
   tasks run in parallel, dependent ones start once everything they depend on is merged. Epics work on
