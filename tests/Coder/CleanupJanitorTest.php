@@ -105,6 +105,25 @@ final class CleanupJanitorTest extends TestCase
         self::assertNull($this->store->job($bad)['cleanup_completed_at'] ?? null, 'The rejected row stays pending.');
     }
 
+    public function testJanitorSkipsANonTerminalJobWithStaleCleanupMarkers(): void
+    {
+        $id = $this->terminalJob('failed');
+        self::assertDirectoryExists($this->worktreeRoot.'/job-'.$id);
+
+        // Simulate a revival that left the cleanup markers behind: the job is no longer terminal but
+        // the cleanup is still scheduled-but-incomplete. The claim re-check must protect the worktree.
+        $this->store->disconnect();
+        $pdo = new \PDO('sqlite:'.$this->stateDir.'/coder.sqlite');
+        $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+        $pdo->exec("UPDATE coder_jobs SET state = 'queued', worker_id = NULL WHERE id = {$id}");
+        $pdo = null;
+
+        $janitor = new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot);
+        self::assertSame([], $janitor->run(), 'A revived job\'s stale cleanup must not be claimed.');
+        self::assertDirectoryExists($this->worktreeRoot.'/job-'.$id, 'The revived worktree must survive the janitor.');
+        self::assertNull($this->store->job($id)['cleanup_completed_at'] ?? null, 'The skipped cleanup stays incomplete.');
+    }
+
     private function terminalJob(string $state): int
     {
         $workerId = $this->store->registerWorker(null, 100);

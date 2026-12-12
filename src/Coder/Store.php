@@ -268,6 +268,9 @@ final class Store
             CREATE INDEX IF NOT EXISTS coder_notifications_unsent ON coder_notifications(sent_at, id);
             CREATE UNIQUE INDEX IF NOT EXISTS coder_notifications_one_per_job_kind ON coder_notifications(job_id, kind);
             SQL,
+        14 => <<<'SQL'
+            ALTER TABLE coder_jobs ADD COLUMN cleanup_claimed_at INTEGER;
+            SQL,
     ];
 
     private ?\PDO $pdo = null;
@@ -1179,6 +1182,96 @@ final class Store
         return $stmt->rowCount() === 1;
     }
 
+    /**
+     * Explicit maintainer override that returns a failed job to its resumable state in one
+     * transaction. A failed fix run (`fix_run_requested = 1`) resumes as `running` so
+     * `assignFixRun()` re-acquires it and continues the fix run on the same session and pull
+     * request; any other failed job resumes as `queued` so `assign()` re-acquires it as an in-place
+     * resume by `session_id`/`engine_complete` rather than a replay of the original prompt.
+     *
+     * The override clears every marker that would let a background pass act on the revived job: the
+     * worker lease and its timestamps, the worker's `active_job_id` when it still points at the job,
+     * and the cleanup markers. It deletes all of the job's notification rows (sent and unsent), not
+     * just the unsent ones: `coder_notifications` has a unique `(job_id, kind)` index and
+     * `recordNotification()` inserts with `INSERT OR IGNORE`, so a leftover already-sent row would
+     * make the next failure of the same kind silently invisible to the controller.
+     *
+     * It is fail-closed: nothing changes unless the job is currently `failed`, is not
+     * `cancellation_requested`, has no scheduled-but-incomplete cleanup (the janitor may still delete
+     * that worktree; once cleanup is complete the worker's `prepare()` rebuilds it), is the latest job
+     * for its issue with no other active job for the same issue (a `retryIntake()` successor must win),
+     * and — for a fix run — `fix_run_head` still equals `fix_run_base_head` (a stale head is defense
+     * in depth only; `assignFixRun()` already consumes a stale request before the job can fail).
+     */
+    public function resumeJob(int $jobId, ?int $now = null): bool
+    {
+        $now ??= time();
+
+        return $this->transaction(function (\PDO $pdo) use ($jobId, $now): bool {
+            $job = $this->job($jobId);
+            if ($job === null || $job['state'] !== self::FAILED || $job['cancellation_requested']) {
+                return false;
+            }
+            // Fail-closed: never revive a job whose worktree the janitor may still delete. The
+            // janitor removes a scheduled-but-incomplete cleanup; refusing here means the resume runs
+            // only once the cleanup is done (the worker then rebuilds the worktree) or was never
+            // scheduled.
+            if ($job['cleanup_scheduled_at'] !== null && $job['cleanup_completed_at'] === null) {
+                return false;
+            }
+            // Fail-closed: never revive a superseded job. A newer job for the same issue — an active
+            // `retryIntake()` successor, or one already delivered — must win; a stale resume would
+            // otherwise open a second job publishing a competing pull request for the same issue.
+            if ($job['issue_number'] !== null) {
+                $active = $pdo->prepare(
+                    "SELECT id FROM coder_jobs WHERE repository = :repository AND issue_number = :issue
+                       AND state IN ('queued', 'starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action')
+                      LIMIT 1"
+                );
+                $active->execute(['repository' => $job['repository'], 'issue' => $job['issue_number']]);
+                if ($active->fetchColumn() !== false) {
+                    return false;
+                }
+                $latest = $pdo->prepare('SELECT id FROM coder_jobs WHERE repository = :repository AND issue_number = :issue ORDER BY id DESC LIMIT 1');
+                $latest->execute(['repository' => $job['repository'], 'issue' => $job['issue_number']]);
+                $latestId = $latest->fetchColumn();
+                if ($latestId === false || (int) $latestId !== $jobId) {
+                    return false;
+                }
+            }
+            $target = self::QUEUED;
+            if ($job['fix_run_requested']) {
+                $fixHead = $job['fix_run_head'];
+                $baseHead = $job['fix_run_base_head'];
+                if ($fixHead !== null && $baseHead !== null && !hash_equals(strtolower($fixHead), strtolower($baseHead))) {
+                    return false;
+                }
+                $target = self::RUNNING;
+            }
+            $stmt = $pdo->prepare(
+                <<<'SQL'
+                UPDATE coder_jobs
+                   SET state = :state, worker_id = NULL, completed_at = NULL, last_error = NULL,
+                       lease_token = NULL, leased_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL,
+                       cleanup_scheduled_at = NULL, cleanup_path = NULL, cleanup_completed_at = NULL,
+                       cleanup_claimed_at = NULL,
+                       updated_at = :now
+                 WHERE id = :job AND state = 'failed' AND cancellation_requested = 0
+                SQL
+            );
+            $stmt->execute(['state' => $target, 'now' => $now, 'job' => $jobId]);
+            if ($stmt->rowCount() !== 1) {
+                return false;
+            }
+            $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE active_job_id = :job')
+                ->execute(['now' => $now, 'job' => $jobId]);
+            $pdo->prepare('DELETE FROM coder_notifications WHERE job_id = :job')
+                ->execute(['job' => $jobId]);
+
+            return true;
+        });
+    }
+
     /** A failed reconciliation is terminal and retains the diagnostics needed for manual recovery. */
     public function failReconciliation(int $jobId, string $error, ?int $now = null): bool
     {
@@ -1741,11 +1834,43 @@ final class Store
         ], $stmt->fetchAll()));
     }
 
+    /**
+     * Atomically claim a scheduled cleanup for removal. It succeeds only while the job is still
+     * terminal and its cleanup is still scheduled-but-incomplete, so a janitor that took its snapshot
+     * before a resume cannot claim — and therefore cannot delete — the worktree of a revived job.
+     */
+    public function claimCleanup(int $jobId, ?int $now = null): bool
+    {
+        $now ??= time();
+        $stmt = $this->connection()->prepare(
+            "UPDATE coder_jobs SET cleanup_claimed_at = :now, updated_at = :now
+              WHERE id = :job AND cleanup_scheduled_at IS NOT NULL AND cleanup_completed_at IS NULL
+                AND cleanup_claimed_at IS NULL
+                AND state IN ('cancelled', 'done', 'failed')"
+        );
+        $stmt->execute(['now' => $now, 'job' => $jobId]);
+
+        return $stmt->rowCount() === 1;
+    }
+
+    /** Release a cleanup claim so a rejected cleanup is retried on a later janitor run. */
+    public function releaseCleanupClaim(int $jobId, ?int $now = null): bool
+    {
+        $now ??= time();
+        $stmt = $this->connection()->prepare(
+            'UPDATE coder_jobs SET cleanup_claimed_at = NULL, updated_at = :now
+              WHERE id = :job AND cleanup_completed_at IS NULL'
+        );
+        $stmt->execute(['now' => $now, 'job' => $jobId]);
+
+        return $stmt->rowCount() === 1;
+    }
+
     /** Record a completed worktree cleanup without touching the terminal job or its diagnostics. */
     public function completeCleanup(int $jobId, ?int $now = null): bool
     {
         $stmt = $this->connection()->prepare(
-            'UPDATE coder_jobs SET cleanup_completed_at = :now, updated_at = :now
+            'UPDATE coder_jobs SET cleanup_completed_at = :now, cleanup_claimed_at = NULL, updated_at = :now
              WHERE id = :job AND cleanup_scheduled_at IS NOT NULL AND cleanup_completed_at IS NULL'
         );
         $stmt->execute(['now' => $now ?? time(), 'job' => $jobId]);
@@ -2268,7 +2393,7 @@ final class Store
      */
     private static function jobRow(array $row): array
     {
-        foreach (['id', 'issue_number', 'pull_request_number', 'worker_id', 'controller_worker_id', 'leased_at', 'heartbeat_at', 'lease_expires_at', 'controller_lease_expires_at', 'cancellation_requested_at', 'cancelled_at', 'completed_at', 'cursor_closed_at', 'cleanup_scheduled_at', 'cleanup_completed_at', 'do_it_label_resolved_at', 'retry_after'] as $key) {
+        foreach (['id', 'issue_number', 'pull_request_number', 'worker_id', 'controller_worker_id', 'leased_at', 'heartbeat_at', 'lease_expires_at', 'controller_lease_expires_at', 'cancellation_requested_at', 'cancelled_at', 'completed_at', 'cursor_closed_at', 'cleanup_scheduled_at', 'cleanup_completed_at', 'cleanup_claimed_at', 'do_it_label_resolved_at', 'retry_after'] as $key) {
             $row[$key] = $row[$key] === null ? null : (int) $row[$key];
         }
         foreach (['lease_generation', 'retry_count', 'dispute_count', 'created_at', 'updated_at', 'fix_run_base_generation'] as $key) {
