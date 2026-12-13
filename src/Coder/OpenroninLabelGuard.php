@@ -11,18 +11,25 @@ namespace GpsLab\WorkspaceAssistant\Coder;
  * issue by itself — the signal that starts coding work, reserved for the human and the epic
  * orchestrator. Nothing in the engine's shell enforces that rule today, so the guard prevents the
  * command instead: it denies a `gh`/`glab` command (in command position) whose arguments carry
- * `openronin:` as a label **write** — the `--add-label`/`--add-labels`/`--remove-label`/
- * `--remove-labels` flags, a `label create`, and a `gh api`/`glab api` POST or DELETE on a `…/labels`
- * endpoint.
+ * `openronin:` as a label **write**.
  *
- * Read forms are never blocked: `gh issue list --label openronin:do-it`, a `labels=` query parameter
- * (`gh api repos/o/r/issues?labels=openronin:do-it`) and a GET of a `/labels` endpoint all pass. The
- * `gh`/`glab` word is matched only in command position (the first word of a simple command, after a
- * separator or a `sudo`/`command`/`env`/`xargs`/`-exec` prefix, optionally with a path prefix), exactly
- * like {@see GitMetadataGuard}, so a commit message, a PR body or an `echo` of a command is never
- * blocked. It is a text inspection, exactly like {@see \GpsLab\WorkspaceAssistant\SecretGuard}: a
- * command the guard can read is denied fail-closed, and a command that hides its label write through a
- * file, an indirection or a `rawurlencode`d `openronin%3A…` is the accepted cost.
+ * The write forms are: the `--add-label`/`--add-labels`/`--remove-label`/`--remove-labels` flags of
+ * `gh issue edit`/`gh pr edit`; `--label`/`-l` on a `create`/`update` (gh and glab both create with a
+ * label, glab `update` also adds one) and glab `update`'s `--unlabel`/`-u`; a `label create`; and an
+ * `api` call whose method is a write (anything but GET/HEAD, or an implicit POST from a field/input
+ * flag) against a `…/labels` endpoint, or a PATCH of an `…/issues/N` / `…/merge_requests/N` whose
+ * fields carry `openronin:`.
+ *
+ * Read forms are never blocked: `gh issue list --label openronin:do-it` (and `-l` on `list`), a
+ * `labels=` query parameter (`gh api repos/o/r/issues?labels=openronin:do-it`) and a GET of a
+ * `/labels` endpoint all pass. The `gh`/`glab` word is matched only in command position — the first
+ * word of a simple command, after a separator, a `NAME=value` assignment or a `sudo`/`command`/`env`/
+ * `xargs`/`-exec`/`timeout`/`nohup`/`time`/`nice`/`stdbuf` prefix (with `timeout` consuming its
+ * duration argument) — optionally with a path prefix, so a commit message, a PR body or an `echo` of a
+ * command is never blocked. It is a text inspection, exactly like
+ * {@see \GpsLab\WorkspaceAssistant\SecretGuard}: a command the guard can read is denied fail-closed,
+ * and a command that hides its label write through a file, an indirection or a `rawurlencode`d
+ * `openronin%3A…` is the accepted cost.
  */
 final class OpenroninLabelGuard
 {
@@ -33,18 +40,41 @@ final class OpenroninLabelGuard
     private const array FORBIDDEN = ['gh', 'glab'];
 
     /**
-     * Words that introduce a command word, so a forbidden command may follow them (and a forbidden
-     * command that follows them is still in command position).
+     * Words that introduce a command word, mapped to the number of following tokens they consume before
+     * the command itself: `timeout` takes its duration argument, the rest take none. A `NAME=value`
+     * assignment never consumes the command position (see {@see isAssignment()}).
      */
-    private const array COMMAND_PREFIXES = ['sudo', 'command', 'env', 'xargs', '-exec'];
+    private const array COMMAND_PREFIXES = [
+        'sudo' => 0,
+        'command' => 0,
+        'env' => 0,
+        'xargs' => 0,
+        '-exec' => 0,
+        'timeout' => 1,
+        'nohup' => 0,
+        'time' => 0,
+        'nice' => 0,
+        'stdbuf' => 0,
+    ];
+
+    /** Global flags (each with a value) that may precede the subcommand; skipped before matching it. */
+    private const array GLOBAL_VALUE_FLAGS = ['-R', '--repo', '--hostname'];
 
     /**
-     * The label-write flags whose value (the next token, or the `=`-joined value) is checked for
-     * `openronin:`. `--add-label` and `--add-labels` (and their `--remove-*` twins) are the flags of
-     * `gh issue edit` / `gh pr edit` and the `glab` equivalents; `--label` (the read filter) is not
-     * among them.
+     * Label-write flags checked on every subcommand: `--add-label`/`--add-labels`/`--remove-label`/
+     * `--remove-labels` are the `gh issue edit`/`gh pr edit` flags, `--unlabel`/`-u` the glab `update`
+     * remove flags. They never mean a read.
      */
-    private const array LABEL_WRITE_FLAGS = ['--add-label', '--add-labels', '--remove-label', '--remove-labels'];
+    private const array LABEL_WRITE_FLAGS = ['--add-label', '--add-labels', '--remove-label', '--remove-labels', '--unlabel', '-u'];
+
+    /**
+     * The `--label`/`-l` flags, which are a label write on a `create`/`update` and a read filter on a
+     * `list`, so they are checked only for the write verbs (see {@see LABEL_SELECT_WRITE_VERBS}).
+     */
+    private const array LABEL_SELECT_FLAGS = ['--label', '-l'];
+
+    /** The subcommand verbs on which `--label`/`-l` writes the label (as opposed to filtering on `list`). */
+    private const array LABEL_SELECT_WRITE_VERBS = ['create', 'update'];
 
     /**
      * The reason to deny a command, or null when it does not write the `openronin:` label.
@@ -85,12 +115,24 @@ final class OpenroninLabelGuard
         }
         $tokens = array_values(array_filter($tokens, static fn (string $token): bool => $token !== ''));
 
-        // The start of a simple command is a command position; a prefix word re-opens one right after
-        // itself. Every other token is an argument and never makes the next token a command.
+        // The start of a simple command is a command position. A `NAME=value` assignment keeps it a
+        // command position; a prefix word re-opens one right after itself (skipping its own arguments);
+        // every other token is an argument and never makes the next token a command.
         $expectCommand = true;
+        $skip = 0;
         foreach ($tokens as $index => $token) {
+            if ($skip > 0) {
+                --$skip;
+                continue;
+            }
             if (!$expectCommand) {
-                $expectCommand = in_array($token, self::COMMAND_PREFIXES, true);
+                $expectCommand = array_key_exists($token, self::COMMAND_PREFIXES);
+                if ($expectCommand) {
+                    $skip = self::COMMAND_PREFIXES[$token];
+                }
+                continue;
+            }
+            if (self::isAssignment($token)) {
                 continue;
             }
             if (in_array(basename($token), self::FORBIDDEN, true)) {
@@ -98,16 +140,28 @@ final class OpenroninLabelGuard
                     return true;
                 }
             }
-            $expectCommand = in_array($token, self::COMMAND_PREFIXES, true);
+            if (array_key_exists($token, self::COMMAND_PREFIXES)) {
+                $skip = self::COMMAND_PREFIXES[$token];
+            } else {
+                $expectCommand = false;
+            }
         }
 
         return false;
     }
 
     /**
+     * True when the token is a `NAME=value` assignment, which occupies the command position without
+     * being the command (a leading `GH_REPO=…` or an assignment after `env`).
+     */
+    private static function isAssignment(string $token): bool
+    {
+        return preg_match('/^[A-Za-z_][A-Za-z0-9_]*=/', $token) === 1;
+    }
+
+    /**
      * True when the arguments of a `gh`/`glab` command (the tokens after the command word) write the
-     * `openronin:` label: through a label-write flag, through `label create`, or through an `api`
-     * POST/DELETE on a `…/labels` endpoint.
+     * `openronin:` label: through a label-write flag, through `label create`, or through an `api` write.
      *
      * @param list<string> $arguments
      */
@@ -123,21 +177,67 @@ final class OpenroninLabelGuard
     }
 
     /**
-     * True when a label-write flag carries an `openronin:` value: `--add-label openronin:do-it` (the
-     * value is the next token) or `--add-label=openronin:do-it` (the value follows the `=`).
+     * The arguments with leading global flags (`-R`/`--repo`/`--hostname`, each with its value) removed,
+     * so the resource and subcommand words are the first remaining tokens.
+     *
+     * @param list<string> $arguments
+     *
+     * @return list<string>
+     */
+    private static function subcommandArguments(array $arguments): array
+    {
+        $index = 0;
+        $count = count($arguments);
+        while ($index < $count) {
+            $argument = $arguments[$index];
+            if (in_array($argument, self::GLOBAL_VALUE_FLAGS, true)) {
+                $index += 2;
+                continue;
+            }
+            if (preg_match('/^(?:--repo|--hostname)=.+/', $argument) === 1
+                || (str_starts_with($argument, '-R') && strlen($argument) > 2)) {
+                ++$index;
+                continue;
+            }
+            break;
+        }
+
+        return array_slice($arguments, $index);
+    }
+
+    /**
+     * The subcommand verb (`edit`, `create`, `update`, `list`, …) after the leading global flags, or
+     * null when there is none.
+     *
+     * @param list<string> $arguments
+     */
+    private static function subcommandVerb(array $arguments): ?string
+    {
+        $arguments = self::subcommandArguments($arguments);
+
+        return $arguments[1] ?? null;
+    }
+
+    /**
+     * True when a label-write flag carries an `openronin:` value, respecting the subcommand: the
+     * always-write flags (`--add-label`, `--remove-label`, `--unlabel`, …) on any subcommand, and
+     * `--label`/`-l` only on a `create`/`update`.
      *
      * @param list<string> $arguments
      */
     private static function labelFlagWritesOpenronin(array $arguments): bool
     {
+        $selectIsWrite = in_array(self::subcommandVerb($arguments), self::LABEL_SELECT_WRITE_VERBS, true);
         foreach ($arguments as $index => $argument) {
+            $next = $arguments[$index + 1] ?? null;
             foreach (self::LABEL_WRITE_FLAGS as $flag) {
-                if ($argument === $flag) {
-                    if (self::carriesOpenronin($arguments[$index + 1] ?? '')) {
-                        return true;
-                    }
-                } elseif (str_starts_with($argument, $flag.'=')) {
-                    if (self::carriesOpenronin(substr($argument, strlen($flag) + 1))) {
+                if (self::flagCarriesOpenronin($argument, $next, $flag)) {
+                    return true;
+                }
+            }
+            if ($selectIsWrite) {
+                foreach (self::LABEL_SELECT_FLAGS as $flag) {
+                    if (self::flagCarriesOpenronin($argument, $next, $flag)) {
                         return true;
                     }
                 }
@@ -148,13 +248,35 @@ final class OpenroninLabelGuard
     }
 
     /**
+     * True when $argument is the flag $flag with an `openronin:` value: `--flag openronin:do-it` (the
+     * value is the next token), `--flag=openronin:do-it` (the value follows the `=`), or a short flag
+     * run together with its value (`-lopenronin:do-it`).
+     */
+    private static function flagCarriesOpenronin(string $argument, ?string $next, string $flag): bool
+    {
+        if ($argument === $flag) {
+            return $next !== null && self::carriesOpenronin($next);
+        }
+        if (str_starts_with($argument, $flag.'=')) {
+            return self::carriesOpenronin(substr($argument, strlen($flag) + 1));
+        }
+        if (strlen($flag) === 2 && $flag[0] === '-' && $flag[1] !== '-'
+            && strlen($argument) > 2 && str_starts_with($argument, $flag)) {
+            return self::carriesOpenronin(substr($argument, 2));
+        }
+
+        return false;
+    }
+
+    /**
      * True when a `label create` names an `openronin:` label: the label name is the positional argument
-     * right after the `label create` words.
+     * right after the `label create` words (after any leading global flags).
      *
      * @param list<string> $arguments
      */
     private static function labelCreateWritesOpenronin(array $arguments): bool
     {
+        $arguments = self::subcommandArguments($arguments);
         if (($arguments[0] ?? null) !== 'label' || ($arguments[1] ?? null) !== 'create') {
             return false;
         }
@@ -163,40 +285,95 @@ final class OpenroninLabelGuard
     }
 
     /**
-     * True when an `api` call writes the `openronin:` label: a POST or DELETE on a `…/labels` endpoint
-     * whose arguments carry `openronin:`. A GET of a `/labels` endpoint (or a `labels=` query) is a read
-     * and is not refused.
+     * True when an `api` call writes the `openronin:` label: a write method (anything but GET/HEAD, or
+     * an implicit POST from a field/input flag) against a `…/labels` endpoint, or a PATCH of an
+     * `…/issues/N` / `…/merge_requests/N` whose fields carry `openronin:`. A GET of a `/labels` endpoint
+     * (or a `labels=` query) is a read and is not refused.
      *
      * @param list<string> $arguments
      */
     private static function apiLabelWrite(array $arguments): bool
     {
+        $arguments = self::subcommandArguments($arguments);
         if (($arguments[0] ?? null) !== 'api') {
             return false;
         }
         $rest = array_slice($arguments, 1);
-        if (!self::apiWritesLabels($rest)) {
+        if (!self::apiIsWrite($rest)) {
             return false;
         }
+        if (self::apiHasLabelsPath($rest)) {
+            return self::carriesOpenronin(implode(' ', $rest));
+        }
+        if (self::apiMethod($rest) === 'PATCH' && self::apiHasIssuePath($rest)) {
+            return self::carriesOpenronin(implode(' ', $rest));
+        }
 
-        return self::carriesOpenronin(implode(' ', $rest));
+        return false;
     }
 
     /**
-     * True when the `api` arguments are a write of a `…/labels` endpoint: the method is POST or DELETE
-     * (the `-X`/`--method` flag, optionally `=`-joined or run together) and some argument is the
-     * `…/labels` path. The `labels=` query of a GET is not a `/labels` path and is not matched.
+     * True when an `api` request is a write: its method is anything but GET/HEAD, or no method is given
+     * and a field/input flag (`-f`/`-F`/`--field`/`--raw-field`/`--input`) makes it an implicit POST.
      *
      * @param list<string> $arguments
      */
-    private static function apiWritesLabels(array $arguments): bool
+    private static function apiIsWrite(array $arguments): bool
     {
-        $text = implode(' ', $arguments);
-        if (preg_match('/(?:^|\s)(?:-X|--method)(?:=|\s+)?(?:POST|DELETE)\b/i', $text) !== 1) {
-            return false;
+        $method = self::apiMethod($arguments);
+        if ($method === null) {
+            return self::apiHasFieldFlag($arguments);
         }
+
+        return !in_array($method, ['GET', 'HEAD'], true);
+    }
+
+    /**
+     * The method of an `api` call: `GET`, `POST`, … for a literal word, `''` for a non-literal one
+     * (`"$M"`, `$(…)`), and null when no `-X`/`--method` flag is present. The last flag wins, like in gh
+     * and glab.
+     *
+     * @param list<string> $arguments
+     */
+    private static function apiMethod(array $arguments): ?string
+    {
+        $method = null;
+        foreach ($arguments as $index => $argument) {
+            if ($argument === '-X' || $argument === '--method') {
+                $method = self::literalMethod($arguments[$index + 1] ?? null);
+            } elseif (str_starts_with($argument, '--method=')) {
+                $method = self::literalMethod(substr($argument, strlen('--method=')));
+            } elseif (str_starts_with($argument, '-X=')) {
+                $method = self::literalMethod(substr($argument, strlen('-X=')));
+            } elseif (str_starts_with($argument, '-X') && strlen($argument) > 2) {
+                $method = self::literalMethod(substr($argument, strlen('-X')));
+            }
+        }
+
+        return $method;
+    }
+
+    /** The upper-cased method word of a flag value, or `''` when it is missing or not a literal word. */
+    private static function literalMethod(?string $value): string
+    {
+        if ($value === null) {
+            return '';
+        }
+        $value = trim($value, " \t'\"");
+
+        return preg_match('/^[A-Za-z]+$/', $value) === 1 ? strtoupper($value) : '';
+    }
+
+    /**
+     * True when an `api` call carries a field/input flag, which makes the request a POST when no method
+     * flag overrides it.
+     *
+     * @param list<string> $arguments
+     */
+    private static function apiHasFieldFlag(array $arguments): bool
+    {
         foreach ($arguments as $argument) {
-            if (self::hasLabelsPath($argument)) {
+            if (preg_match('/^(?:-f|-F|--field|--raw-field|--input)(?:=|$)/', $argument) === 1) {
                 return true;
             }
         }
@@ -205,12 +382,37 @@ final class OpenroninLabelGuard
     }
 
     /**
-     * True when the text is a `…/labels` endpoint path: the `/labels` component followed by `/`, `?` or
-     * the end of the token. A `labels=` query parameter is not a `/labels` path and is not matched.
+     * True when an argument is a `…/labels` endpoint path: the `/labels` component followed by `/`, `?`
+     * or the end of the token. A `labels=` query parameter is not a `/labels` path and is not matched.
+     *
+     * @param list<string> $arguments
      */
-    private static function hasLabelsPath(string $text): bool
+    private static function apiHasLabelsPath(array $arguments): bool
     {
-        return preg_match('#/labels(?:[/?]|$)#', $text) === 1;
+        foreach ($arguments as $argument) {
+            if (preg_match('#/labels(?:[/?]|$)#', $argument) === 1) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * True when an argument is an `…/issues/N` or `…/merge_requests/N` endpoint path, the write targets
+     * of a PATCH whose fields can set the label set.
+     *
+     * @param list<string> $arguments
+     */
+    private static function apiHasIssuePath(array $arguments): bool
+    {
+        foreach ($arguments as $argument) {
+            if (preg_match('#/(?:issues|merge_requests)/\d+(?:[?]|$)#', $argument) === 1) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

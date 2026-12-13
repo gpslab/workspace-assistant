@@ -11,10 +11,10 @@ use PHPUnit\Framework\TestCase;
 
 /**
  * The decision of the coder `openronin:` label guard ({@see OpenroninLabelGuard}): a `gh`/`glab` command
- * that writes the `openronin:` label — a label-write flag, `label create`, or an `api` POST/DELETE on a
- * `…/labels` endpoint — is denied, while a read (`gh issue list --label`) and any command that merely
- * mentions the words passes. The guard is also pinned end-to-end through `bin/secret-guard-hook.php`,
- * the hook every engine shell call reaches.
+ * that writes the `openronin:` label — a label-write flag (subcommand-aware), a `label create`, or an
+ * `api` write against a `…/labels` endpoint or a PATCH of an issue/MR — is denied, while a read
+ * (`gh issue list --label`) and any command that merely mentions the words passes. The guard is also
+ * pinned end-to-end through `bin/secret-guard-hook.php`, the hook every engine shell call reaches.
  */
 #[CoversClass(OpenroninLabelGuard::class)]
 final class OpenroninLabelGuardTest extends TestCase
@@ -44,9 +44,44 @@ final class OpenroninLabelGuardTest extends TestCase
         self::assertNotNull(OpenroninLabelGuard::decide('gh issue edit 5 --add-label=openronin:do-it'));
     }
 
-    public function testAGlabAddLabelOnOpenroninIsDenied(): void
+    public function testAGlabLabelOnUpdateIsDenied(): void
     {
-        self::assertNotNull(OpenroninLabelGuard::decide('glab issue update 5 --add-label openronin:do-it'));
+        self::assertNotNull(OpenroninLabelGuard::decide('glab issue update 5 --label openronin:do-it'));
+    }
+
+    public function testAGlabUnlabelOnUpdateIsDenied(): void
+    {
+        self::assertNotNull(OpenroninLabelGuard::decide('glab issue update 5 --unlabel openronin:do-it'));
+    }
+
+    public function testAGlabMrLabelOnUpdateIsDenied(): void
+    {
+        self::assertNotNull(OpenroninLabelGuard::decide('glab mr update 5 -l openronin:do-it'));
+    }
+
+    public function testAnIssueCreateWithLabelIsDenied(): void
+    {
+        self::assertNotNull(OpenroninLabelGuard::decide('gh issue create --label openronin:do-it'));
+    }
+
+    public function testAPrCreateWithShortLabelIsDenied(): void
+    {
+        self::assertNotNull(OpenroninLabelGuard::decide('gh pr create -l openronin:do-it'));
+    }
+
+    public function testAGlabIssueCreateWithLabelIsDenied(): void
+    {
+        self::assertNotNull(OpenroninLabelGuard::decide('glab issue create --label openronin:do-it'));
+    }
+
+    public function testARunTogetherShortLabelIsDenied(): void
+    {
+        self::assertNotNull(OpenroninLabelGuard::decide('gh issue create -lopenronin:do-it'));
+    }
+
+    public function testAnEqualsJoinedShortLabelIsDenied(): void
+    {
+        self::assertNotNull(OpenroninLabelGuard::decide('gh issue create -l=openronin:do-it'));
     }
 
     public function testALabelCreateOnOpenroninIsDenied(): void
@@ -69,6 +104,26 @@ final class OpenroninLabelGuardTest extends TestCase
         self::assertNotNull(OpenroninLabelGuard::decide('gh api --method POST repos/o/r/issues/5/labels -f labels[]=openronin:do-it'));
     }
 
+    public function testAnImplicitPostApiToLabelsIsDenied(): void
+    {
+        self::assertNotNull(OpenroninLabelGuard::decide('gh api repos/o/r/issues/5/labels -f labels[]=openronin:do-it'));
+    }
+
+    public function testAnApiPutToLabelsIsDenied(): void
+    {
+        self::assertNotNull(OpenroninLabelGuard::decide('gh api -X PUT repos/o/r/issues/5/labels -f labels[]=openronin:do-it'));
+    }
+
+    public function testAnApiPatchOfAnIssueWithLabelsIsDenied(): void
+    {
+        self::assertNotNull(OpenroninLabelGuard::decide('gh api -X PATCH repos/o/r/issues/5 -f labels[]=openronin:do-it'));
+    }
+
+    public function testAnApiPatchOfAMergeRequestWithLabelsIsDenied(): void
+    {
+        self::assertNotNull(OpenroninLabelGuard::decide('glab api -X PATCH projects/123/merge_requests/5 -f labels=openronin:do-it'));
+    }
+
     public function testAnAbsoluteCliPathIsDenied(): void
     {
         self::assertNotNull(OpenroninLabelGuard::decide('/usr/bin/gh issue edit 5 --add-label openronin:do-it'));
@@ -77,6 +132,46 @@ final class OpenroninLabelGuardTest extends TestCase
     public function testASudoPrefixedGhIsDenied(): void
     {
         self::assertNotNull(OpenroninLabelGuard::decide('sudo gh issue edit 5 --add-label openronin:do-it'));
+    }
+
+    public function testAnAssignmentPrefixedGhIsDenied(): void
+    {
+        self::assertNotNull(OpenroninLabelGuard::decide('GH_REPO=o/r gh issue edit 5 --add-label openronin:do-it'));
+    }
+
+    public function testAnEnvAssignmentGhIsDenied(): void
+    {
+        self::assertNotNull(OpenroninLabelGuard::decide('env GH_TOKEN=x gh issue edit 5 --add-label openronin:do-it'));
+    }
+
+    public function testATimeoutPrefixedGhIsDenied(): void
+    {
+        self::assertNotNull(OpenroninLabelGuard::decide('timeout 30 gh issue edit 5 --add-label openronin:do-it'));
+    }
+
+    public function testANohupPrefixedGhIsDenied(): void
+    {
+        self::assertNotNull(OpenroninLabelGuard::decide('nohup gh issue edit 5 --add-label openronin:do-it'));
+    }
+
+    public function testATimePrefixedGhIsDenied(): void
+    {
+        self::assertNotNull(OpenroninLabelGuard::decide('time gh issue edit 5 --add-label openronin:do-it'));
+    }
+
+    public function testANicePrefixedGhIsDenied(): void
+    {
+        self::assertNotNull(OpenroninLabelGuard::decide('nice gh issue edit 5 --add-label openronin:do-it'));
+    }
+
+    public function testAGlobalFlagBeforeLabelCreateIsDenied(): void
+    {
+        self::assertNotNull(OpenroninLabelGuard::decide('gh -R o/r label create openronin:do-it'));
+    }
+
+    public function testAGlobalFlagBeforeApiIsDenied(): void
+    {
+        self::assertNotNull(OpenroninLabelGuard::decide('gh -R o/r api -X POST repos/o/r/issues/5/labels -f labels[]=openronin:do-it'));
     }
 
     public function testTheDenyReasonNamesTheLabelAndScope(): void
@@ -93,6 +188,11 @@ final class OpenroninLabelGuardTest extends TestCase
         self::assertNull(OpenroninLabelGuard::decide('gh issue list --label openronin:do-it'));
     }
 
+    public function testAnIssueListByShortLabelIsAllowed(): void
+    {
+        self::assertNull(OpenroninLabelGuard::decide('gh issue list -l openronin:do-it'));
+    }
+
     public function testAPrListByLabelIsAllowed(): void
     {
         self::assertNull(OpenroninLabelGuard::decide('gh pr list --label openronin:do-it'));
@@ -106,6 +206,11 @@ final class OpenroninLabelGuardTest extends TestCase
     public function testAnApiGetOfLabelsIsAllowed(): void
     {
         self::assertNull(OpenroninLabelGuard::decide('gh api repos/o/r/issues/5/labels'));
+    }
+
+    public function testAnExplicitApiGetOfLabelsIsAllowed(): void
+    {
+        self::assertNull(OpenroninLabelGuard::decide('gh api -X GET repos/o/r/issues/5/labels'));
     }
 
     public function testAnAddLabelOfANonOpenroninLabelIsAllowed(): void
@@ -173,7 +278,8 @@ final class OpenroninLabelGuardTest extends TestCase
     /**
      * Positive control: each form below must be denied, and removing the guard (or its label-write or
      * command-position detection) lets every one of them pass, so this test fails when the guard is
-     * removed.
+     * removed. It spans every bypass category the review named, not only the forms the implementation
+     * already catches.
      */
     public function testPositiveControlEveryOpenroninLabelWriteIsDenied(): void
     {
@@ -183,13 +289,31 @@ final class OpenroninLabelGuardTest extends TestCase
             'gh issue edit 5 --remove-label openronin:do-it',
             'gh pr edit 5 --remove-labels openronin:do-it',
             'gh issue edit 5 --add-label=openronin:do-it',
-            'glab issue update 5 --add-label openronin:do-it',
+            'gh issue create --label openronin:do-it',
+            'gh pr create -l openronin:do-it',
+            'gh issue create -lopenronin:do-it',
+            'glab issue update 5 --label openronin:do-it',
+            'glab issue update 5 --unlabel openronin:do-it',
+            'glab mr update 5 -l openronin:do-it',
             'gh label create openronin:do-it',
+            'gh -R o/r label create openronin:do-it',
             'gh api -X POST repos/o/r/issues/5/labels -f labels[]=openronin:do-it',
             'gh api -X DELETE repos/o/r/issues/5/labels/openronin:do-it',
+            'gh api repos/o/r/issues/5/labels -f labels[]=openronin:do-it',
+            'gh api -X PUT repos/o/r/issues/5/labels -f labels[]=openronin:do-it',
+            'gh api -X PATCH repos/o/r/issues/5 -f labels[]=openronin:do-it',
+            'glab api -X PATCH projects/123/merge_requests/5 -f labels=openronin:do-it',
+            'gh -R o/r api -X POST repos/o/r/issues/5/labels -f labels[]=openronin:do-it',
             '/usr/bin/gh issue edit 5 --add-label openronin:do-it',
             'sudo gh issue edit 5 --add-label openronin:do-it',
             'command gh issue edit 5 --add-label openronin:do-it',
+            'GH_REPO=o/r gh issue edit 5 --add-label openronin:do-it',
+            'env GH_TOKEN=x gh issue edit 5 --add-label openronin:do-it',
+            'timeout 30 gh issue edit 5 --add-label openronin:do-it',
+            'nohup gh issue edit 5 --add-label openronin:do-it',
+            'time gh issue edit 5 --add-label openronin:do-it',
+            'nice gh issue edit 5 --add-label openronin:do-it',
+            'stdbuf gh issue edit 5 --add-label openronin:do-it',
         ] as $command) {
             self::assertNotNull(OpenroninLabelGuard::decide($command), $command.' must be denied.');
         }
