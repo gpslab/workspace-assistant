@@ -174,6 +174,42 @@ A worker's local commit is not `done`. The worker persists a `PublicationRequest
 hand-off. The token is excluded from the diagnostic array. `done` is reserved for a merged pull
 request; local execution alone never reaches it.
 
+## Worker pool and concurrency limits
+
+The standalone worker command (`bin/coder-worker.php`) is a configurable pool. `CODER_WORKERS`
+(default `1`) is the number of worker processes the command forks; each worker owns a distinct,
+slot-scoped instance lock and persisted identity (slot 1 keeps the historical `coder-worker.lock` /
+`coder-worker.id` files; further slots use `coder-worker-<slot>` files) and runs its own
+`WorkerRunner` loop against the shared durable store. Each worker keeps the one-active-job and
+one-active-PR invariants: the unique indexes on `coder_jobs(worker_id)` and
+`coder_jobs(worker_id, pull_request_number)` still hold, so no worker ever runs two engines or two
+pull requests at once. After forking, every child reconnects its own PDO connection (a fork inherits
+the parent's connection, which must never be shared); the parent only forwards `SIGTERM`/`SIGINT` to
+its children and aggregates their exit codes. Only slot 1 runs the cleanup janitor, keeping the
+tmpDir age/size sweeps single-threaded while sibling workers may hold live engine processes.
+
+`Store::assign()` enforces two optional, transactional concurrency limits inside the same immediate
+transaction that leases the job, so simultaneous dispatch from independent workers can never
+oversubscribe either limit. `CODER_MAX_CONCURRENT_JOBS` caps the number of active jobs
+(`starting`, `running`, `reconciling`, `waiting_ci_review`, `awaiting_action`) across all
+repositories; `CODER_MAX_CONCURRENT_JOBS_PER_REPOSITORY` caps them per repository. Both are empty
+(unlimited) by default — with one worker the per-worker capacity is the effective limit — and a
+non-empty value must be a positive integer (a typo fails fast, never reads as unlimited). Fix runs
+re-lease already-active jobs, so they never change the active count and are not gated by these
+limits. The limits are a capacity bound, never a substitute for the resource admission budgets: a
+worker slot can be free while the global or per-repository limit still blocks the next assignment.
+
+Waiting CI/review, `awaiting_action`, reconciliation, or a stuck pull request consumes only its own
+slot: the publication-request boundary releases the worker slot (`worker_id` cleared, the worker's
+`active_job_id` dropped), so a controller-owned job never blocks sibling workers from dispatching.
+The per-run worktree, branch, session, cursor, PID/PGID, lease, diagnostics and credential scope stay
+job-local; parallel jobs use the named reviewer/coder clients and their independent `selfLogin`
+caches, never mutable global `GH_TOKEN`/`GH_CONFIG_DIR` (see "Controller-only GitHub publication").
+
+The repository default remains one worker, an empty intake allowlist, and no worker auto-start.
+Production enablement up to three workers belongs only to M3 (a maintainer operation), and this PR
+claims no measured production limits.
+
 ## Worker check gates
 
 The worker runs two check sets. The targeted implementation checks run inside the engine session
@@ -754,8 +790,12 @@ them against a `ResourceBudget` and returns an explicit, operator-visible refusa
 starting the job when a rule is exhausted. The checks are: free RAM below the configured budget, free
 RAM below the OS-headroom floor, CPU load above the budget, free disk below the configured budget,
 free disk below the OS-headroom floor, and scratch-disk usage above the high-watermark. A refused job
-stays `queued`; the one-worker setting is a concurrency limit only and never substitutes for these
-budgets. `ResourceBudget::fromEnv()` reads `CODER_RESOURCE_*` (see `.env.dist`).
+stays `queued`, and the worker records the refusal on its slot (`Store::recordWorkerRefusal()`) so the
+status report shows `refused (<reason>)` instead of a healthy `free`. The checks are aggregate host
+budgets plus OS headroom — absolute free RAM/disk and load, never a per-worker allowance multiplied by
+the worker count — and the worker-count / global / per-repository limits are capacity bounds that
+never substitute for these budgets. `ResourceBudget::fromEnv()` reads `CODER_RESOURCE_*` (see
+`.env.dist`).
 
 `Coder\Config` carries a disk-backed `tmpDir` (`CODER_TMPDIR`, default next to the managed repository,
 never the possibly tmpfs `/tmp`). The worker creates it and exports it as `TMPDIR` before forking, so
@@ -763,8 +803,9 @@ engine temp files and dependency caches land on the disk whose free space the ad
 protects. `CODER_DIAGNOSTIC_RETENTION_SECONDS` bounds how long run diagnostics are kept.
 
 These components are wired by the standalone worker entry point `bin/coder-worker.php`, which
-constructs the `Worker` with a `ResourceAdmission` built from `ResourceBudget::fromEnv()`, runs
-`CleanupJanitor` periodically and reads `Config::$retentionSeconds` for diagnostic retention. The
+constructs the worker pool (`Coder\WorkerPool`, one process per `CODER_WORKERS` slot), builds each
+`Worker` with a `ResourceAdmission` from `ResourceBudget::fromEnv()`, runs `CleanupJanitor`
+periodically (on slot 1 only) and reads `Config::$retentionSeconds` for diagnostic retention. The
 `CODER_RESOURCE_*`, `CODER_TMPDIR`, `CODER_DIAGNOSTIC_RETENTION_SECONDS`, `CODER_TMP_RETENTION_SECONDS`
 and `CODER_TMP_PHPSTAN_MAX_BYTES` settings therefore apply
 to the standalone worker lane. The worker is never started automatically and the intake allowlist
@@ -808,8 +849,12 @@ It also leaves no `-wal`/`-shm` side file behind and never changes ownership or 
 `-wal` does exist it is opened `mode=ro` so its committed transactions remain visible. An absent store
 reports `no coder state`; an unreadable one (permission, locked or not-a-database) reports
 `coder state unreadable: <reason>` and exits non-zero. The report shows
-workers (each `active_job_id`, or `idle`), per non-terminal job the repository, issue/PR number,
-`state`, `progress`, `diagnostics.phase`, `diagnostics.engine_pid`/`pgid`, the shortened `current_head`,
+workers with their slot state — `active (job N)` while the worker owns a job, `refused (<reason>)`
+while the resource-admission preflight last refused the worker (the reason is recorded durably by
+`Store::recordWorkerRefusal()`), or `free` — and per non-terminal job the repository, issue/PR number,
+`state`, a wait/reconciliation reason (`wait: awaiting controller publication`,
+`wait: awaiting human decision`, `wait: waiting for CI/review`, `wait: reconciliation required`),
+`progress`, `diagnostics.phase`, `diagnostics.engine_pid`/`pgid`, the shortened `current_head`,
 `last_error` and a liveness verdict keyed on `controller_worker_id IS NOT NULL` (worker lease for
 worker-owned, controller lease for controller-owned, never on the state name), the counts across all
 nine states, and the last few terminal jobs. It never renders a lease token. The CLI reads only

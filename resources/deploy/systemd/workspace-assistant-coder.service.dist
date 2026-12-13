@@ -16,6 +16,7 @@ EnvironmentFile=__CODER_ENV_FILE__
 
 # Resource admission budgets. The one-worker setting is a concurrency limit only; these budgets
 # are the resource limits and are enforced by the admission preflight before a new job starts.
+# CODER_WORKERS (below) sizes the worker pool; the pool default is 1 and raising it is an M3 operation.
 Environment=CODER_TMPDIR=__CODER_TMPDIR__
 Environment=CODER_RESOURCE_MIN_FREE_MEMORY_MB=__CODER_MIN_FREE_MEMORY_MB__
 Environment=CODER_RESOURCE_MEMORY_HEADROOM_PERCENT=__CODER_MEMORY_HEADROOM_PERCENT__
@@ -23,6 +24,11 @@ Environment=CODER_RESOURCE_MAX_CPU_LOAD=__CODER_MAX_CPU_LOAD__
 Environment=CODER_RESOURCE_MIN_FREE_DISK_MB=__CODER_MIN_FREE_DISK_MB__
 Environment=CODER_RESOURCE_DISK_HEADROOM_PERCENT=__CODER_DISK_HEADROOM_PERCENT__
 Environment=CODER_RESOURCE_DISK_HIGH_WATERMARK_PERCENT=__CODER_DISK_HIGH_WATERMARK_PERCENT__
+
+# Worker pool and transactional concurrency limits (see coder.env.dist). Default: 1 worker, unlimited.
+# Environment=CODER_WORKERS=1
+# Environment=CODER_MAX_CONCURRENT_JOBS=3
+# Environment=CODER_MAX_CONCURRENT_JOBS_PER_REPOSITORY=1
 
 # The coder engine/worker receives no GitHub write credential. Every GitHub write is owned by the
 # controller through the named coder identity, injected per child process, never via a mutable
