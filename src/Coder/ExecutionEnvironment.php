@@ -9,6 +9,10 @@ final class ExecutionEnvironment
 {
     private static ?string $configDirectory = null;
 
+    /** Filename prefix of the credential-free config directory, shared with the cleanup janitor so
+     *  it never evicts a live directory of any worker (not just this process). */
+    public const string CONFIG_DIR_PREFIX = 'workspace-assistant-coder-config-';
+
     private const array FORGE_CREDENTIALS = [
         'GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_PAT', 'GH_ENTERPRISE_TOKEN',
         'GITHUB_ENTERPRISE_TOKEN', 'GITLAB_TOKEN', 'GL_TOKEN', 'GITLAB_PAT', 'CI_JOB_TOKEN',
@@ -92,7 +96,7 @@ final class ExecutionEnvironment
         if (self::$configDirectory !== null) {
             return self::$configDirectory;
         }
-        $directory = sys_get_temp_dir().'/workspace-assistant-coder-config-'.bin2hex(random_bytes(16));
+        $directory = sys_get_temp_dir().'/'.self::CONFIG_DIR_PREFIX.bin2hex(random_bytes(16));
         foreach (['', '/gh', '/glab', '/xdg'] as $suffix) {
             if (!mkdir($directory.$suffix, 0700, true) && !is_dir($directory.$suffix)) {
                 throw new \RuntimeException('Unable to create the credential-free coder configuration directory.');

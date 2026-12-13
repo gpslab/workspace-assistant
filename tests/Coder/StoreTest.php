@@ -1039,6 +1039,43 @@ final class StoreTest extends TestCase
         self::assertCount(1, $this->store->jobs(Store::QUEUED), 'The second job of example/one stays queued.');
     }
 
+    public function testWaitingControllerOwnedJobsDoNotCountAgainstTheRepositoryLimit(): void
+    {
+        $this->store->registerWorker(1);
+        $first = $this->store->enqueue('example/repo', 'coder/a');
+        $second = $this->store->enqueue('example/repo', 'coder/b');
+        $third = $this->store->enqueue('example/repo', 'coder/c');
+
+        // The first job runs, records a publication request and becomes controller-owned (no worker,
+        // no engine): it must stop counting against the per-repository limit.
+        $lease = $this->store->assign(1, 20, 100, repositoryLimit: 1);
+        self::assertNotNull($lease);
+        self::assertSame($first, $lease['job_id']);
+        self::assertTrue($this->store->updateContext($first, 1, $lease['lease_token'], currentHead: 'head-a', diagnostics: [
+            'prompt' => 'Implement', 'local_result' => ['kind' => 'publication_request'],
+        ], now: 101));
+        self::assertTrue($this->store->transition($first, Store::AWAITING_ACTION, 1, $lease['lease_token'], 102));
+        self::assertSame(Store::AWAITING_ACTION, $this->job($first)['state']);
+
+        $next = $this->store->assign(1, 20, 103, repositoryLimit: 1);
+        self::assertNotNull($next, 'An awaiting_action job must not block the next assignment under the per-repository limit.');
+        self::assertSame($second, $next['job_id']);
+
+        // The second job then waits for CI/review; the third must still be admitted.
+        self::assertTrue($this->store->updateContext($second, 1, $next['lease_token'], currentHead: 'head-b', diagnostics: [
+            'prompt' => 'Implement', 'local_result' => ['kind' => 'publication_request'],
+        ], now: 104));
+        self::assertTrue($this->store->transition($second, Store::AWAITING_ACTION, 1, $next['lease_token'], 105));
+        $controller = $this->store->controllerLease($second, 1);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->transitionToWaitingCiReview($second, 1, $controller['token'], 106));
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->job($second)['state']);
+
+        $thirdLease = $this->store->assign(1, 20, 107, repositoryLimit: 1);
+        self::assertNotNull($thirdLease, 'A waiting_ci_review job must not block the next assignment under the per-repository limit.');
+        self::assertSame($third, $thirdLease['job_id']);
+    }
+
     public function testConcurrentDispatchNeverExceedsTheGlobalLimit(): void
     {
         $this->store->registerWorker(1);

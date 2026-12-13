@@ -190,14 +190,17 @@ tmpDir age/size sweeps single-threaded while sibling workers may hold live engin
 
 `Store::assign()` enforces two optional, transactional concurrency limits inside the same immediate
 transaction that leases the job, so simultaneous dispatch from independent workers can never
-oversubscribe either limit. `CODER_MAX_CONCURRENT_JOBS` caps the number of active jobs
-(`starting`, `running`, `reconciling`, `waiting_ci_review`, `awaiting_action`) across all
-repositories; `CODER_MAX_CONCURRENT_JOBS_PER_REPOSITORY` caps them per repository. Both are empty
-(unlimited) by default — with one worker the per-worker capacity is the effective limit — and a
-non-empty value must be a positive integer (a typo fails fast, never reads as unlimited). Fix runs
-re-lease already-active jobs, so they never change the active count and are not gated by these
-limits. The limits are a capacity bound, never a substitute for the resource admission budgets: a
-worker slot can be free while the global or per-repository limit still blocks the next assignment.
+oversubscribe either limit. `CODER_MAX_CONCURRENT_JOBS` caps the number of concurrently running
+engine jobs — only the resource-holding `starting` and `running` states, where a worker holds the
+slot and an engine is executing — across all repositories; `CODER_MAX_CONCURRENT_JOBS_PER_REPOSITORY`
+caps them per repository. `reconciling` (no worker), `waiting_ci_review` and `awaiting_action`
+(controller-owned, no worker and no engine) are deliberately excluded, so a PR waiting for review or
+a human decision never blocks dispatch. Both limits are empty (unlimited) by default — with one
+worker the per-worker capacity is the effective limit — and a non-empty value must be a positive
+integer (a typo fails fast, never reads as unlimited). Fix runs re-lease already-active jobs, so they
+never change the active count and are not gated by these limits. The limits are a capacity bound,
+never a substitute for the resource admission budgets: a worker slot can be free while the global or
+per-repository limit still blocks the next assignment.
 
 Waiting CI/review, `awaiting_action`, reconciliation, or a stuck pull request consumes only its own
 slot: the publication-request boundary releases the worker slot (`worker_id` cleared, the worker's
@@ -831,13 +834,17 @@ day), but never the `phpstan` entry and never anything outside the tmpDir. `remo
 removes the whole `phpstan/` cache once its total size exceeds `CODER_TMP_PHPSTAN_MAX_BYTES` (default
 536870912, 512 MiB): a size cap rather than an age rule, because `resultCache.php` is rewritten on every
 analysis and so would always look fresh under an age rule while the compiled-container blobs grow without
-bound. The janitor runs only between jobs (a single worker runs `runNext()` synchronously), so no live
-*engine* child process holds any tmpDir entry during cleanup. The worker process itself, however, keeps
-two tmpDir directories for its whole lifetime — the credential-free config directory
-(`ExecutionEnvironment::configDirectory()`, backing `GH_CONFIG_DIR`/`GLAB_CONFIG_DIR`/`XDG_CONFIG_HOME`)
-and the guaranteed-empty git hooks directory (`GitNeutralizer::emptyHooksDirectory()`, backing
-`core.hooksPath`) — and `removeExpiredTmpDir()` skips both of them, so it never deletes a directory the
-worker still points at. Cleanup is best-effort: a failure is logged and never fatal to the worker.
+bound. In a pool only slot 1 runs the janitor, but the sweep is still pool-aware: `removeExpiredTmpDir()`
+skips the live credential-free config and empty git hooks directories of *every* worker by their shared
+filename prefixes (`workspace-assistant-coder-config-` / `workspace-assistant-empty-hooks-`), not only
+this process's own paths (which are per-process statics), and `removeOversizedPhpstanCache()` evicts the
+shared phpstan cache only while no job holds the `starting`/`running` states, so it never pulls the cache
+out from under a sibling worker's in-flight phpstan run. The worker process keeps two tmpDir directories
+for its whole lifetime — the credential-free config directory (`ExecutionEnvironment::configDirectory()`,
+backing `GH_CONFIG_DIR`/`GLAB_CONFIG_DIR`/`XDG_CONFIG_HOME`) and the guaranteed-empty git hooks directory
+(`GitNeutralizer::emptyHooksDirectory()`, backing `core.hooksPath`) — and `removeExpiredTmpDir()` skips
+them, so it never deletes a directory any worker still points at. Cleanup is best-effort: a failure is
+logged and never fatal to the worker.
 
 ## Read-only status report
 

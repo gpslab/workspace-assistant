@@ -471,6 +471,21 @@ final class Store
         return array_values(array_map(self::jobRow(...), $stmt->fetchAll()));
     }
 
+    /**
+     * True while any job holds the resource-holding `starting`/`running` states — a worker slot with
+     * an executing engine. The cleanup janitor uses this to avoid evicting the shared PHPStan cache
+     * while a sibling worker's engine may be running phpstan inside it.
+     */
+    public function hasRunningJobs(): bool
+    {
+        $stmt = $this->connection()->prepare(
+            "SELECT 1 FROM coder_jobs WHERE state IN ('starting', 'running') LIMIT 1"
+        );
+        $stmt->execute();
+
+        return $stmt->fetchColumn() !== false;
+    }
+
     /** @return array{id:int, active_job_id:?int, created_at:int, updated_at:int, refusal_reason:?string, refused_at:?int}|null */
     public function worker(int $workerId): ?array
     {
@@ -494,10 +509,13 @@ final class Store
      * active job. A supplied worker id restricts assignment to that worker; otherwise the lowest
      * free worker id is selected. No rows are changed when either side is unavailable.
      *
-     * The optional global and per-repository limits bound the number of concurrently active jobs
-     * (`starting`, `running`, `reconciling`, `waiting_ci_review`, `awaiting_action`) and are enforced
-     * inside the same immediate transaction, so simultaneous dispatches from independent workers can
-     * never oversubscribe either limit. A null limit means unlimited.
+     * The optional global and per-repository limits bound the number of concurrently running engine
+     * jobs. Only the resource-holding states count — `starting` and `running`, where a worker holds
+     * the slot and an engine is executing. `reconciling` (no worker), `waiting_ci_review` and
+     * `awaiting_action` (controller-owned, no worker and no engine) are deliberately excluded, so a
+     * PR waiting for review or a human decision never blocks dispatch. The limits are enforced inside
+     * the same immediate transaction, so simultaneous dispatches from independent workers can never
+     * oversubscribe either limit. A null limit means unlimited.
      *
      * @return array{job_id:int, worker_id:int, lease_token:string, lease_generation:int, lease_expires_at:int}|null
      */
@@ -525,12 +543,12 @@ final class Store
                    AND (j.retry_after IS NULL OR j.retry_after <= :now)
                    AND (:global_limit IS NULL OR (
                        SELECT COUNT(*) FROM coder_jobs a
-                        WHERE a.state IN ('starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action')
+                        WHERE a.state IN ('starting', 'running')
                    ) < CAST(:global_limit AS INTEGER))
                    AND (:repository_limit IS NULL OR (
                        SELECT COUNT(*) FROM coder_jobs a
                         WHERE a.repository = j.repository
-                          AND a.state IN ('starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action')
+                          AND a.state IN ('starting', 'running')
                    ) < CAST(:repository_limit AS INTEGER))
                  ORDER BY j.id LIMIT 1
                 SQL

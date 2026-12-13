@@ -366,6 +366,22 @@ final class WorkerRunnerTest extends TestCase
         $this->assertWorkerExited($worker, 0);
     }
 
+    public function testAKilledWorkerFailsThePoolFast(): void
+    {
+        $this->writeEnv(self::PERMISSIVE_BUDGET + ['CODER_WORKERS' => '2']);
+        $worker = $this->startWorker();
+
+        $children = $this->waitForChildPids($worker['pid'], 2);
+        self::assertCount(2, $children, 'The two-worker pool must fork two children.');
+
+        // SIGKILL one child: it cannot report a clean exit, so the parent must fail fast (non-zero)
+        // instead of silently degrading to the one surviving worker.
+        posix_kill($children[0], SIGKILL);
+
+        $exit = $this->waitForExit($worker, 20);
+        self::assertNotSame(0, $exit, 'The pool must exit non-zero when a child is killed.');
+    }
+
     // Positive controls: the process-level guards fail when the protection is removed.
 
     public function testPositiveControlLockRefusalIsARealExitCode(): void
@@ -743,6 +759,41 @@ final class WorkerRunnerTest extends TestCase
         $fields = $end === false ? [] : (preg_split('/\s+/', trim(substr($stat, $end + 1))) ?: []);
 
         return ($fields[0] ?? '') !== 'Z';
+    }
+
+    /** @return list<int> the children of $parentPid once at least $count have been forked */
+    private function waitForChildPids(int $parentPid, int $count): array
+    {
+        $deadline = microtime(true) + 15;
+        while (microtime(true) < $deadline) {
+            $children = $this->childPids($parentPid);
+            if (count($children) >= $count) {
+                return $children;
+            }
+            usleep(50_000);
+        }
+
+        return $this->childPids($parentPid);
+    }
+
+    /** @return list<int> */
+    private function childPids(int $parentPid): array
+    {
+        $children = [];
+        foreach (glob('/proc/[0-9]*') ?: [] as $path) {
+            $pid = (int) basename($path);
+            $stat = @file_get_contents($path.'/stat');
+            if (!is_string($stat)) {
+                continue;
+            }
+            $end = strrpos($stat, ')');
+            $fields = $end === false ? [] : (preg_split('/\s+/', trim(substr($stat, $end + 1))) ?: []);
+            if (($fields[1] ?? '') === (string) $parentPid) {
+                $children[] = $pid;
+            }
+        }
+
+        return $children;
     }
 
     private function groupAlive(int $pgid): bool

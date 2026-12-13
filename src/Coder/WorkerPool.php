@@ -13,12 +13,14 @@ use GpsLab\WorkspaceAssistant\Log;
  * With the default `CODER_WORKERS=1` it runs one worker exactly as before (one process, one slot,
  * the historical `coder-worker.id`/`coder-worker.lock` files). With a larger pool it forks one
  * process per slot; each child owns its slot-scoped instance lock and persisted worker identity and
- * runs its own {@see WorkerRunner} loop against the shared durable store. The parent only forwards
- * SIGTERM/SIGINT to the children and aggregates their exit codes.
+ * runs its own {@see WorkerRunner} loop against the shared durable store. The parent forwards
+ * SIGTERM/SIGINT to the children, aggregates their exit codes, and fails fast (stopping the siblings
+ * and exiting non-zero) when a child dies unexpectedly so the service manager restarts the whole pool
+ * instead of silently degrading to fewer workers.
  *
- * Each child reconnects the store after fork (a fork inherits the parent's PDO connection, which must
- * never be shared), installs its own stop handler, and exits with the worker's exit code. The
- * transactional assignment in {@see Store::assign()} is what makes the shared store safe under
+ * The store is disconnected before fork, so no child inherits a live SQLite handle (an open
+ * connection across fork is a corruption hazard); each child opens its own connection after fork.
+ * The transactional assignment in {@see Store::assign()} is what makes the shared store safe under
  * simultaneous dispatch: each worker leases a distinct job or gets none, and the global/per-repository
  * limits are enforced atomically.
  */
@@ -37,7 +39,7 @@ final class WorkerPool
     ) {
     }
 
-    /** @return int the process exit code (0 clean stop) */
+    /** @return int the process exit code (0 clean stop, non-zero when a child died unexpectedly) */
     public function run(): int
     {
         $workers = $this->config->workers;
@@ -82,14 +84,19 @@ final class WorkerPool
         if (!function_exists('pcntl_fork')) {
             throw new \RuntimeException('The coder worker pool requires pcntl.');
         }
-        /** @var list<int> $children */
+        // Never fork with an open SQLite handle: each child opens its own connection after fork, and
+        // carrying the parent's live PDO across fork() (then closing it in the child) is a
+        // corruption hazard. The children's reconnect() then just opens a fresh connection.
+        $this->store->disconnect();
+
+        /** @var array<int, int> $children pid => slot */
         $children = [];
+        $stopped = false;
         pcntl_async_signals(true);
-        $forward = static function (int $signal) use (&$children): void {
-            foreach ($children as $pid) {
-                if ($pid > 0) {
-                    posix_kill($pid, $signal);
-                }
+        $forward = static function (int $signal) use (&$children, &$stopped): void {
+            $stopped = true;
+            foreach (array_keys($children) as $pid) {
+                posix_kill($pid, $signal);
             }
         };
         pcntl_signal(SIGTERM, $forward);
@@ -103,25 +110,32 @@ final class WorkerPool
             if ($pid === 0) {
                 $this->runChild($slot);
             }
-            $children[] = $pid;
+            $children[$pid] = $slot;
         }
-
-        // The parent never leases or executes; drop its inherited connection so it cannot hold the
-        // WAL write lock while the children work.
-        $this->store->disconnect();
 
         // Poll with WNOHANG so a SIGTERM/SIGINT is forwarded promptly: a blocking waitpid would
         // restart under the async-signal SA_RESTART flag and never run the forward handler, leaving
         // the children orphaned when the parent is signalled to stop.
         $exit = 0;
         while ($children !== []) {
-            foreach ($children as $index => $pid) {
-                if (pcntl_waitpid($pid, $status, WNOHANG) === $pid) {
-                    $code = pcntl_wexitstatus($status);
-                    if ($code !== false && $code !== 0) {
+            foreach ($children as $pid => $slot) {
+                $wait = pcntl_waitpid($pid, $status, WNOHANG);
+                if ($wait !== $pid) {
+                    continue;
+                }
+                unset($children[$pid]);
+                $code = self::childExitCode($status);
+                if ($code !== 0) {
+                    Log::line('warning: coder worker slot '.$slot.' exited with code '.$code.($stopped ? ' (during stop)' : ''));
+                    if (!$stopped) {
+                        // A child died unexpectedly (a crash, an OOM kill, or a slot lock already
+                        // held). Fail fast instead of degrading to fewer workers: signal the remaining
+                        // siblings and exit non-zero so the service manager restarts the whole pool.
                         $exit = $code;
+                        foreach (array_keys($children) as $sibling) {
+                            posix_kill($sibling, SIGTERM);
+                        }
                     }
-                    unset($children[$index]);
                 }
             }
             usleep(50_000);
@@ -133,7 +147,7 @@ final class WorkerPool
     private function runChild(int $slot): void
     {
         try {
-            // A fork inherits the parent's PDO connection; each child opens its own.
+            // The parent disconnected before fork, so this child inherits no SQLite handle; open its own.
             $this->store->reconnect();
 
             exit($this->runWorker($slot));
@@ -141,5 +155,22 @@ final class WorkerPool
             Log::line('fatal error: coder worker slot '.$slot.' failed: '.$e->getMessage());
             exit(1);
         }
+    }
+
+    /** @return int the conventional exit code: the exit status, or 128 + signal for a signal kill */
+    private static function childExitCode(int $status): int
+    {
+        if (pcntl_wifexited($status)) {
+            $code = pcntl_wexitstatus($status);
+
+            return $code === false ? 1 : $code;
+        }
+        if (pcntl_wifsignaled($status)) {
+            $signal = pcntl_wtermsig($status);
+
+            return 128 + ($signal === false ? 0 : $signal);
+        }
+
+        return 1;
     }
 }
