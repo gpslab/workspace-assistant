@@ -507,6 +507,25 @@ final class CiControllerTest extends PublicationTestCase
         self::assertSame([], $this->transport->comments['acme/repo#70'] ?? []);
     }
 
+    public function testMergeConflictPreFetchesTheBaseOverHttps(): void
+    {
+        $request = $this->publishedJob();
+        $this->transport->pullRequests['acme/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'dirty';
+
+        self::assertSame(Store::RUNNING, $this->ci()->poll($request));
+
+        // The fake transport enforces the repository-scoped HTTPS credential for `fetch` (the same check
+        // as `push`), so a base fetch attempted over SSH (or without the coder token) would throw here.
+        $fetches = array_values(array_filter(
+            $this->transport->calls,
+            static fn (array $call): bool => $call['action'] === 'fetch',
+        ));
+        self::assertCount(1, $fetches, 'The controller pre-fetches the base before requesting the fix run.');
+        self::assertSame('master', $fetches[0]['parameters']['base_ref'] ?? null);
+        self::assertSame($request->worktree, $fetches[0]['parameters']['worktree'] ?? null);
+    }
+
     public function testDirtyMergeableStateAloneRequestsMergeConflictFixRun(): void
     {
         // The `mergeable_state === 'dirty'` branch must trigger even when `mergeable` is not yet false.

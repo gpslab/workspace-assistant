@@ -693,8 +693,9 @@ final class WorktreeTest extends TestCase
 
     /**
      * Seed a local bare `origin` and point the managed repository's `origin` at it, pushing the current
-     * `master`, so the worker-side fetch in `verifyMergeConflictResolution()` has a real remote. A base
-     * move must be pushed to this origin (see `pushOriginMaster()`) before verification.
+     * `master`, so `origin/master` is present in the shared `.git` for `verifyMergeConflictResolution()`
+     * to verify against (in production the controller pre-fetches this ref over HTTPS). A base move must
+     * be pushed to this origin (see `pushOriginMaster()`) before verification.
      */
     private function seedOrigin(): void
     {

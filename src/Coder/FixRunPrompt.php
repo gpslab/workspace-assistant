@@ -89,7 +89,7 @@ final class FixRunPrompt
             .'- base branch: '.$baseRef."\n"
             .'- conflicted head: '.$head."\n\n"
             .'Steps:'."\n"
-            .'1. Fetch the latest base branch from origin (`git fetch origin`). Never rebase, amend or filter-branch.'
+            .'1. `origin/'.$baseRef.'` is already fetched and current (the controller fetched it over HTTPS); merge against it. Never rebase, amend or filter-branch.'
             ."\n"
             .'2. Discover the conflicting files yourself with a dry-run merge (`git merge --no-commit origin/'.$baseRef.'` or `git merge-tree`); the controller does not precompute the file list.'
             ."\n"

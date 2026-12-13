@@ -93,6 +93,8 @@ final class FixRunPromptTest extends TestCase
         self::assertStringContainsString('ancestors of the merge commit', $prompt);
         self::assertStringContainsString('merge commit is exempt from the commit-subject gate', $prompt);
         self::assertStringContainsString(self::SHA, $prompt);
+        self::assertStringNotContainsString('git fetch origin', $prompt, 'The controller pre-fetches the base; the engine must not fetch it.');
+        self::assertStringContainsString('origin/master` is already fetched', $prompt);
     }
 
     public function testFindingPromptRejectsAnUnrecordedFindingId(): void

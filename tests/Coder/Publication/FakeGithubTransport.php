@@ -61,7 +61,7 @@ final class FakeGithubTransport implements GithubTransport
     {
         $token = $environment['GH_TOKEN'] ?? '';
         $actor = $this->actors[$token] ?? 'unknown';
-        $push = in_array($action, ['push', 'delete_branch'], true);
+        $push = in_array($action, ['push', 'fetch', 'delete_branch'], true);
         if ($push) {
             $expected = 'AUTHORIZATION: basic '.base64_encode('x-access-token:'.$token);
             if (($environment['GIT_CONFIG_VALUE_1'] ?? '') !== $expected
@@ -160,6 +160,10 @@ final class FakeGithubTransport implements GithubTransport
                 unset($this->branches[$key]);
 
                 return [];
+            case 'fetch':
+                // The controller pre-fetches the base ref over HTTPS; the fake records the request and
+                // performs no git operation (the worker verifies against the test-seeded origin ref).
+                return [];
             case 'create_pr':
                 $number = $this->nextPr++;
                 $pr = $this->newPr($repository, $number, $branch, (string) $parameters['title'], (string) $parameters['body']);
@@ -236,7 +240,7 @@ final class FakeGithubTransport implements GithubTransport
     /** @return list<array{actor:string,action:string,repository:string,parameters:array<string, mixed>,push:bool}> */
     public function writes(?string $action = null): array
     {
-        $reads = ['self', 'self_scopes', 'probe', 'issue', 'issue_events', 'branch', 'find_pr', 'pr', 'comments', 'reviews', 'review_comments', 'check_runs', 'workflow_runs', 'workflow_run', 'check_annotations'];
+        $reads = ['self', 'self_scopes', 'probe', 'issue', 'issue_events', 'branch', 'find_pr', 'pr', 'comments', 'reviews', 'review_comments', 'check_runs', 'workflow_runs', 'workflow_run', 'check_annotations', 'fetch'];
 
         return array_values(array_filter($this->calls, static fn (array $call): bool => !in_array($call['action'], $reads, true) && ($action === null || $call['action'] === $action)));
     }

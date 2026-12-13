@@ -1795,8 +1795,9 @@ final class WorkerTest extends TestCase
 
     public function testMergeConflictFixRunFailsOnGitFailureInsteadOfEscalating(): void
     {
-        // No origin is seeded: the worker's own fetch in verifyMergeConflictResolution() fails with a plain
-        // git error, which must fail the run as retryable — never escalate it as an unresolvable conflict.
+        // No origin is seeded and the controller never pre-fetched `origin/master`: the worker's
+        // `rev-parse origin/master` in verifyMergeConflictResolution() fails with a plain git error,
+        // which must fail the run as retryable — never escalate it as an unresolvable conflict.
         $now = time();
         $clock = static function () use (&$now): int { return $now; };
         $worker = $this->worker(clock: $clock);
@@ -1816,8 +1817,9 @@ final class WorkerTest extends TestCase
         $this->transport->pullRequests['example/repo#70']['mergeable_state'] = 'dirty';
         self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
 
-        // The engine merges the base, but the worker's fetch of `origin` fails: the run must fail as a
-        // retryable git error, not escalate to awaiting_action with a misleading "unresolvable" comment.
+        // The engine merges the base, but the worker's `rev-parse origin/master` fails (the controller
+        // never pre-fetched it): the run must fail as a retryable git error, not escalate to
+        // awaiting_action with a misleading "unresolvable" comment.
         $second = $this->worker(mode: 'merge', clock: $clock)->runNext();
 
         self::assertNotNull($second);
@@ -1919,8 +1921,8 @@ final class WorkerTest extends TestCase
 
     public function testFindingFixRunUsesTheConfiguredBaseBranch(): void
     {
-        // A fixture whose base branch is `main`: the worker must read Config::$baseBranch to fetch and
-        // verify the merge, never hard-code `master`.
+        // A fixture whose base branch is `main`: the worker must read Config::$baseBranch to resolve and
+        // verify the merge against `origin/main`, never hard-code `master`.
         $this->seedOriginMain();
         $now = time();
         $clock = static function () use (&$now): int { return $now; };
@@ -1968,8 +1970,8 @@ final class WorkerTest extends TestCase
 
     public function testFindingFixRunFailsWhenTheConfiguredBaseBranchMismatches(): void
     {
-        // The fixture base branch is `main` but the worker is configured with `master`: the fetch of
-        // `origin/master` fails (origin only carries `main`), so the run fails instead of advancing.
+        // The fixture base branch is `main` but the worker is configured with `master`: `origin/master`
+        // is absent (origin only carries `main`), so the run fails instead of advancing.
         $this->seedOriginMain();
         $now = time();
         $clock = static function () use (&$now): int { return $now; };
@@ -2788,7 +2790,7 @@ final class WorkerTest extends TestCase
         return trim($result['stdout']);
     }
 
-    /** Seed a local bare `origin` for the managed repository, so the worker-side fetch has a real remote. */
+    /** Seed a local bare `origin` for the managed repository, so `origin/master` is present in the shared `.git` for verification. */
     private function seedOrigin(): void
     {
         $origin = $this->root.'/origin.git';

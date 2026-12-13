@@ -450,7 +450,9 @@ the first fetch and the ready publication cannot mark a now-conflicted PR ready.
 The conflict-resolution fix run reuses the existing fix-run slot and idempotency
 (`fix_run_requested` / `fix_run_head` / `fix_run_base_head` / `fix_run_base_generation` /
 `fix_run_evidence`), so a crash mid-merge resumes without a duplicate. In the job's worktree the run
-fetches the latest base and merges it (`git merge`, never rebase — rebasing violates the coder's
+merges the already-fetched base (the controller pre-fetched `origin/<base_ref>` over HTTPS with the
+coder token before requesting the fix run; the sanitized worker has no SSH key), using `git merge`,
+never rebase — rebasing violates the coder's
 no-rebase hygiene), discovers the conflicting files itself via a merge dry-run (`git merge
 --no-commit` / `git merge-tree`; the REST PR object carries no conflicting-files list), resolves each
 conflict by reading both the job's own change and the conflicting base change, and commits the merge

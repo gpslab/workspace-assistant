@@ -486,6 +486,10 @@ final class CiController
 
         $diagnostics = $this->mergeConflictDiagnostics($request, $head, $base, $pr);
         $baseRef = is_string($pr['base']['ref'] ?? null) && $pr['base']['ref'] !== '' ? $pr['base']['ref'] : 'master';
+        // Pre-fetch the base ref over HTTPS with the coder token before requesting the fix run, so the
+        // worker's worktree sees a fresh `origin/<base_ref>` in the shared `.git` without any SSH
+        // credential in the sanitized engine/worker environment (`IdentityFile=/dev/null`, `git@` origin).
+        $this->clients->forAction(IdentityRouter::FETCH)->fetch($repository, $baseRef, $request->worktree);
         $key = self::CONFLICT_RESOLVE_PREFIX.":{$request->jobId}:{$head}";
         // Request the fix run and record the per-head attempt in one transaction, so a crash between the
         // two writes cannot give the engine an uncounted run.
