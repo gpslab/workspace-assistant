@@ -117,18 +117,23 @@ SHELL;
         $this->git($path, ['cat-file', '-e', $baseHead.'^{commit}'], $onTick);
         $this->configureAuthor($path, $onTick);
         $commits = [];
-        $log = $this->git($path, ['log', '--format=%H%x09%an%x09%ae%x09%s', $baseHead.'..HEAD'], $onTick);
+        $log = $this->git($path, ['log', '--format=%H%x09%an%x09%ae%x09%P%x09%s', $baseHead.'..HEAD'], $onTick);
         if ($log !== '') {
             foreach (explode("\n", $log) as $line) {
-                [$hash, $name, $email, $subject] = array_pad(explode("\t", $line, 4), 4, '');
+                [$hash, $name, $email, $parents, $subject] = array_pad(explode("\t", $line, 5), 5, '');
                 if ($name !== $this->authorName || $email !== $this->authorEmail) {
                     throw new \RuntimeException("Coder commit {$hash} has an unexpected author; history will not be rewritten.");
                 }
+                // A merge commit (more than one parent) is exempt from the subject gate: the engine's
+                // ``git merge`` carries the default "Merge …" subject, and the foreign base commits the
+                // merge brought in are excluded by the base-head advancement, never by this check. The
+                // author check above and the trailer check below still apply to the merge commit itself.
+                $isMerge = str_contains($parents, ' ');
                 // Jobs created before the descriptive-subject change already carry the worker's legacy
                 // ``Coder job <jobId>`` subject on their branch, and a fix run or recovery keeps that
                 // commit in ``baseHead..HEAD``. Accept it (author still gated above) so those jobs do not
                 // fail after the upgrade; new commits always use the ``#<N>: <description>`` grammar.
-                if (!str_starts_with($subject, '#'.$issueNumber.':') && $subject !== 'Coder job '.$jobId) {
+                if (!$isMerge && !str_starts_with($subject, '#'.$issueNumber.':') && $subject !== 'Coder job '.$jobId) {
                     throw new \RuntimeException("Coder commit {$hash} has an unexpected subject; the '#{$issueNumber}:' prefix is required; history will not be rewritten.");
                 }
                 $this->assertCommitTrailers($path, $hash, $onTick);
@@ -144,15 +149,16 @@ SHELL;
     }
 
     /**
-     * Verify a merge-conflict resolution after the engine merged the base. The worker (not the engine)
-     * fetches the base ref from origin and requires the merged base to lie on that fetched lineage, so an
-     * engine-authored commit smuggled in as the merge's second parent can never skip the author/subject
-     * gate and the DiffGuard. The merge commit is found by a first-parent walk — the engine may commit a
-     * follow-up fix on top of the merge — and both the pre-merge branch head and the recorded base must
-     * remain ancestors of the merged base, so a side can never be silently dropped.
+     * Verify a base merge after the engine merged the base. The worker (not the engine) fetches the base
+     * ref from origin and requires the merged base to lie on that fetched lineage, so an engine-authored
+     * commit smuggled in as the merge's second parent can never skip the author/subject gate and the
+     * DiffGuard. The merge commit is found by a first-parent walk — the engine may commit a follow-up fix
+     * on top of the merge — and both the pre-merge branch head and the recorded base must remain
+     * ancestors of the merged base, so a side can never be silently dropped. This is the topology guard
+     * behind a merge-conflict fix run and behind any other fix run that merged the base.
      *
      * @param string $preMergeHead the branch head before the engine merged the base
-     * @param string $base         the base head the controller recorded for the conflict
+     * @param string $base         the base head the run recorded (the "did not go backwards" anchor)
      * @param string $baseRef      the base branch ref (e.g. `master`) to fetch from origin
      *
      * @return array{base_head:string, merge_commit:string} the merged base head (the new diff-scope base head) and the merge commit
@@ -197,6 +203,30 @@ SHELL;
         if ($merge === '') {
             return null;
         }
+
+        return $this->verifyMergeConflictResolution($path, $preMergeHead, $base, $baseRef, $onTick);
+    }
+
+    /**
+     * Advance the diff-scope base past a merge for any fix run whose engine merged the base into the
+     * branch: if `base..HEAD` contains a merge commit (a 2-parent merge — the engine does no octopus
+     * merges), verify it with {@see verifyMergeConflictResolution()} using the merge's first parent as the
+     * pre-merge head, the stored base head as the "did not go backwards" anchor, and the base branch ref
+     * to fetch, then return the advanced base head. When there is no merge commit the base is unchanged
+     * and `null` is returned, so a fix run that never merged pays no fetch.
+     *
+     * @param string $base    the stored base head the run started from
+     * @param string $baseRef the base branch ref (e.g. `master`) to fetch from origin
+     *
+     * @return array{base_head:string, merge_commit:string}|null
+     */
+    public function advancedMergeBase(string $path, string $base, string $baseRef, ?\Closure $onTick = null): ?array
+    {
+        $merge = $this->git($path, ['rev-list', '--first-parent', '--merges', '--max-count=1', $base.'..HEAD'], $onTick);
+        if ($merge === '') {
+            return null;
+        }
+        $preMergeHead = $this->git($path, ['rev-parse', $merge.'^1'], $onTick);
 
         return $this->verifyMergeConflictResolution($path, $preMergeHead, $base, $baseRef, $onTick);
     }

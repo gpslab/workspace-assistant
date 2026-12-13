@@ -13,6 +13,7 @@ use GpsLab\WorkspaceAssistant\Coder\Ci\CiController;
 use GpsLab\WorkspaceAssistant\Coder\Ci\Config as CiConfig;
 use GpsLab\WorkspaceAssistant\Coder\Config;
 use GpsLab\WorkspaceAssistant\Coder\ExecutionEnvironment;
+use GpsLab\WorkspaceAssistant\Coder\FixRunPrompt;
 use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
 use GpsLab\WorkspaceAssistant\Coder\Github\NamedGithubClient;
 use GpsLab\WorkspaceAssistant\Coder\Github\StaticCredentialProvider;
@@ -24,6 +25,7 @@ use GpsLab\WorkspaceAssistant\Coder\Publication\Config as PublicationConfig;
 use GpsLab\WorkspaceAssistant\Coder\Publication\DiffGuard;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 use GpsLab\WorkspaceAssistant\Coder\PublicationRequest;
+use GpsLab\WorkspaceAssistant\Coder\Review\Finding;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Coder\Worker;
 use GpsLab\WorkspaceAssistant\Coder\Worktree;
@@ -1860,6 +1862,59 @@ final class WorkerTest extends TestCase
 
         self::assertNotNull($second);
         self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, 'The resume must not fail with an unexpected author: '.($second->details['error'] ?? ''));
+    }
+
+    public function testFindingFixRunMergingBaseAdvancesBaseHeadAndPasses(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        // The base branch moves forward on a different file and is pushed, so the finding fix run can
+        // merge it (a clean two-parent merge) to reference the moved base.
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+
+        // Record the finding and request the finding fix run directly (the review controller path).
+        $sha = str_repeat('a', 40);
+        $this->store->recordFindings($id, [
+            Finding::fromGitHub(Finding::SOURCE_REVIEW, '42', 'reviewer', 'The loop condition is inverted.', 'src/loop.php', 3, $sha, $sha, $sha),
+        ]);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['review'] = ['classification' => 'accepted_findings', 'head' => $request->head, 'finding_ids' => ['review:42']];
+        $controller = $this->store->controllerLease($id, $first->workerId);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->requestFixRun(
+            $id, $first->workerId, $controller['token'], $request->head,
+            ['kind' => FixRunPrompt::KIND_FINDING, 'finding_ids' => ['review:42']],
+            $diagnostics, now: $now,
+        ));
+
+        // The fix-run engine merges the base with the default "Merge …" subject; the worker must advance
+        // the diff-scope base past the merge so the foreign base commit never fails the author gate.
+        $now += 400;
+        $second = $this->worker(mode: 'merge_default', clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
+        self::assertNotSame($first->head, $second->head, 'The fix run must produce a new merge head.');
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state'], 'The job returns to controller ownership after the fix run.');
+        self::assertSame($base, $job['diagnostics']['base_head'] ?? null, 'The stored base head advances to the merged base head.');
     }
 
     public function testFixRunAcceptsLegacyCoderJobSubjectCommit(): void

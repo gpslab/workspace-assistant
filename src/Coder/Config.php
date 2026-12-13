@@ -54,9 +54,14 @@ final readonly class Config
         public string $kimiModel = '',
         /** Ceiling on the bounded resume-retry of a diagnosed `code`/`unknown` failure (`CODER_MAX_RETRIES`). */
         public int $maxRetries = 3,
+        /** Base branch name (`CODER_BASE_BRANCH`), used to verify a fix run that merged the base; mirrors `Publication\Config::$baseBranch`. */
+        public string $baseBranch = 'master',
     ) {
         if ($runTimeout < 1 || $leaseSeconds < 1 || $checkTimeout < 1) {
             throw new \InvalidArgumentException('Coder timeouts and leases must be positive.');
+        }
+        if ($baseBranch === '') {
+            throw new \InvalidArgumentException('Coder needs a base branch name.');
         }
         if ($authorName === '' || $authorEmail === '') {
             throw new \InvalidArgumentException('CODER_GIT_USER_NAME and CODER_GIT_USER_EMAIL are required.');
@@ -117,6 +122,7 @@ final readonly class Config
             kimiHome: $kimiHome,
             kimiModel: trim((string) $env->get('KIMI_MODEL', '')),
             maxRetries: max(1, (int) $env->get('CODER_MAX_RETRIES', '3')),
+            baseBranch: (string) $env->get('CODER_BASE_BRANCH', 'master'),
         );
     }
 

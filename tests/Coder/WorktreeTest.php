@@ -414,7 +414,7 @@ final class WorktreeTest extends TestCase
         $worktrees->verifyMergeConflictResolution($path, $preMergeHead, $base, 'master');
     }
 
-    public function testMergeCommitWithDefaultSubjectFailsReconciliation(): void
+    public function testMergeCommitWithDefaultSubjectPassesReconciliation(): void
     {
         $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
         $prepared = $worktrees->prepare(54, 541);
@@ -426,15 +426,56 @@ final class WorktreeTest extends TestCase
         $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
         $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
 
-        // A merge committed with the default "Merge …" subject (no `#<N>:` prefix) must fail the
-        // subject gate, even though the topology guard would pass it.
+        // A coder-authored merge committed with the default "Merge …" subject (no `#<N>:` prefix) is
+        // exempt from the subject gate: only the coder's own commit and the merge commit are in the range.
         $this->git($path, ['merge', '--no-edit', $base]);
 
+        $reconciled = $worktrees->reconcile($path, $prepared['branch'], $base, 541, 54);
+        self::assertCount(2, $reconciled['commits'], 'The coder commit and the coder-authored merge pass the gate.');
+    }
+
+    public function testForeignAuthorMergeCommitFailsReconciliation(): void
+    {
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(57, 571);
+        $path = $prepared['path'];
+        file_put_contents($path.'/coder.txt', "coder\n");
+        $worktrees->commit($path, '#571: implement');
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+
+        // A merge commit authored by a foreign identity still fails the author check: the subject skip
+        // applies only to the subject gate, never to the author or trailer gate.
+        $this->git($path, ['-c', 'user.name=Foreign Author', '-c', 'user.email=foreign@example.test', 'merge', '--no-edit', $base]);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('unexpected author');
+        $worktrees->reconcile($path, $prepared['branch'], $base, 571, 57);
+    }
+
+    public function testMergeCommitMissingConfiguredTrailerFailsReconciliation(): void
+    {
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test', self::TRAILERS);
+        $prepared = $worktrees->prepare(58, 581);
+        $path = $prepared['path'];
+        file_put_contents($path.'/coder.txt', "coder\n");
+        $worktrees->commit($path, '#581: implement');
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+
+        // A merge committed with the trailer hook neutralized carries no trailers and must be refused:
+        // the trailer check still applies to merge commits.
+        $this->git($path, ['-c', 'core.hooksPath=/dev/null', 'merge', '--no-edit', $base]);
+
         try {
-            $worktrees->reconcile($path, $prepared['branch'], $base, 541, 54);
-            self::fail('A merge commit with the default subject must fail the subject gate.');
+            $worktrees->reconcile($path, $prepared['branch'], $base, 581, 58);
+            self::fail('A merge commit missing a configured co-author must be refused.');
         } catch (\RuntimeException $e) {
-            self::assertStringContainsString('unexpected subject', $e->getMessage());
+            self::assertStringContainsString('missing the configured Co-authored-by trailer', $e->getMessage());
         }
     }
 
@@ -524,6 +565,71 @@ final class WorktreeTest extends TestCase
         // reconcile() gates the fix commit too: base..HEAD holds the coder commit, the merge and the fix.
         $reconciled = $worktrees->reconcile($path, $prepared['branch'], $result['base_head'], 561, 56);
         self::assertCount(3, $reconciled['commits']);
+    }
+
+    public function testAdvancedMergeBaseReturnsNullWithoutAMergeCommit(): void
+    {
+        $this->seedOrigin();
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(59, 590);
+        $path = $prepared['path'];
+        file_put_contents($path.'/coder.txt', "coder\n");
+        $worktrees->commit($path, '#590: implement');
+
+        self::assertNull(
+            $worktrees->advancedMergeBase($path, $prepared['base_head'], 'master'),
+            'A fix run that never merged keeps the stored base head.',
+        );
+    }
+
+    public function testAdvancedMergeBaseReturnsTheMergedBaseHead(): void
+    {
+        $this->seedOrigin();
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(60, 600);
+        $path = $prepared['path'];
+        file_put_contents($path.'/coder.txt', "coder\n");
+        $worktrees->commit($path, '#600: implement');
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->git($path, ['merge', '--no-edit', $base]);
+
+        $result = $worktrees->advancedMergeBase($path, $prepared['base_head'], 'master');
+
+        self::assertNotNull($result, 'The merge commit must be detected and verified.');
+        self::assertSame($base, $result['base_head'], 'The merged base head becomes the new diff-scope base.');
+        self::assertSame($this->git($path, ['rev-parse', 'HEAD']), $result['merge_commit']);
+    }
+
+    public function testAdvancedMergeBaseRejectsAForeignSecondParent(): void
+    {
+        $this->seedOrigin();
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(61, 610);
+        $path = $prepared['path'];
+        file_put_contents($path.'/coder.txt', "coder\n");
+        $worktrees->commit($path, '#610: implement');
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+
+        // A smuggled second parent (not on the fetched base lineage) must be rejected, never treated as
+        // the new diff-scope base head.
+        $this->git($path, ['checkout', '-q', '-b', 'evil', $base]);
+        file_put_contents($path.'/evil.txt', "evil\n");
+        $this->git($path, ['add', '-A']);
+        $this->git($path, ['commit', '-q', '-m', 'Smuggled commit']);
+        $this->git($path, ['checkout', '-q', $prepared['branch']]);
+        $this->git($path, ['merge', '-m', '#610: merge smuggled', 'evil']);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('dropped the fetched base');
+        $worktrees->advancedMergeBase($path, $prepared['base_head'], 'master');
     }
 
     public function testTrailerWithShellMetacharactersLandsVerbatimAndIsNotExecuted(): void

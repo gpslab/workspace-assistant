@@ -91,6 +91,7 @@ final class FixRunPromptTest extends TestCase
         self::assertStringContainsString('git merge --no-commit', $prompt);
         self::assertStringContainsString('#7: resolve merge conflict with master', $prompt);
         self::assertStringContainsString('ancestors of the merge commit', $prompt);
+        self::assertStringContainsString('merge commit is exempt from the commit-subject gate', $prompt);
         self::assertStringContainsString(self::SHA, $prompt);
     }
 
