@@ -677,7 +677,20 @@ classes:
   self-heal is fail-closed: terminal plus a Telegram request.
 - `code`/`unknown` → a single-shot LLM diagnosis (`Coder\FailureDiagnosis`) over the persisted
   `last_error` + `diagnostics`, producing a one-line reason, a `retryable`/`not_retryable` verdict and
-  a fix hint, then a bounded resume-retry (`Coder\FailureRetry`). A `not_retryable` verdict stops
+  a fix hint, then a bounded resume-retry (`Coder\FailureRetry`). The prompt pins the verdict
+  semantics (`retryable` = a concrete code change can fix it; `not_retryable` = no code change can
+  fix it) and the rule "if you name a concrete code change in `Fix`, the verdict must be
+  `retryable`". `FailureDiagnosis::parse()` enforces that rule as a deterministic safety net: a
+  `not_retryable` verdict whose `Fix` is non-empty and not a refusal is re-classified to `retryable`,
+  and the raw LLM verdict is preserved in `Diagnosis::$originalVerdict` (persisted into
+  `diagnostics.failure.diagnosis.original_verdict`) so the repaired contradiction stays visible. A
+  refusal is a `Fix` that equals — or starts with — a "no code change" token (`none`, `n/a`, `not
+  applicable`, `not needed`, `not possible`, `no code change`, `no change`, `no fix`) or a human/upstream
+  handoff (`escalate`, `ask`, `wait`, `rotate`), after stripping surrounding backticks/quotes and
+  trailing punctuation; `-` and `—` match exactly. Re-classification is therefore reserved for a named
+  *code* change: a `Fix` like "escalate to the author" stays `not_retryable` (stop and ask the human),
+  where the retry engine cannot act. A
+  `not_retryable` verdict stops
   immediately with a Telegram request; a `retryable` verdict compares the attempt's normalized,
   deterministic signature (`Coder\FailureSignature` — the failing check name + exit code, e.g.
   `composer stan exit 1`, or the failure class plus the first line of the error text, never the

@@ -650,6 +650,44 @@ final class WorkerTest extends TestCase
         self::assertStringContainsString('cannot be fixed', $notifications[0]['text']);
     }
 
+    public function testNotRetryableVerdictWithAConcreteFixIsRetriedAndPreservesTheOriginalVerdict(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = fn (string $worktree): AgentRunner => new RecordingDiagnosisRunner(
+            $this->logDir,
+            new RunAnswer(false, "Reason: type mismatch\nVerdict: not_retryable\nFix: correct the parameter and return type declarations\n", null),
+        );
+
+        $result = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::RETRIED, $result->status, (string) ($result->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::QUEUED, $job['state'], 'A named code change is retried, not a terminal not_retryable stop.');
+        $persisted = $job['diagnostics']['failure']['diagnosis'] ?? null;
+        self::assertIsArray($persisted);
+        self::assertSame('retryable', $persisted['verdict'] ?? null, 'The re-classified verdict is persisted.');
+        self::assertSame('not_retryable', $persisted['original_verdict'] ?? null, 'The raw LLM verdict is preserved.');
+        self::assertSame([], $this->store->unsentNotifications(), 'A retry never notifies.');
+    }
+
+    public function testRetryableVerdictPersistsANullOriginalVerdict(): void
+    {
+        $id = $this->enqueue();
+
+        $result = $this->worker(mode: 'code', diagnosis: $this->retryableDiagnosis())->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::RETRIED, $result->status, (string) ($result->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        $persisted = $job['diagnostics']['failure']['diagnosis'] ?? null;
+        self::assertIsArray($persisted);
+        self::assertSame('retryable', $persisted['verdict'] ?? null);
+        self::assertNull($persisted['original_verdict'] ?? null, 'A plain retryable verdict carries no original verdict.');
+    }
+
     public function testRetryContinuesTheSameSessionAndWorktreeWithoutTranscriptReplay(): void
     {
         $id = $this->enqueue();

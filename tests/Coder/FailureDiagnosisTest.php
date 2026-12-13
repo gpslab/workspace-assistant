@@ -74,4 +74,66 @@ final class FailureDiagnosisTest extends TestCase
     {
         self::assertNull(FailureDiagnosis::parse("Reason: something\nVerdict: maybe\nFix: none\n"));
     }
+
+    public function testPromptStatesTheConcreteCodeChangeRule(): void
+    {
+        $prompt = FailureDiagnosis::prompt('composer stan (exit 1)', ['phase' => 'engine']);
+
+        self::assertStringContainsString('a concrete code change', $prompt);
+        self::assertStringContainsString('If you name a concrete code change in `Fix`, the verdict must be `retryable`.', $prompt);
+        self::assertStringContainsString('`Verdict: not_retryable` means no code change can fix it', $prompt);
+    }
+
+    public function testParseReclassifiesNotRetryableWithAConcreteFixToRetryable(): void
+    {
+        $diagnosis = FailureDiagnosis::parse("Reason: type mismatch\nVerdict: not_retryable\nFix: correct the parameter and return type declarations\n");
+
+        self::assertNotNull($diagnosis);
+        self::assertSame(Diagnosis::RETRYABLE, $diagnosis->verdict, 'A named code change is a fix, so the verdict is retryable.');
+        self::assertSame(Diagnosis::NOT_RETRYABLE, $diagnosis->originalVerdict, 'The raw verdict is preserved for observability.');
+    }
+
+    public function testParseKeepsNotRetryableWithARefusalPlaceholderFix(): void
+    {
+        $refusals = [
+            'none', 'n/a', 'not applicable', 'not needed', 'not possible', '-', '—',
+            'None.', '`none`', 'N/A.', 'None needed', 'No code change', 'No fix', 'No change needed',
+            'none — needs a human decision', 'not applicable here', 'escalate to the author',
+        ];
+
+        foreach ($refusals as $fix) {
+            $diagnosis = FailureDiagnosis::parse("Reason: needs a human decision\nVerdict: not_retryable\nFix: {$fix}\n");
+
+            self::assertNotNull($diagnosis);
+            self::assertSame(Diagnosis::NOT_RETRYABLE, $diagnosis->verdict, "Fix: {$fix} must stay not_retryable.");
+            self::assertNull($diagnosis->originalVerdict, "Fix: {$fix} must not set an original verdict.");
+        }
+    }
+
+    public function testParseKeepsNotRetryableWithAnEmptyFix(): void
+    {
+        $diagnosis = FailureDiagnosis::parse("Reason: needs a human decision\nVerdict: not_retryable\nFix: \n");
+
+        self::assertNotNull($diagnosis);
+        self::assertSame(Diagnosis::NOT_RETRYABLE, $diagnosis->verdict);
+        self::assertNull($diagnosis->originalVerdict);
+    }
+
+    public function testParseKeepsNotRetryableWithAMissingFixLine(): void
+    {
+        $diagnosis = FailureDiagnosis::parse("Reason: needs a human decision\nVerdict: not_retryable\n");
+
+        self::assertNotNull($diagnosis);
+        self::assertSame(Diagnosis::NOT_RETRYABLE, $diagnosis->verdict);
+        self::assertNull($diagnosis->originalVerdict);
+    }
+
+    public function testParseLeavesNoOriginalVerdictForARetryableVerdict(): void
+    {
+        $diagnosis = FailureDiagnosis::parse("Reason: a missing import\nVerdict: retryable\nFix: add the import\n");
+
+        self::assertNotNull($diagnosis);
+        self::assertSame(Diagnosis::RETRYABLE, $diagnosis->verdict);
+        self::assertNull($diagnosis->originalVerdict);
+    }
 }

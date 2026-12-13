@@ -567,6 +567,7 @@ final class Worker
 
         $diagnostics['failure']['diagnosis'] = [
             'reason' => $parsed->reason, 'verdict' => $parsed->verdict, 'fix' => $parsed->fixHint,
+            'original_verdict' => $parsed->originalVerdict,
         ];
 
         // A not_retryable verdict stops immediately and says why; no retry is attempted.
