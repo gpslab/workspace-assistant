@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace GpsLab\WorkspaceAssistant;
 
 use GpsLab\WorkspaceAssistant\Coder\GitMetadataGuard;
+use GpsLab\WorkspaceAssistant\Coder\OpenroninLabelGuard;
 use GpsLab\WorkspaceAssistant\Kimi\KimiHook;
 
 /*
@@ -195,10 +196,14 @@ try {
     }
 
     // The guards run first, on every shell call: a guard deny is final and no PM gate skip is recorded
-    // for it. The secret guard runs, then the coder's `.git` ownership/permission guard.
+    // for it. The secret guard runs, then the coder's `.git` ownership/permission guard, then the
+    // coder's `openronin:` label guard.
     $guardReason = SecretGuard::decide($command, SecretScanner::shared());
     if ($guardReason === null) {
         $guardReason = GitMetadataGuard::decide($command);
+    }
+    if ($guardReason === null) {
+        $guardReason = OpenroninLabelGuard::decide($command);
     }
     if ($guardReason !== null) {
         $deny($guardReason);

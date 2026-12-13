@@ -175,6 +175,29 @@ final class KimiHookTest extends TestCase
         self::assertSame('pass', $this->records()[0]['outcome']);
     }
 
+    public function testAnOpenroninLabelWriteIsDenied(): void
+    {
+        $result = $this->runShim(
+            ['tool_name' => 'Bash', 'tool_call_id' => 'tool_bash', 'tool_input' => ['command' => 'gh issue edit 5 --add-label openronin:do-it']],
+            ['KIMI_CODE_HOME' => $this->home],
+        );
+
+        self::assertSame(2, $result['code']);
+        self::assertStringContainsString('openronin:', $result['stderr']);
+        self::assertSame('deny', $this->records()[0]['outcome']);
+    }
+
+    public function testAnOpenroninLabelReadIsNotDenied(): void
+    {
+        $result = $this->runShim(
+            ['tool_name' => 'Bash', 'tool_call_id' => 'tool_bash', 'tool_input' => ['command' => 'gh issue list --label openronin:do-it']],
+            ['KIMI_CODE_HOME' => $this->home],
+        );
+
+        self::assertSame(0, $result['code'], $result['stderr']);
+        self::assertSame('pass', $this->records()[0]['outcome']);
+    }
+
     public function testAnIssueCreatingCommandInAnUngatedRunPasses(): void
     {
         // No KIND_ENV: the run is not gated, so `gh issue create` is not a gated command and passes.
