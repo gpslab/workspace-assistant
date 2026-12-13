@@ -582,6 +582,26 @@ final class WorktreeTest extends TestCase
         );
     }
 
+    public function testAdvancedMergeBaseReturnsNullWhenTheBranchRefIsMissing(): void
+    {
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+
+        self::assertNull(
+            $worktrees->advancedMergeBase('coder/job-999999', $this->baseHead, $this->baseHead, 'master'),
+            'A missing branch ref must fall back to the stored base head, not throw a git fatal.',
+        );
+    }
+
+    public function testAdvancedMergeConflictBaseReturnsNullWhenTheBranchRefIsMissing(): void
+    {
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+
+        self::assertNull(
+            $worktrees->advancedMergeConflictBase('coder/job-999999', $this->baseHead, $this->baseHead, 'master'),
+            'A missing branch ref must fall back to the stored base head, not throw a git fatal.',
+        );
+    }
+
     public function testAdvancedMergeBaseReturnsTheMergedBaseHead(): void
     {
         $this->seedOrigin();

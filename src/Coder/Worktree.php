@@ -204,6 +204,11 @@ SHELL;
     public function advancedMergeConflictBase(string $branch, string $preMergeHead, string $base, string $baseRef, ?\Closure $onTick = null): ?array
     {
         $head = 'refs/heads/'.$branch;
+        // A missing branch ref (a manual `git branch -D`, or a re-cloned repository) means there is
+        // nothing to resume: fall back to the stored base head instead of a raw git fatal from the walk.
+        if (Process::run(['git', 'show-ref', '--verify', '--quiet', $head], $this->repository, 30, $this->environment, $onTick)['exit'] !== 0) {
+            return null;
+        }
         $merge = $this->git($this->repository, ['rev-list', '--first-parent', '--merges', '--max-count=1', $preMergeHead.'..'.$head], $onTick);
         if ($merge === '') {
             return null;
@@ -231,6 +236,11 @@ SHELL;
     public function advancedMergeBase(string $branch, string $preMergeHead, string $base, string $baseRef, ?\Closure $onTick = null): ?array
     {
         $head = 'refs/heads/'.$branch;
+        // A missing branch ref (a manual `git branch -D`, or a re-cloned repository) means there is
+        // nothing to resume: fall back to the stored base head instead of a raw git fatal from the walk.
+        if (Process::run(['git', 'show-ref', '--verify', '--quiet', $head], $this->repository, 30, $this->environment, $onTick)['exit'] !== 0) {
+            return null;
+        }
         $merge = $this->git($this->repository, ['rev-list', '--first-parent', '--merges', '--max-count=1', $base.'..'.$head], $onTick);
         if ($merge === '') {
             return null;

@@ -1964,6 +1964,63 @@ final class WorkerTest extends TestCase
         self::assertSame($base, $job['diagnostics']['base_head'] ?? null, 'The stored base head advances to the merged base head.');
     }
 
+    public function testFindingFixRunResumesAfterTheWorktreeWasCleanedUp(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        // The base branch moves forward and is pushed, so the finding fix run can merge it.
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+
+        // Record the finding and request the finding fix run directly (the review controller path).
+        $sha = str_repeat('a', 40);
+        $this->store->recordFindings($id, [
+            Finding::fromGitHub(Finding::SOURCE_REVIEW, '42', 'reviewer', 'The loop condition is inverted.', 'src/loop.php', 3, $sha, $sha, $sha),
+        ]);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['review'] = ['classification' => 'accepted_findings', 'head' => $request->head, 'finding_ids' => ['review:42']];
+        $controller = $this->store->controllerLease($id, $first->workerId);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->requestFixRun(
+            $id, $first->workerId, $controller['token'], $request->head,
+            ['kind' => FixRunPrompt::KIND_FINDING, 'finding_ids' => ['review:42']],
+            $diagnostics, now: $now,
+        ));
+
+        // Simulate the engine merging the base (default "Merge …" subject) and then a crash whose
+        // cleanup removed the worktree directory; the branch ref survives in the shared `.git`.
+        $path = $this->worktreeDir.'/job-'.$id;
+        $this->git($path, ['merge', '--no-edit', 'master']);
+        $this->remove($path);
+
+        // A fresh worker resumes over the shared `.git`'s branch ref, not the (now absent) worktree
+        // directory. It must detect the already-committed merge and advance the base head, never
+        // re-reconcile the foreign base commits as an unexpected author.
+        $now += 400;
+        $second = $this->worker(clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, 'The resume must not fail with an unexpected author: '.($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame($base, $job['diagnostics']['base_head'] ?? null, 'The stored base head advances to the merged base head even after cleanup.');
+    }
+
     public function testFindingFixRunMergingAMovedBaseAfterTheControllerPreFetch(): void
     {
         $this->seedOrigin();
