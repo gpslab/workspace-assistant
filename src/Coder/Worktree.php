@@ -210,23 +210,24 @@ SHELL;
     /**
      * Advance the diff-scope base past a merge for any fix run whose engine merged the base into the
      * branch: if `base..HEAD` contains a merge commit (a 2-parent merge — the engine does no octopus
-     * merges), verify it with {@see verifyMergeConflictResolution()} using the merge's first parent as the
-     * pre-merge head, the stored base head as the "did not go backwards" anchor, and the base branch ref
-     * to fetch, then return the advanced base head. When there is no merge commit the base is unchanged
-     * and `null` is returned, so a fix run that never merged pays no fetch.
+     * merges), verify it with {@see verifyMergeConflictResolution()} using the head the fix run started
+     * from as the pre-merge head (so the coder's own side is verified to have survived the merge, not
+     * dropped by a reset), the stored base head as the "did not go backwards" anchor, and the base branch
+     * ref to fetch, then return the advanced base head. When there is no merge commit the base is
+     * unchanged and `null` is returned, so a fix run that never merged pays no fetch.
      *
-     * @param string $base    the stored base head the run started from
-     * @param string $baseRef the base branch ref (e.g. `master`) to fetch from origin
+     * @param string $preMergeHead the head the fix run started from (the coder's side must survive the merge)
+     * @param string $base         the stored base head the run started from
+     * @param string $baseRef      the base branch ref (e.g. `master`) to fetch from origin
      *
      * @return array{base_head:string, merge_commit:string}|null
      */
-    public function advancedMergeBase(string $path, string $base, string $baseRef, ?\Closure $onTick = null): ?array
+    public function advancedMergeBase(string $path, string $preMergeHead, string $base, string $baseRef, ?\Closure $onTick = null): ?array
     {
         $merge = $this->git($path, ['rev-list', '--first-parent', '--merges', '--max-count=1', $base.'..HEAD'], $onTick);
         if ($merge === '') {
             return null;
         }
-        $preMergeHead = $this->git($path, ['rev-parse', $merge.'^1'], $onTick);
 
         return $this->verifyMergeConflictResolution($path, $preMergeHead, $base, $baseRef, $onTick);
     }

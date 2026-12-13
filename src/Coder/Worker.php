@@ -318,10 +318,15 @@ final class Worker
                 } elseif ($isFixRun) {
                     // A finding/CI fix run may merge the base to reference a tool or resolve a conflict;
                     // the merge is optional, so a run that never merged keeps the stored base head. The
-                    // base ref is the configured base branch, the pre-merge head is the merge's first
-                    // parent (computed), and the stored base head is the "did not go backwards" anchor. A
-                    // foreign merge (whose second parent is not on the fetched base lineage) is rejected.
-                    $merge = $this->worktrees->advancedMergeBase($path, $prepared['base_head'], $this->config->baseBranch, $tick);
+                    // base ref is the configured base branch, the pre-merge head is the head the fix run
+                    // started from (the coder's side must survive the merge), and the stored base head is
+                    // the "did not go backwards" anchor. A foreign merge (whose second parent is not on
+                    // the fetched base lineage) is rejected.
+                    $preMergeHead = $job['fix_run_head'] ?? null;
+                    if (!is_string($preMergeHead) || $preMergeHead === '') {
+                        throw new \RuntimeException('A fix run requires its starting head to verify a base merge.');
+                    }
+                    $merge = $this->worktrees->advancedMergeBase($path, $preMergeHead, $prepared['base_head'], $this->config->baseBranch, $tick);
                     if ($merge !== null) {
                         $prepared['base_head'] = $merge['base_head'];
                         $diagnostics['base_head'] = $merge['base_head'];
@@ -942,12 +947,17 @@ final class Worker
             return $storedBaseHead;
         }
         // A finding/CI fix run may merge the base: detect a merge the engine already committed and advance
-        // past it, using the configured base branch and the stored base head as the "did not go backwards"
-        // anchor. The merge is optional, so a fresh run with no merge keeps the stored base head.
+        // past it, using the configured base branch, the fix-run head as the pre-merge head (the coder's
+        // side must survive the merge) and the stored base head as the "did not go backwards" anchor. The
+        // merge is optional, so a fresh run with no merge keeps the stored base head.
         if (!($job['fix_run_requested'] ?? false) || $storedBaseHead === null || $storedBaseHead === '' || !is_dir($path)) {
             return $storedBaseHead;
         }
-        $advanced = $this->worktrees->advancedMergeBase($path, $storedBaseHead, $this->config->baseBranch, $onTick);
+        $preMergeHead = $job['fix_run_head'] ?? null;
+        if (!is_string($preMergeHead) || $preMergeHead === '') {
+            return $storedBaseHead;
+        }
+        $advanced = $this->worktrees->advancedMergeBase($path, $preMergeHead, $storedBaseHead, $this->config->baseBranch, $onTick);
 
         return $advanced['base_head'] ?? $storedBaseHead;
     }

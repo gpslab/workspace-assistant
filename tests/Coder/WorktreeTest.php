@@ -574,10 +574,10 @@ final class WorktreeTest extends TestCase
         $prepared = $worktrees->prepare(59, 590);
         $path = $prepared['path'];
         file_put_contents($path.'/coder.txt', "coder\n");
-        $worktrees->commit($path, '#590: implement');
+        $coderHead = $worktrees->commit($path, '#590: implement')['head'];
 
         self::assertNull(
-            $worktrees->advancedMergeBase($path, $prepared['base_head'], 'master'),
+            $worktrees->advancedMergeBase($path, $coderHead, $prepared['base_head'], 'master'),
             'A fix run that never merged keeps the stored base head.',
         );
     }
@@ -589,7 +589,7 @@ final class WorktreeTest extends TestCase
         $prepared = $worktrees->prepare(60, 600);
         $path = $prepared['path'];
         file_put_contents($path.'/coder.txt', "coder\n");
-        $worktrees->commit($path, '#600: implement');
+        $coderHead = $worktrees->commit($path, '#600: implement')['head'];
         file_put_contents($this->repository.'/base.txt', "base\n");
         $this->git($this->repository, ['add', '-A']);
         $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
@@ -597,7 +597,7 @@ final class WorktreeTest extends TestCase
         $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
         $this->git($path, ['merge', '--no-edit', $base]);
 
-        $result = $worktrees->advancedMergeBase($path, $prepared['base_head'], 'master');
+        $result = $worktrees->advancedMergeBase($path, $coderHead, $prepared['base_head'], 'master');
 
         self::assertNotNull($result, 'The merge commit must be detected and verified.');
         self::assertSame($base, $result['base_head'], 'The merged base head becomes the new diff-scope base.');
@@ -611,7 +611,7 @@ final class WorktreeTest extends TestCase
         $prepared = $worktrees->prepare(61, 610);
         $path = $prepared['path'];
         file_put_contents($path.'/coder.txt', "coder\n");
-        $worktrees->commit($path, '#610: implement');
+        $coderHead = $worktrees->commit($path, '#610: implement')['head'];
         file_put_contents($this->repository.'/base.txt', "base\n");
         $this->git($this->repository, ['add', '-A']);
         $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
@@ -629,7 +629,39 @@ final class WorktreeTest extends TestCase
 
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('dropped the fetched base');
-        $worktrees->advancedMergeBase($path, $prepared['base_head'], 'master');
+        $worktrees->advancedMergeBase($path, $coderHead, $prepared['base_head'], 'master');
+    }
+
+    public function testAdvancedMergeBaseRejectsADroppedCoderSide(): void
+    {
+        $this->seedOrigin();
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(62, 620);
+        $path = $prepared['path'];
+        file_put_contents($path.'/coder.txt', "coder\n");
+        $coderHead = $worktrees->commit($path, '#620: implement')['head'];
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+
+        // The engine reset the branch to the base (dropping the coder's own commit), committed a
+        // replacement, then merged a newer base: the fix-run head is no longer an ancestor of the merge,
+        // so the coder's side was dropped and must be rejected.
+        $this->git($path, ['reset', '--hard', $base]);
+        file_put_contents($path.'/replacement.txt', "replacement\n");
+        $this->git($path, ['add', '-A']);
+        $this->git($path, ['commit', '-q', '-m', 'Replacement commit']);
+        file_put_contents($this->repository.'/base2.txt', "base2\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Another base move']);
+        $this->pushOriginMaster();
+        $this->git($path, ['merge', '--no-edit', 'origin/master']);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('dropped the pre-merge head');
+        $worktrees->advancedMergeBase($path, $coderHead, $prepared['base_head'], 'master');
     }
 
     public function testTrailerWithShellMetacharactersLandsVerbatimAndIsNotExecuted(): void

@@ -453,9 +453,10 @@ to any fix run whose engine merged the base (a finding or CI fix run that merges
 reference a tool or resolve a conflict): the merge is found by a first-parent walk over `base_head..HEAD`,
 its second parent is verified against the fetched base lineage (`CODER_BASE_BRANCH`, default `master`),
 and the stored base head must remain an ancestor of it (the merge did not go backwards). A deterministic
-topology guard runs after the merge: both the pre-merge head and the merged base must remain ancestors of
-the merge commit (`git merge-base --is-ancestor`), so a side can never be silently dropped; semantic
-preservation is then verified by the full test suite.
+topology guard runs after the merge: the head the fix run started from (`fix_run_head`) and the merged
+base must both remain ancestors of the merge commit (`git merge-base --is-ancestor`), so neither the
+coder's side nor the base side can be silently dropped (for a merge-conflict fix run the same role is
+played by the recorded conflicted head); semantic preservation is then verified by the full test suite.
 The attempt is counted per job (each attempt produces a new head) through a durable publication row and
 bounded by `CODER_CI_CONFLICT_RESOLVE_ATTEMPTS` (default 3); after the ceiling — or when the topology
 guard fails, or the full suite stays red after a resolution — the job falls back to `awaiting_action`

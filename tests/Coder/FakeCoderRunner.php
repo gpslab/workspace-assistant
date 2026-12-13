@@ -74,6 +74,10 @@ final class FakeCoderRunner implements AgentRunner
             // Simulate the engine merging the base with the default "Merge …" subject (no `#<N>:` prefix)
             // — the merge-commit subject-gate exemption every fix run must honour.
             $this->git(['merge', '--no-edit', 'master']);
+        } elseif ($this->mode === 'merge_default_main') {
+            // The same as `merge_default`, but against a fixture whose base branch is `main`, so the
+            // worker must read `Config::$baseBranch` (never hard-code `master`) to fetch and verify it.
+            $this->git(['merge', '--no-edit', 'main']);
         } elseif ($this->mode === 'rebase') {
             // Simulate the engine rebasing instead of merging: HEAD becomes a linear commit with no second
             // parent, so the worker's topology guard must escalate the resolution to unresolvable.
