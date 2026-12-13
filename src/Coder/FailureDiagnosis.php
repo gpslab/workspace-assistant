@@ -11,9 +11,30 @@ namespace GpsLab\WorkspaceAssistant\Coder;
  * diagnostics; `parse()` turns the engine's one-shot answer into a {@see Diagnosis}. The engine call
  * itself is the caller's responsibility: the Worker runs it through the shared supervisor so a limit
  * hit during the diagnosis is re-classified and handled by the rule layer, never as a `code` retry.
+ *
+ * `parse()` enforces the verdict/fix consistency the prompt asks for: a `not_retryable` verdict with a
+ * non-empty `Fix` that is not a refusal placeholder is contradictory (a named code change is a fix by
+ * definition), so it is re-classified to `retryable` and the raw verdict is preserved in
+ * {@see Diagnosis::$originalVerdict}. The check is deterministic and fails closed toward retry.
  */
 final class FailureDiagnosis
 {
+    /**
+     * The `Fix` values that mean "no code change applies", so a `not_retryable` verdict with one of
+     * them is not re-classified. Compared trimmed and case-insensitively.
+     *
+     * @var list<string>
+     */
+    private const array REFUSAL_PLACEHOLDERS = [
+        'none',
+        'n/a',
+        'not applicable',
+        'not needed',
+        'not possible',
+        '-',
+        '—',
+    ];
+
     /** @param array<string, mixed> $diagnostics */
     public static function prompt(string $lastError, array $diagnostics): string
     {
@@ -23,7 +44,11 @@ final class FailureDiagnosis
             ."Reason: <one line, the root cause>\n"
             ."Verdict: retryable\n"
             ."Fix: <one line, what to change to fix it>\n\n"
-            ."Use exactly `Verdict: retryable` or `Verdict: not_retryable` on the second line.\n\n"
+            ."Use exactly `Verdict: retryable` or `Verdict: not_retryable` on the second line.\n"
+            ."`Verdict: retryable` means a concrete code change can fix the failure.\n"
+            ."`Verdict: not_retryable` means no code change can fix it (a human/design decision, an upstream issue, or an environmental problem).\n"
+            ."`Fix` is a concrete code change, or `none` when no code change applies.\n"
+            ."If you name a concrete code change in `Fix`, the verdict must be `retryable`.\n\n"
             ."Failure error:\n{$lastError}\n\n"
             ."Run diagnostics (JSON):\n{$json}\n";
     }
@@ -60,7 +85,17 @@ final class FailureDiagnosis
             return null;
         }
 
-        return new Diagnosis($reason, $normalized, (string) $fix);
+        // A `not_retryable` verdict that names a concrete code change is contradictory: the named
+        // change is a fix, so the verdict must be `retryable`. Re-classify, preserving the raw
+        // verdict, but only when the fix is non-empty and not an explicit "no code change" refusal.
+        $originalVerdict = null;
+        $fixHint = (string) $fix;
+        if ($normalized === Diagnosis::NOT_RETRYABLE && trim($fixHint) !== '' && !self::isRefusalPlaceholder($fixHint)) {
+            $originalVerdict = Diagnosis::NOT_RETRYABLE;
+            $normalized = Diagnosis::RETRYABLE;
+        }
+
+        return new Diagnosis($reason, $normalized, $fixHint, $originalVerdict);
     }
 
     private static function line(string $answer, string $key): ?string
@@ -83,5 +118,10 @@ final class FailureDiagnosis
             'retryable' => Diagnosis::RETRYABLE,
             default => null,
         };
+    }
+
+    private static function isRefusalPlaceholder(string $fix): bool
+    {
+        return in_array(mb_strtolower(trim($fix), 'UTF-8'), self::REFUSAL_PLACEHOLDERS, true);
     }
 }
