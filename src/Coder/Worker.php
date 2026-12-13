@@ -103,11 +103,21 @@ final class Worker
         $refusal = $this->admission?->admit();
         if ($refusal !== null) {
             Log::line('warning: coder job admission refused: '.$refusal);
+            // Record the refusal on the worker slot so the read-only status report distinguishes a
+            // healthy idle worker from one refused by the resource budget.
+            $this->store->recordWorkerRefusal($this->workerId, $refusal, ($this->clock)());
 
             return null;
         }
+        $this->store->clearWorkerRefusal($this->workerId, ($this->clock)());
         $lease = $this->store->assignFixRun($this->workerId, $this->config->leaseSeconds, now: ($this->clock)())
-            ?? $this->store->assign($this->workerId, $this->config->leaseSeconds, now: ($this->clock)());
+            ?? $this->store->assign(
+                $this->workerId,
+                $this->config->leaseSeconds,
+                now: ($this->clock)(),
+                globalLimit: $this->config->maxConcurrentJobs,
+                repositoryLimit: $this->config->maxConcurrentJobsPerRepository,
+            );
         if ($lease === null) {
             return null;
         }
