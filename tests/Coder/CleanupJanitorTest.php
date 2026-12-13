@@ -234,35 +234,46 @@ final class CleanupJanitorTest extends TestCase
         self::assertFileExists($victim, 'A sibling directory matching the glob must not be touched.');
     }
 
-    public function testJanitorRefusesANonDeterministicWorktreePath(): void
+    public function testJanitorCompletesCleanupWhenTheStoredPathIsNonCanonical(): void
     {
-        $workerId = $this->store->registerWorker(null, 100);
-        $id = $this->store->enqueue('acme/repo', 'fixture', diagnostics: ['prompt' => 'x'], now: 100);
-        $lease = $this->store->assign($workerId, 300, 100);
-        self::assertNotNull($lease);
-        self::assertTrue($this->store->fail($id, $workerId, $lease['lease_token'], 'boom', [], 101));
-        self::assertTrue($this->store->scheduleCleanup($id, $this->root.'/elsewhere', 102));
+        $id = $this->terminalJobWithCleanupPath('failed', $this->root.'/elsewhere');
+        self::assertDirectoryExists($this->worktreeRoot.'/job-'.$id);
 
         $janitor = new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot);
-        self::assertSame([], $janitor->run(), 'A non-deterministic path is skipped, not fatal.');
-        self::assertNull($this->store->job($id)['cleanup_completed_at'] ?? null, 'The rejected row stays pending for a later retry.');
+        self::assertSame([$id], $janitor->run(), 'A non-canonical stored path is still completed via the canonical worktree.');
+        self::assertDirectoryDoesNotExist($this->worktreeRoot.'/job-'.$id, 'The canonical worktree must be removed.');
+        self::assertNotNull($this->store->job($id)['cleanup_completed_at'] ?? null, 'The cleanup must be recorded.');
     }
 
-    public function testBadRowDoesNotBlockLaterCleanups(): void
+    public function testJanitorNeverDeletesTheNonCanonicalStoredPath(): void
     {
-        $workerId = $this->store->registerWorker(null, 100);
-        $bad = $this->store->enqueue('acme/repo', 'fixture', diagnostics: ['prompt' => 'x'], now: 100);
-        $lease = $this->store->assign($workerId, 300, 100);
-        self::assertNotNull($lease);
-        self::assertTrue($this->store->fail($bad, $workerId, $lease['lease_token'], 'boom', [], 101));
-        self::assertTrue($this->store->scheduleCleanup($bad, $this->root.'/elsewhere', 102));
+        // Positive control: the stored cleanup_path is only a hint. A non-canonical path pointing at a
+        // precious location must never be deleted — trusting the stored path as the deletion target
+        // (i.e. removing the canonical-path guard) would delete this file and redden the test.
+        $precious = $this->root.'/elsewhere/precious.txt';
+        mkdir($this->root.'/elsewhere', 0700, true);
+        file_put_contents($precious, 'precious');
 
+        $id = $this->terminalJobWithCleanupPath('failed', $this->root.'/elsewhere');
+
+        $janitor = new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot);
+        self::assertSame([$id], $janitor->run());
+        self::assertDirectoryDoesNotExist($this->worktreeRoot.'/job-'.$id, 'The canonical worktree must be removed.');
+        self::assertFileExists($precious, 'The non-canonical stored path must never be deleted.');
+        self::assertNotNull($this->store->job($id)['cleanup_completed_at'] ?? null, 'The cleanup must be recorded.');
+    }
+
+    public function testANonCanonicalStoredPathDoesNotBlockLaterCleanups(): void
+    {
+        $nonCanonical = $this->terminalJobWithCleanupPath('failed', $this->root.'/elsewhere');
         $good = $this->terminalJob('failed');
 
         $janitor = new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot);
-        self::assertSame([$good], $janitor->run(), 'A rejected row must not block the good one.');
+        self::assertSame([$nonCanonical, $good], $janitor->run(), 'A non-canonical stored path must not block the canonical ones.');
+        self::assertDirectoryDoesNotExist($this->worktreeRoot.'/job-'.$nonCanonical);
         self::assertDirectoryDoesNotExist($this->worktreeRoot.'/job-'.$good);
-        self::assertNull($this->store->job($bad)['cleanup_completed_at'] ?? null, 'The rejected row stays pending.');
+        self::assertNotNull($this->store->job($nonCanonical)['cleanup_completed_at'] ?? null, 'The non-canonical row is also completed.');
+        self::assertNotNull($this->store->job($good)['cleanup_completed_at'] ?? null);
     }
 
     public function testJanitorSkipsANonTerminalJobWithStaleCleanupMarkers(): void
@@ -286,6 +297,16 @@ final class CleanupJanitorTest extends TestCase
 
     private function terminalJob(string $state): int
     {
+        return $this->terminalJobWithCleanupPath($state, null);
+    }
+
+    /**
+     * Terminal job whose canonical worktree exists, but whose cleanup is recorded under $cleanupPath
+     * (the canonical path when null) — mirroring a second worker that scheduled cleanup under its own
+     * temp transient root.
+     */
+    private function terminalJobWithCleanupPath(string $state, ?string $cleanupPath): int
+    {
         $workerId = $this->store->registerWorker(null, 100);
         $id = $this->store->enqueue('acme/repo', 'fixture', diagnostics: ['prompt' => 'Implement fixture'], now: 100);
         $lease = $this->store->assign($workerId, 300, 100);
@@ -300,7 +321,7 @@ final class CleanupJanitorTest extends TestCase
         mkdir($path, 0700, true);
         mkdir($path.'/vendor', 0700, true);
         file_put_contents($path.'/vendor/cache.bin', 'cache');
-        self::assertTrue($this->store->scheduleCleanup($id, $path, 102));
+        self::assertTrue($this->store->scheduleCleanup($id, $cleanupPath ?? $path, 102));
 
         return $id;
     }

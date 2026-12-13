@@ -776,7 +776,11 @@ coder env file (see [coder.md](#deployment-templates)).
 `Coder\CleanupJanitor` performs the safe terminal cleanup that `CleanupScheduler` only schedules. It
 deletes only the deterministic `worktree-root/job-ID` path of a terminal (`failed`, `cancelled` or
 `done`/merged) job after verifying that path is outside the managed repository, and never touches the
-managed repository or the retained execution diagnostics under `coder-state/coder-runs`. The worker
+managed repository or the retained execution diagnostics under `coder-state/coder-runs`. The janitor
+computes that canonical path itself (`realpath(worktree-root)/job-ID`) rather than trusting the stored
+`cleanup_path`: a second worker may have scheduled the cleanup under its own non-canonical temp
+transient root, and the janitor still completes the cleanup by removing the canonical worktree (or
+seeing it already absent), while the stored path is kept only as a logging hint. The worker
 schedules cleanup for failed and locally cancelled jobs; `LifecycleController` schedules it for merged
 and controller-cancelled jobs. `Store::scheduleCleanup()` accepts the three terminal states,
 `pendingCleanups()` lists scheduled-but-unfinished cleanups and `completeCleanup()` records a finished

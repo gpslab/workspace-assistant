@@ -145,20 +145,29 @@ final readonly class CleanupJanitor
     {
         $root = realpath($this->worktreeRoot);
         $repository = realpath($this->repository);
-        if ($root === false || $repository === false || $path !== $root.'/job-'.$jobId) {
-            throw new \RuntimeException('Coder cleanup rejected: the worktree is not the deterministic job path.');
+        if ($root === false || $repository === false) {
+            throw new \RuntimeException('Coder cleanup rejected: the worktree root is not resolvable.');
         }
         if (self::inside($root, $repository) || self::inside($repository, $root)) {
             throw new \RuntimeException('Coder cleanup rejected: worktrees and the managed repository overlap.');
         }
+        // The stored cleanup_path is only a hint for logging, never trusted: a second worker may
+        // have scheduled this cleanup under a non-canonical temp root. The deletion target is always
+        // the deterministic canonical path, computed here so the safety property — never delete
+        // anything outside <worktreeRoot>/job-<id> or the managed repository — holds regardless of
+        // what was stored.
+        $target = $root.'/job-'.$jobId;
+        if ($path !== $target) {
+            Log::line('warning: coder cleanup for job '.$jobId.' was scheduled under a non-canonical path; removing the canonical worktree '.$target.' instead.');
+        }
         // Drop the linked-worktree registration first so git does not hold a stale reference,
         // then remove the directory tree including its installed dependency cache.
-        if (is_file($path.'/.git')) {
-            Process::run(['git', 'worktree', 'remove', '--force', $path], $repository, 60, ExecutionEnvironment::sanitize());
+        if (is_file($target.'/.git')) {
+            Process::run(['git', 'worktree', 'remove', '--force', $target], $repository, 60, ExecutionEnvironment::sanitize());
         }
-        self::removeTree($path);
+        self::removeTree($target);
 
-        return !is_dir($path);
+        return !is_dir($target);
     }
 
     private static function removeTree(string $path): void
