@@ -319,6 +319,53 @@ final class WorkerRunnerTest extends TestCase
         $this->assertWorkerExited($restart, 0);
     }
 
+    public function testThreeWorkersRunThreeJobsUnderAnAdequateBudget(): void
+    {
+        // The budget is explicitly permissive (zero minimums, unbounded CPU), so three independent
+        // jobs are admitted and executed concurrently by three pool workers.
+        $this->writeEnv(self::PERMISSIVE_BUDGET + ['CODER_WORKERS' => '3']);
+        $ids = [$this->enqueue(), $this->enqueue(), $this->enqueue()];
+        $worker = $this->startWorker();
+
+        foreach ($ids as $id) {
+            $this->waitForJobState($id, Store::AWAITING_ACTION);
+        }
+
+        self::assertCount(3, $this->store->workers(), 'Three pool slots register three distinct worker identities.');
+        foreach ($ids as $id) {
+            self::assertFileExists($this->worktreeDir.'/job-'.$id.'/coder.txt', 'Each job must produce its own isolated local result.');
+            self::assertFileDoesNotExist($this->worktreeDir.'/job-'.$id.'/coder.txt.foreign', 'A job must never touch another job\'s worktree.');
+        }
+        $this->assertWorkerExited($worker, 0);
+    }
+
+    public function testMultiworkerGlobalLimitEnforcesALowerCeiling(): void
+    {
+        // A global concurrency limit of one bounds the three-worker pool: the first job is admitted
+        // and the other two stay queued even though free workers are polling.
+        $this->writeEnv(self::PERMISSIVE_BUDGET + ['CODER_WORKERS' => '3', 'CODER_MAX_CONCURRENT_JOBS' => '1']);
+        $ids = [$this->enqueue(), $this->enqueue(), $this->enqueue()];
+        $worker = $this->startWorker();
+
+        $this->waitForJobState($ids[0], Store::AWAITING_ACTION);
+        // Give the free workers time to (incorrectly) oversubscribe the limit.
+        usleep(1_500_000);
+
+        $active = 0;
+        $queued = 0;
+        foreach ($this->store->jobs() as $job) {
+            if (in_array($job['state'], [Store::STARTING, Store::RUNNING, Store::AWAITING_ACTION], true)) {
+                ++$active;
+            }
+            if ($job['state'] === Store::QUEUED) {
+                ++$queued;
+            }
+        }
+        self::assertSame(1, $active, 'The global limit admits exactly one active job across the pool.');
+        self::assertSame(2, $queued, 'The other two jobs stay queued under the lower ceiling.');
+        $this->assertWorkerExited($worker, 0);
+    }
+
     // Positive controls: the process-level guards fail when the protection is removed.
 
     public function testPositiveControlLockRefusalIsARealExitCode(): void
