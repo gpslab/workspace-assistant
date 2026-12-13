@@ -135,6 +135,15 @@ final class FailureTest extends TestCase
         self::assertSame(Failure::FORGE, $failure->class);
     }
 
+    public function testGitAtWithoutPublickeyIsNotForge(): void
+    {
+        // A `git@` address in unrelated error text (a clone URL in a code/test failure) is not an SSH
+        // authentication failure and must still reach the ordinary code diagnosis.
+        $failure = $this->classify(null, null, 'Failed to clone git@github.com:owner/repo.git.');
+
+        self::assertSame(Failure::CODE, $failure->class);
+    }
+
     public function testRateLimitCarriesTheRetryAfterValue(): void
     {
         $failure = $this->classify(null, null, 'Rate limited: Retry-After: 42 seconds');

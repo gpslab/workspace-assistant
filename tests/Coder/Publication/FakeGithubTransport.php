@@ -6,6 +6,7 @@ namespace GpsLab\WorkspaceAssistant\Tests\Coder\Publication;
 
 use GpsLab\WorkspaceAssistant\Coder\Github\GithubHttpException;
 use GpsLab\WorkspaceAssistant\Coder\Github\GithubTransport;
+use GpsLab\WorkspaceAssistant\Coder\Process;
 
 /** Stateful fake GitHub API with explicit actor attribution and crash injection. */
 final class FakeGithubTransport implements GithubTransport
@@ -55,6 +56,8 @@ final class FakeGithubTransport implements GithubTransport
     public array $httpErrors = [];
     /** @var array<string, \RuntimeException> action => transient/permanent exception to throw for self/probe taxonomy tests */
     public array $selfProbeErrors = [];
+    /** @var string|null when set, the `fetch` action performs a real `git fetch` from this remote */
+    public ?string $fetchRemote = null;
     private int $nextPr = 70;
 
     public function call(string $action, string $repository, array $parameters, array $environment, int $timeoutSeconds): array
@@ -161,8 +164,12 @@ final class FakeGithubTransport implements GithubTransport
 
                 return [];
             case 'fetch':
-                // The controller pre-fetches the base ref over HTTPS; the fake records the request and
-                // performs no git operation (the worker verifies against the test-seeded origin ref).
+                // The controller pre-fetches the base ref over HTTPS; when a real remote is configured the
+                // fake performs the actual git fetch, otherwise it only records the request.
+                if ($this->fetchRemote !== null) {
+                    $this->realFetch($this->fetchRemote, (string) $parameters['worktree'], (string) $parameters['base_ref']);
+                }
+
                 return [];
             case 'create_pr':
                 $number = $this->nextPr++;
@@ -243,6 +250,22 @@ final class FakeGithubTransport implements GithubTransport
         $reads = ['self', 'self_scopes', 'probe', 'issue', 'issue_events', 'branch', 'find_pr', 'pr', 'comments', 'reviews', 'review_comments', 'check_runs', 'workflow_runs', 'workflow_run', 'check_annotations', 'fetch'];
 
         return array_values(array_filter($this->calls, static fn (array $call): bool => !in_array($call['action'], $reads, true) && ($action === null || $call['action'] === $action)));
+    }
+
+    /** Perform the real `git fetch` the controller would run, mirroring the transport refspec. */
+    private function realFetch(string $remote, string $worktree, string $baseRef): void
+    {
+        /** @var array<string, string> $environment */
+        $environment = getenv();
+        $result = Process::run(
+            ['git', 'fetch', $remote, '+refs/heads/'.$baseRef.':refs/remotes/origin/'.$baseRef],
+            $worktree,
+            30,
+            $environment,
+        );
+        if ($result['exit'] !== 0) {
+            throw new \RuntimeException('The fake git fetch failed: '.trim($result['stderr']."\n".$result['stdout']));
+        }
     }
 
     /** @param array<string, mixed> $parameters */

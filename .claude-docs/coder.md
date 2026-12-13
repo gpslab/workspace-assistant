@@ -462,8 +462,10 @@ subject is also accepted — a merge commit is exempt from the subject gate). Th
 `changedFiles()` / `DiffGuard` diff scope apply to the coder's own commits plus the merge commit, never
 the foreign base commits the merge brought in. The same base-head advancement and topology guard apply
 to any fix run whose engine merged the base (a finding or CI fix run that merges `origin/master` to
-reference a tool or resolve a conflict): the merge is found by a first-parent walk over `base_head..HEAD`,
-its second parent is verified against the fetched base lineage (`CODER_BASE_BRANCH`, default `master`),
+reference a tool or resolve a conflict): the controller pre-fetches `origin/<base>` before those fix runs
+too (best-effort, since the merge is optional), the merge is found by a first-parent walk over
+`base_head..HEAD`, its second parent is verified against the fetched base lineage
+(`CODER_BASE_BRANCH`, default `master`),
 and the stored base head must remain an ancestor of it (the merge did not go backwards). A deterministic
 topology guard runs after the merge: the head the fix run started from (`fix_run_head`) and the merged
 base must both remain ancestors of the merge commit (`git merge-base --is-ancestor`), so neither the

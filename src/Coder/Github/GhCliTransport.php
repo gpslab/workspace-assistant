@@ -39,7 +39,7 @@ final readonly class GhCliTransport implements GithubTransport
             'reviews' => ['gh', 'api', '--paginate', '--slurp', "repos/{$repo}/pulls/{$number}/reviews?per_page=100"],
             'review_comments' => ['gh', 'api', '--paginate', '--slurp', "repos/{$repo}/pulls/{$number}/comments?per_page=100"],
             'delete_branch' => ['git', 'push', '--force-with-lease=refs/heads/'.$branch.':'.(string) $parameters['head'], '--delete', $url, 'refs/heads/'.$branch],
-            'fetch' => ['git', 'fetch', $url, (string) $parameters['base_ref'].':refs/remotes/origin/'.(string) $parameters['base_ref']],
+            'fetch' => ['git', 'fetch', $url, '+refs/heads/'.(string) $parameters['base_ref'].':refs/remotes/origin/'.(string) $parameters['base_ref']],
             'create_pr' => ['gh', 'api', '-X', 'POST', "repos/{$repo}/pulls", '-f', 'title='.(string) $parameters['title'], '-f', 'body='.(string) $parameters['body'], '-f', 'head='.$branch, '-f', 'base='.(string) $parameters['base'], '-F', 'draft=true'],
             'update_pr' => ['gh', 'api', '-X', 'PATCH', "repos/{$repo}/pulls/{$number}", '-f', 'title='.(string) $parameters['title'], '-f', 'body='.(string) $parameters['body']],
             'ready' => ['gh', 'pr', 'ready', (string) $number, '--repo', $repo],

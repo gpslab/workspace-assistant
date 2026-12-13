@@ -130,12 +130,13 @@ final readonly class Failure
     /**
      * An SSH-authentication failure (the sanitized worker's `git@github.com` with `IdentityFile=/dev/null`
      * is rejected by the forge). It is a transient forge/credential failure, classified `forge` and parked
-     * for a retry — never a file-ownership self-heal and never an LLM diagnosis.
+     * for a retry — never a file-ownership self-heal and never an LLM diagnosis. The marker is the exact
+     * `Permission denied (publickey)` phrase; a bare `git@` address in otherwise unrelated error text is
+     * deliberately not enough.
      */
     private static function isSshAuth(string $text): bool
     {
-        return preg_match('/permission denied\s*\(publickey\)/i', $text) === 1
-            || str_contains($text, 'git@');
+        return preg_match('/permission denied\s*\(publickey\)/i', $text) === 1;
     }
 
     /** A short rolling limit: Kimi "window"/"N-hour usage limit" and Claude "session limit". */

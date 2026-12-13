@@ -263,6 +263,13 @@ final readonly class ReviewController
             return null;
         }
         $ids = array_map(static fn (Finding $finding): string => $finding->id, $findings);
+        // Pre-fetch the base over HTTPS so a fix run that merges it verifies against a fresh ref (the
+        // merge is optional, so a failed pre-fetch is tolerated here — unlike the merge-conflict path).
+        try {
+            $this->clients->forAction(IdentityRouter::FETCH)->fetch($repository, $this->publication->baseBranch(), $request->worktree);
+        } catch (\Throwable $e) {
+            ($this->logger)("warning: coder review fix-run base pre-fetch failed for {$repository}: ".$e->getMessage());
+        }
         // Request first: when the row does not change (lease mismatch or cancellation) the findings
         // must not be consumed, so a later poll on this head can still start the fix run.
         if (!$this->store->requestFixRun(
