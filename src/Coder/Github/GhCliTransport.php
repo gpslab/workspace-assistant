@@ -90,6 +90,20 @@ final readonly class GhCliTransport implements GithubTransport
                     throw new GithubHttpException($status, self::endpoint($action, $repository, $parameters), self::runId($parameters), 'GitHub '.$action.' failed with HTTP '.$status.'.');
                 }
             }
+            if (in_array($action, ['self', 'probe'], true)) {
+                // The startup self/probe taxonomy: a timeout or a dropped connection is transient
+                // (retry with backoff), a definitive HTTP refusal is permanent (sticky disable). The
+                // exit code alone cannot tell them apart, so the process timeout is read explicitly.
+                if ($result['timed_out']) {
+                    throw new GithubTransientException('GitHub '.$action.' timed out.');
+                }
+                $status = self::httpStatus($result['stderr']);
+                if ($status !== null && $status >= 400 && $status < 500) {
+                    throw new GithubPermanentException('GitHub '.$action.' failed with HTTP '.$status.'.');
+                }
+
+                throw new GithubTransientException('GitHub '.$action.' failed: '.trim($result['stderr']."\n".$result['stdout']));
+            }
             throw new \RuntimeException('GitHub '.$action.' failed: '.trim($result['stderr']."\n".$result['stdout']));
         }
         if (in_array($action, ['push', 'ready', 'delete_branch', 'add_label', 'remove_label', 'rerun_failed_jobs'], true)) {

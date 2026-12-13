@@ -6,6 +6,8 @@ namespace GpsLab\WorkspaceAssistant\Tests\Coder\Publication;
 
 use GpsLab\WorkspaceAssistant\Coder\Github\GhCliTransport;
 use GpsLab\WorkspaceAssistant\Coder\Github\GithubHttpException;
+use GpsLab\WorkspaceAssistant\Coder\Github\GithubPermanentException;
+use GpsLab\WorkspaceAssistant\Coder\Github\GithubTransientException;
 use GpsLab\WorkspaceAssistant\Coder\Github\StaticCredentialProvider;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -400,6 +402,74 @@ final class GhCliTransportTest extends TestCase
         $result = $this->transport()->call('self_scopes', '', [], $environment, 30);
 
         self::assertSame(['present' => true, 'scopes' => []], $result);
+    }
+
+    public function testSelfProbeConnectionResetIsTransient(): void
+    {
+        $environment = $this->ghEnvironment(<<<'PHP'
+            #!/usr/bin/env php
+            <?php
+            fwrite(STDERR, "gh: connection reset by peer\n");
+            exit(1);
+            PHP);
+
+        try {
+            $this->transport()->call('self', '', [], $environment, 30);
+            self::fail('A dropped self connection must surface as a transient failure.');
+        } catch (GithubTransientException $e) {
+            self::assertStringContainsString('self', $e->getMessage());
+        }
+    }
+
+    public function testSelfProbeHttp401IsPermanent(): void
+    {
+        $environment = $this->ghEnvironment(<<<'PHP'
+            #!/usr/bin/env php
+            <?php
+            fwrite(STDERR, "gh: HTTP 401: Bad credentials (HTTP 401)\n");
+            exit(1);
+            PHP);
+
+        try {
+            $this->transport()->call('probe', 'acme/right', [], $environment, 30);
+            self::fail('A bad token must surface as a permanent failure.');
+        } catch (GithubPermanentException $e) {
+            self::assertStringContainsString('HTTP 401', $e->getMessage());
+        }
+    }
+
+    public function testSelfProbeHttp404IsPermanent(): void
+    {
+        $environment = $this->ghEnvironment(<<<'PHP'
+            #!/usr/bin/env php
+            <?php
+            fwrite(STDERR, "gh: HTTP 404: Not Found (HTTP 404)\n");
+            exit(1);
+            PHP);
+
+        try {
+            $this->transport()->call('probe', 'acme/right', [], $environment, 30);
+            self::fail('A lost repository must surface as a permanent failure.');
+        } catch (GithubPermanentException $e) {
+            self::assertStringContainsString('HTTP 404', $e->getMessage());
+        }
+    }
+
+    public function testSelfProbeTimeoutIsTransient(): void
+    {
+        $environment = $this->ghEnvironment(<<<'PHP'
+            #!/usr/bin/env php
+            <?php
+            sleep(5);
+            echo json_encode(['login' => 'coder'], JSON_THROW_ON_ERROR);
+            PHP);
+
+        try {
+            $this->transport()->call('self', '', [], $environment, 1);
+            self::fail('A timed-out self call must surface as a transient failure.');
+        } catch (GithubTransientException $e) {
+            self::assertStringContainsString('timed out', $e->getMessage());
+        }
     }
 
     private function transport(): GhCliTransport
