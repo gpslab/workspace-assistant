@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace GpsLab\WorkspaceAssistant\Coder;
 
 use GpsLab\WorkspaceAssistant\Coder\Ci\CiController;
+use GpsLab\WorkspaceAssistant\Coder\Github\GithubTransientException;
 use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
+use GpsLab\WorkspaceAssistant\Coder\Github\StartupValidation;
 use GpsLab\WorkspaceAssistant\Coder\Publication\LabelReconciler;
 use GpsLab\WorkspaceAssistant\Coder\Publication\LifecycleController;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
@@ -32,6 +34,12 @@ use GpsLab\WorkspaceAssistant\TelegramClient;
  * logged; a deterministic publication refusal terminates the job immediately, a transient publish
  * failure is bounded by a consecutive retry ceiling, and a polling failure on an already-published job
  * is only logged and retried on the next pass.
+ *
+ * The startup self/probe validation is deferred to the first pass: a transient GitHub outage skips the
+ * pass with a single warning and is retried with backoff, while a permanent refusal (a bad token, a lost
+ * repository or a reviewer/coder alias) hard-disables the pass with a single log. The drivers are still
+ * composed at startup without network, so the only fail-fast startup failure is an empty
+ * `CODER_INTAKE_AUTHOR`.
  *
  * Deploy note: this pass runs in `bin/bot.php` while the slot release runs in the coder worker
  * (`bin/coder-worker.php`), so an upgrade must restart both processes with the bot first (or together
@@ -63,9 +71,24 @@ final class ControllerDriver
      */
     private const int NOTIFICATION_MAX_PER_PASS = 10;
 
+    /** Minimum delay between startup self/probe re-attempts after a transient failure. */
+    private const int VALIDATION_RETRY_SECONDS = 180;
+
     private float $lastPollAt = 0.0;
     /** @var \Closure():int */
     private readonly \Closure $clock;
+
+    /** Sticky, whole-pass disable set once a permanent startup failure is observed. */
+    private bool $disabled = false;
+    /** Startup self/probe validation has passed (or is absent, e.g. in tests that compose directly). */
+    private bool $validated;
+    /** Unix time of the next allowed self/probe re-attempt after a transient failure. */
+    private int $nextValidationAttemptAt = 0;
+    /** The transient-failure warning has already been logged for the current outage. */
+    private bool $transientWarned = false;
+
+    /** @var \Closure(string):void */
+    private readonly \Closure $logger;
 
     /**
      * Consecutive transient publish failures per job, used only to bound the publish branch. Polling
@@ -76,7 +99,8 @@ final class ControllerDriver
      */
     private array $publishFailures = [];
 
-    /** @param \Closure():int|null $clock */
+    /** @param \Closure():int|null $clock
+     *  @param \Closure(string):void|null $logger */
     public function __construct(
         private readonly Store $store,
         private readonly ControllerConfig $config,
@@ -87,15 +111,22 @@ final class ControllerDriver
         private readonly ReviewController $review,
         private readonly LabelReconciler $labels,
         private readonly ?NotificationDispatcher $notifications = null,
+        private readonly ?StartupValidation $validation = null,
         ?\Closure $clock = null,
+        ?\Closure $logger = null,
     ) {
         $this->clock = $clock ?? time(...);
+        $this->logger = $logger ?? static function (string $message): void {
+            Log::line($message);
+        };
+        $this->validated = $validation === null;
     }
 
     /**
      * Compose the controllers once and return a driver, or null when coder routing is empty or a
-     * configuration/startup-validation failure disables the pass. A failure is logged as an
-     * operator-visible warning and never stops the rest of the Bot.
+     * configuration failure (an empty `CODER_INTAKE_AUTHOR` or missing credentials) disables the pass.
+     * A failure is logged as an operator-visible warning and never stops the rest of the Bot. The
+     * network-bound self/probe validation is deferred to the first {@see self::poll()}.
      */
     public static function fromEnv(Env $env, string $repository, string $stateDirectory, string $coderStateDirectory, string $worktreeDirectory, ?TelegramClient $telegram = null, int $chatId = 0): ?self
     {
@@ -128,13 +159,14 @@ final class ControllerDriver
             $controllers['review'],
             $controllers['labels'],
             $notifications,
+            $controllers['validation'],
         );
     }
 
-    /** Unix time of the next scheduled pass, or null when the explicit coder allowlist is empty. */
+    /** Unix time of the next scheduled pass, or null when the allowlist is empty or the pass is disabled. */
     public function pollDueAt(): ?int
     {
-        if ($this->config->routing->coderRepositories() === []) {
+        if ($this->config->routing->coderRepositories() === [] || $this->disabled) {
             return null;
         }
 
@@ -148,10 +180,18 @@ final class ControllerDriver
     public function poll(): int
     {
         $now = ($this->clock)();
+        if ($this->disabled) {
+            return 0;
+        }
         if ($this->config->routing->coderRepositories() === [] || $now < $this->lastPollAt + $this->config->pollSeconds) {
             return 0;
         }
         $this->lastPollAt = $now;
+        // Resolve the deferred self/probe validation before touching GitHub: a transient failure skips
+        // this pass (with a single warning and backoff), a permanent one hard-disables the pass.
+        if (!$this->validated && !$this->validateStartup($now)) {
+            return 0;
+        }
         $deadline = $now + $this->config->tickBudgetSeconds;
         $processed = 0;
         $notified = 0;
@@ -206,6 +246,44 @@ final class ControllerDriver
         }
 
         return $processed + $notified;
+    }
+
+    /**
+     * Resolve the deferred self/probe validation exactly once, then never again. A transient failure is
+     * warned about once per outage and re-attempted no more often than {@see self::VALIDATION_RETRY_SECONDS};
+     * a permanent failure hard-disables the pass with a single log. Returns true when the pass may proceed.
+     */
+    private function validateStartup(int $now): bool
+    {
+        $validation = $this->validation;
+        if ($validation === null) {
+            $this->validated = true;
+
+            return true;
+        }
+        if ($now < $this->nextValidationAttemptAt) {
+            return false;
+        }
+        try {
+            $validation->validate();
+            $this->validated = true;
+            $this->transientWarned = false;
+
+            return true;
+        } catch (GithubTransientException $e) {
+            if (!$this->transientWarned) {
+                ($this->logger)('warning: coder controller pass is waiting for GitHub to answer (transient failure): '.$e->getMessage());
+                $this->transientWarned = true;
+            }
+            $this->nextValidationAttemptAt = $now + self::VALIDATION_RETRY_SECONDS;
+
+            return false;
+        } catch (\Throwable $e) {
+            $this->disabled = true;
+            ($this->logger)('warning: coder controller pass disabled: '.$e->getMessage());
+
+            return false;
+        }
     }
 
     /** @param array<string, mixed> $job */

@@ -28,7 +28,7 @@ final readonly class ControllerFactory
     /**
      * @param GithubTransport|null $transport test seam; defaults to the real `gh` transport
      *
-     * @return array{publication:PublicationController, lifecycle:LifecycleController, ci:CiController, review:ReviewController, labels:LabelReconciler, clients:IdentityRouter}
+     * @return array{publication:PublicationController, lifecycle:LifecycleController, ci:CiController, review:ReviewController, labels:LabelReconciler, clients:IdentityRouter, validation:StartupValidation}
      */
     public static function fromEnv(Env $env, Store $store, string $repository, string $stateDirectory, string $worktreeDirectory, ?GithubTransport $transport = null): array
     {
@@ -40,10 +40,13 @@ final readonly class ControllerFactory
             ),
             CredentialProviders::coderClient($env, $stateDirectory, $transport, $config->requestTimeoutSeconds),
         );
-        // Fail fast on actor aliasing and available read access. This is not a future-write proof.
-        (new StartupValidation($clients))->validate(
-            $env->require('CODER_INTAKE_AUTHOR'), Routing::fromEnv($env)->coderRepositories(),
-        );
+        // The trusted human is a configuration fact checkable without network, so an empty value still
+        // fails fast (disabling the pass). The actor-alias and read-access checks are deferred to the
+        // lazy {@see StartupValidation} so a transient outage never disables the pass permanently.
+        $humanLogin = trim($env->require('CODER_INTAKE_AUTHOR'));
+        if ($humanLogin === '') {
+            throw new \RuntimeException('The trusted human GitHub login is required.');
+        }
         // A non-fatal probe of the coder token's rerun capability, outside the fail-fast validation: a
         // failure is only a warning and never disables the lane.
         $rerunCapability = self::probeRerunCapability($clients->coder);
@@ -54,9 +57,8 @@ final readonly class ControllerFactory
             $clients,
             $publication,
             new ReviewTrust(
-                $env->require('CODER_INTAKE_AUTHOR'),
-                $clients->reviewer->selfLogin(),
-                $clients->coder->selfLogin(),
+                $humanLogin,
+                $clients,
                 $reviewConfig->trustedHumans,
                 ReviewTrust::COLD_REVIEWER,
             ),
@@ -74,6 +76,7 @@ final readonly class ControllerFactory
             'review' => $review,
             'labels' => new LabelReconciler($store, $clients, Routing::fromEnv($env)),
             'clients' => $clients,
+            'validation' => new StartupValidation($clients, $humanLogin, Routing::fromEnv($env)->coderRepositories()),
         ];
     }
 
