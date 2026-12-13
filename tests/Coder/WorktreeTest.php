@@ -577,7 +577,7 @@ final class WorktreeTest extends TestCase
         $coderHead = $worktrees->commit($path, '#590: implement')['head'];
 
         self::assertNull(
-            $worktrees->advancedMergeBase($path, $coderHead, $prepared['base_head'], 'master'),
+            $worktrees->advancedMergeBase($prepared['branch'], $coderHead, $prepared['base_head'], 'master'),
             'A fix run that never merged keeps the stored base head.',
         );
     }
@@ -597,7 +597,7 @@ final class WorktreeTest extends TestCase
         $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
         $this->git($path, ['merge', '--no-edit', $base]);
 
-        $result = $worktrees->advancedMergeBase($path, $coderHead, $prepared['base_head'], 'master');
+        $result = $worktrees->advancedMergeBase($prepared['branch'], $coderHead, $prepared['base_head'], 'master');
 
         self::assertNotNull($result, 'The merge commit must be detected and verified.');
         self::assertSame($base, $result['base_head'], 'The merged base head becomes the new diff-scope base.');
@@ -629,7 +629,7 @@ final class WorktreeTest extends TestCase
 
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('dropped the fetched base');
-        $worktrees->advancedMergeBase($path, $coderHead, $prepared['base_head'], 'master');
+        $worktrees->advancedMergeBase($prepared['branch'], $coderHead, $prepared['base_head'], 'master');
     }
 
     public function testAdvancedMergeBaseRejectsADroppedCoderSide(): void
@@ -661,7 +661,7 @@ final class WorktreeTest extends TestCase
 
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('dropped the pre-merge head');
-        $worktrees->advancedMergeBase($path, $coderHead, $prepared['base_head'], 'master');
+        $worktrees->advancedMergeBase($prepared['branch'], $coderHead, $prepared['base_head'], 'master');
     }
 
     public function testTrailerWithShellMetacharactersLandsVerbatimAndIsNotExecuted(): void

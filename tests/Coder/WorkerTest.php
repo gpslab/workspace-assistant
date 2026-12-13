@@ -1869,6 +1869,48 @@ final class WorkerTest extends TestCase
         self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, 'The resume must not fail with an unexpected author: '.($second->details['error'] ?? ''));
     }
 
+    public function testMergeConflictFixRunResumesAfterTheWorktreeWasCleanedUp(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->transport->pullRequests['example/repo#70']['base']['sha'] = $base;
+        $this->transport->pullRequests['example/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['example/repo#70']['mergeable_state'] = 'dirty';
+        self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
+
+        // Simulate the engine merging the base and then a crash whose cleanup removed the worktree
+        // directory; the branch ref survives in the shared `.git` and the advanced base head was never
+        // persisted.
+        $path = $this->worktreeDir.'/job-'.$id;
+        $this->git($path, ['merge', '-m', '#7: resolve merge conflict with master', 'master']);
+        $this->remove($path);
+
+        // A fresh worker resumes the interrupted run over the shared `.git`'s branch ref, not the (now
+        // absent) worktree directory. It must detect the already-committed merge and advance the base
+        // head, never re-reconcile the foreign base commits as an unexpected author.
+        $second = $this->worker(clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, 'The resume must not fail with an unexpected author: '.($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame($base, $job['diagnostics']['base_head'] ?? null, 'The stored base head advances to the merged base head even after the worktree was cleaned up.');
+    }
+
     public function testFindingFixRunMergingBaseAdvancesBaseHeadAndPasses(): void
     {
         $this->seedOrigin();
