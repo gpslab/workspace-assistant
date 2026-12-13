@@ -9,7 +9,6 @@ use GpsLab\WorkspaceAssistant\Coder\Ci\CiController;
 use GpsLab\WorkspaceAssistant\Coder\Ci\Config as CiConfig;
 use GpsLab\WorkspaceAssistant\Coder\Github\CredentialProviders;
 use GpsLab\WorkspaceAssistant\Coder\Github\GhCliTransport;
-use GpsLab\WorkspaceAssistant\Coder\Github\GithubClient;
 use GpsLab\WorkspaceAssistant\Coder\Github\GithubTransport;
 use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
 use GpsLab\WorkspaceAssistant\Coder\Github\NamedGithubClient;
@@ -20,7 +19,6 @@ use GpsLab\WorkspaceAssistant\Coder\Review\ReviewTrust;
 use GpsLab\WorkspaceAssistant\Coder\Routing;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Env;
-use GpsLab\WorkspaceAssistant\Log;
 
 /** Explicit controller composition. It starts no worker and configures no production OS user. */
 final readonly class ControllerFactory
@@ -41,15 +39,14 @@ final readonly class ControllerFactory
             CredentialProviders::coderClient($env, $stateDirectory, $transport, $config->requestTimeoutSeconds),
         );
         // The trusted human is a configuration fact checkable without network, so an empty value still
-        // fails fast (disabling the pass). The actor-alias and read-access checks are deferred to the
-        // lazy {@see StartupValidation} so a transient outage never disables the pass permanently.
+        // fails fast (disabling the pass). The actor-alias, trusted-human and read-access checks are
+        // deferred to the lazy {@see StartupValidation} so a transient outage never disables the pass
+        // permanently. Composition makes no network call: the coder token's rerun capability is also
+        // resolved lazily by {@see CiController::rerunCapability()}.
         $humanLogin = trim($env->require('CODER_INTAKE_AUTHOR'));
         if ($humanLogin === '') {
             throw new \RuntimeException('The trusted human GitHub login is required.');
         }
-        // A non-fatal probe of the coder token's rerun capability, outside the fail-fast validation: a
-        // failure is only a warning and never disables the lane.
-        $rerunCapability = self::probeRerunCapability($clients->coder);
         $publication = new PublicationController($store, $clients, new DiffGuard($config->protectedPaths), $config);
         $reviewConfig = ReviewConfig::fromEnv($env);
         $review = new ReviewController(
@@ -71,28 +68,12 @@ final readonly class ControllerFactory
                 $store, $clients, $publication, new CleanupScheduler($store, $repository, $worktreeDirectory),
             ),
             'ci' => new CiController(
-                $store, $clients, $publication, new CheckClassifier(), CiConfig::fromEnv($env), rerunCapability: $rerunCapability,
+                $store, $clients, $publication, new CheckClassifier(), CiConfig::fromEnv($env),
             ),
             'review' => $review,
             'labels' => new LabelReconciler($store, $clients, Routing::fromEnv($env)),
             'clients' => $clients,
-            'validation' => new StartupValidation($clients, $humanLogin, Routing::fromEnv($env)->coderRepositories()),
+            'validation' => new StartupValidation($clients, $humanLogin, Routing::fromEnv($env)->coderRepositories(), $reviewConfig->trustedHumans),
         ];
-    }
-
-    /**
-     * A non-fatal network probe: a failure yields `unknown` plus a warning, never disables the lane.
-     * The capability is read once, at startup, so a change to the coder token's scopes is picked up
-     * only after the bot is restarted.
-     */
-    private static function probeRerunCapability(GithubClient $coder): string
-    {
-        try {
-            return CiController::resolveRerunCapability($coder->selfScopes());
-        } catch (\Throwable $e) {
-            Log::line('Coder rerun capability probe failed; treating rerun capability as unknown: '.$e->getMessage());
-
-            return CiController::RERUN_UNKNOWN;
-        }
     }
 }

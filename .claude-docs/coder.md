@@ -241,11 +241,12 @@ skips the pass with a single warning and retries with backoff (`GithubTransientE
 definitive refusal — a 4xx status or equal reviewer/coder logins — hard-disables the pass with a single
 log (`GithubPermanentException`). The probes establish current read access only; they do not claim to
 prove every future write permission. Read-only polling explicitly selects the coder client. A
-non-fatal startup probe (separate from the lazy identity/read-access validation) reads `selfScopes()` and caches a
-three-state rerun capability — `can` (the header carries `workflow`), `cannot` (the header is present
-without `workflow`) or `unknown` (the header is absent, i.e. a fine-grained PAT, or the probe errored,
-which is only logged); a failure never disables the lane. The capability is read once, at startup, so
-a change to the coder token's scopes is picked up only after a bot restart.
+non-fatal probe, resolved lazily by `CiController::rerunCapability()` on first use (after the startup
+validation has answered), reads `selfScopes()` and caches a three-state rerun capability — `can` (the
+header carries `workflow`), `cannot` (the header is present without `workflow`) or `unknown` (the header
+is absent, i.e. a fine-grained PAT, or the probe errored, which is only logged); a failure never disables
+the lane. The capability is read once on first use and cached for the process, so a change to the coder
+token's scopes is picked up only after a bot restart.
 
 `Coder\Github\IdentityRouter` also names a `REACT` action that, like every other coder write, always
 selects the coder client and can never select the reviewer. It backs two coder-only reaction methods on

@@ -57,6 +57,13 @@ final class IdentityTest extends PublicationTestCase
         (new StartupValidation($clients, 'human', []))->validate();
     }
 
+    public function testStartupRejectsATrustedHumanAliasedToAServiceUser(): void
+    {
+        $this->expectException(GithubPermanentException::class);
+        $this->expectExceptionMessage('service user');
+        (new StartupValidation($this->clients, 'human', [], ['reviewer']))->validate();
+    }
+
     public function testStartupAllowsHumanToCoincideWithTheReviewer(): void
     {
         (new StartupValidation($this->clientsWithLogins('human', 'coder'), 'human', ['acme/repo']))->validate();
@@ -76,7 +83,7 @@ final class IdentityTest extends PublicationTestCase
     public function testStartupLogsTheCoincidingHumanReviewerPair(): void
     {
         $messages = [];
-        (new StartupValidation($this->clientsWithLogins('human', 'coder'), 'human', [], static function (string $message) use (&$messages): void {
+        (new StartupValidation($this->clientsWithLogins('human', 'coder'), 'human', [], logger: static function (string $message) use (&$messages): void {
             $messages[] = $message;
         }))->validate();
 
@@ -87,7 +94,7 @@ final class IdentityTest extends PublicationTestCase
     public function testStartupLogsTheCoincidingHumanCoderPair(): void
     {
         $messages = [];
-        (new StartupValidation($this->clientsWithLogins('reviewer', 'human'), 'human', [], static function (string $message) use (&$messages): void {
+        (new StartupValidation($this->clientsWithLogins('reviewer', 'human'), 'human', [], logger: static function (string $message) use (&$messages): void {
             $messages[] = $message;
         }))->validate();
 
@@ -98,7 +105,7 @@ final class IdentityTest extends PublicationTestCase
     public function testStartupLogsNothingForThreeDistinctLogins(): void
     {
         $messages = [];
-        (new StartupValidation($this->clientsWithLogins('reviewer', 'coder'), 'human', [], static function (string $message) use (&$messages): void {
+        (new StartupValidation($this->clientsWithLogins('reviewer', 'coder'), 'human', [], logger: static function (string $message) use (&$messages): void {
             $messages[] = $message;
         }))->validate();
 

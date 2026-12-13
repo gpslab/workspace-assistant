@@ -455,6 +455,57 @@ final class GhCliTransportTest extends TestCase
         }
     }
 
+    public function testSelfProbeHttp429RateLimitIsTransient(): void
+    {
+        $environment = $this->ghEnvironment(<<<'PHP'
+            #!/usr/bin/env php
+            <?php
+            fwrite(STDERR, "gh: HTTP 429: API rate limit exceeded (HTTP 429)\n");
+            exit(1);
+            PHP);
+
+        try {
+            $this->transport()->call('self', '', [], $environment, 30);
+            self::fail('A rate-limited self call must surface as a transient failure.');
+        } catch (GithubTransientException $e) {
+            self::assertStringContainsString('self', $e->getMessage());
+        }
+    }
+
+    public function testSelfProbeHttp403RateLimitIsTransient(): void
+    {
+        $environment = $this->ghEnvironment(<<<'PHP'
+            #!/usr/bin/env php
+            <?php
+            fwrite(STDERR, "gh: HTTP 403: API rate limit exceeded (HTTP 403)\n");
+            exit(1);
+            PHP);
+
+        try {
+            $this->transport()->call('probe', 'acme/right', [], $environment, 30);
+            self::fail('A rate-limited 403 probe must surface as a transient failure.');
+        } catch (GithubTransientException $e) {
+            self::assertStringContainsString('probe', $e->getMessage());
+        }
+    }
+
+    public function testSelfProbeHttp403WithoutRateLimitIsPermanent(): void
+    {
+        $environment = $this->ghEnvironment(<<<'PHP'
+            #!/usr/bin/env php
+            <?php
+            fwrite(STDERR, "gh: HTTP 403: Resource not accessible by integration (HTTP 403)\n");
+            exit(1);
+            PHP);
+
+        try {
+            $this->transport()->call('self', '', [], $environment, 30);
+            self::fail('A non-rate-limit 403 must surface as a permanent failure.');
+        } catch (GithubPermanentException $e) {
+            self::assertStringContainsString('HTTP 403', $e->getMessage());
+        }
+    }
+
     public function testSelfProbeTimeoutIsTransient(): void
     {
         $environment = $this->ghEnvironment(<<<'PHP'

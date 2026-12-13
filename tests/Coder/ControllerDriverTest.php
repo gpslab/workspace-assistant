@@ -552,16 +552,21 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertSame(Store::AWAITING_ACTION, $job['state']);
         self::assertSame(1, count($logs), 'The transient failure is warned about once.');
         $loggedDuringOutage = $logs;
+        $selfCalls = fn (): int => count(array_filter($this->transport->calls, static fn (array $call): bool => $call['action'] === 'self'));
 
         // The backoff has not elapsed: another poll must skip without re-attempting the network.
         $this->now += 10;
+        $callsBefore = count($this->transport->calls);
         self::assertSame(0, $driver->poll());
         self::assertSame($loggedDuringOutage, $logs, 'The warning is not repeated while the outage persists.');
+        self::assertSame($callsBefore, count($this->transport->calls), 'No self/probe re-attempt within the backoff window.');
 
-        // After the backoff interval and once GitHub answers, the next poll publishes the job.
+        // After the backoff interval and once GitHub answers, the next poll re-attempts self and publishes.
+        $selfCallsBefore = $selfCalls();
         unset($this->transport->selfProbeErrors['self'], $this->transport->selfProbeErrors['probe']);
         $this->now += 180;
         self::assertSame(1, $driver->poll());
+        self::assertGreaterThan($selfCallsBefore, $selfCalls(), 'The retry re-attempts the self call once the backoff elapses.');
         $job = $this->store->job($request->jobId);
         self::assertNotNull($job);
         self::assertSame(Store::WAITING_CI_REVIEW, $job['state']);
@@ -597,6 +602,36 @@ final class ControllerDriverTest extends PublicationTestCase
         $job = $this->store->job($request->jobId);
         self::assertNotNull($job);
         self::assertSame(Store::AWAITING_ACTION, $job['state']);
+    }
+
+    public function testTrustedHumanAliasedToAServiceUserDisablesThePassOnce(): void
+    {
+        // A trusted human must not be the reviewer or coder service user. The check runs in the lazy
+        // startup validation, so the alias disables the whole pass (sticky) with a single log — it must
+        // not leak into a per-job "job N failed" warning on every poll.
+        $request = $this->job();
+        $logs = [];
+        $driver = $this->driver(
+            validation: new StartupValidation($this->clients, 'human', ['acme/repo'], ['reviewer']),
+            logger: static function (string $message) use (&$logs): void {
+                $logs[] = $message;
+            },
+        );
+
+        self::assertSame(0, $driver->poll());
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state']);
+        self::assertSame(1, count($logs), 'The alias disables the pass with a single log.');
+        self::assertStringContainsString('disabled', $logs[0]);
+        self::assertStringContainsString('service user', $logs[0]);
+        $loggedAtDisable = $logs;
+
+        // The disable is sticky: a later poll stays disabled with no further log.
+        $this->now += 1000;
+        self::assertNull($driver->pollDueAt(), 'A disabled pass is never scheduled again.');
+        self::assertSame(0, $driver->poll());
+        self::assertSame($loggedAtDisable, $logs, 'The alias failure is logged exactly once.');
     }
 
     public function testTerminalJobWithoutPrHasItsDoItLabelRemovedOnTheNextPass(): void

@@ -21,11 +21,13 @@ final class StartupValidation
     private \Closure $logger;
 
     /** @param list<string> $repositories
+     *  @param list<string> $trustedHumans explicitly allowlisted human logins (empty by default)
      *  @param \Closure(string):void|null $logger */
     public function __construct(
         private readonly IdentityRouter $clients,
         private readonly string $humanLogin,
         private readonly array $repositories,
+        private readonly array $trustedHumans = [],
         ?\Closure $logger = null,
     ) {
         $this->logger = $logger ?? static function (string $message): void {
@@ -34,10 +36,12 @@ final class StartupValidation
     }
 
     /**
-     * Resolve both actor logins and probe every routed repository for read access.
+     * Resolve both actor logins, enforce the actor/trusted-human distinctions and probe every routed
+     * repository for read access.
      *
      * @throws GithubTransientException when a self/probe call timed out or the connection dropped
-     * @throws GithubPermanentException when the reviewer and coder resolve to the same actor
+     * @throws GithubPermanentException when the reviewer and coder resolve to the same actor, or a
+     *                                  trusted human aliases a service user
      */
     public function validate(): void
     {
@@ -45,6 +49,11 @@ final class StartupValidation
         $coder = $this->clients->coder->selfLogin();
         if (strcasecmp($reviewer, $coder) === 0) {
             throw new GithubPermanentException('The reviewer and coder GitHub logins must be different actors: an account cannot request changes on its own pull request.');
+        }
+        foreach ($this->trustedHumans as $login) {
+            if (strcasecmp(trim($login), $reviewer) === 0 || strcasecmp(trim($login), $coder) === 0) {
+                throw new GithubPermanentException('A trusted human must not be the reviewer or coder service user.');
+            }
         }
         if (strcasecmp(trim($this->humanLogin), $reviewer) === 0) {
             ($this->logger)('The human and reviewer GitHub logins coincide; the reviewer token is the human\'s own token, so the review engine keeps the bot\'s identity rather than letting a prompt-injected review run approve issue intake.');
