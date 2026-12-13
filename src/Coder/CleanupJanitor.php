@@ -80,9 +80,11 @@ final readonly class CleanupJanitor
      * Remove stale scratch from the coder's own tmpDir. It touches only direct children of the
      * tmpDir (regular and dot entries alike), never the managed repository or the worktrees, and it
      * leaves the `phpstan` cache entry alone: that cache is bounded by size, not age, so its
-     * eviction is handled by {@see removeOversizedPhpstanCache()}. The live directories the worker
-     * itself caches for its whole lifetime — the credential-free config directory and the empty git
-     * hooks directory — are never removed either.
+     * eviction is handled by {@see removeOversizedPhpstanCache()}. The live directories any worker
+     * caches for its whole lifetime — the credential-free config directory and the empty git hooks
+     * directory — are never removed either: the process-local ones by exact path, and every sibling
+     * worker's by the shared filename prefix (they are per-process statics, so a pool-aware janitor
+     * must not rely on this process's own path alone).
      */
     public function removeExpiredTmpDir(string $tmpDir, int $retentionSeconds, ?int $now = null): int
     {
@@ -106,7 +108,7 @@ final readonly class CleanupJanitor
                 continue;
             }
             $path = $tmpDir.'/'.$name;
-            if (in_array($path, $live, true)) {
+            if (in_array($path, $live, true) || self::isLiveDirectory($name)) {
                 continue;
             }
             $mtime = @filemtime($path);
@@ -123,9 +125,21 @@ final readonly class CleanupJanitor
         return $removed;
     }
 
+    /** True when the tmpDir entry is the live credential-free config or empty hooks dir of any worker. */
+    private static function isLiveDirectory(string $name): bool
+    {
+        return str_starts_with($name, ExecutionEnvironment::CONFIG_DIR_PREFIX)
+            || str_starts_with($name, GitNeutralizer::EMPTY_HOOKS_DIR_PREFIX);
+    }
+
     /** Remove the PHPStan cache when it outgrows the configured size cap; returns whether it was removed. */
     public function removeOversizedPhpstanCache(string $tmpDir, int $maxBytes): bool
     {
+        // The phpstan cache is shared by every worker; evict it only while no job holds a worker slot
+        // with an executing engine, so a sibling worker's phpstan run never loses its cache mid-run.
+        if ($this->store->hasRunningJobs()) {
+            return false;
+        }
         $phpstan = $tmpDir.'/phpstan';
         if (is_link($phpstan)) {
             // A symlink is not a real cache: unlink the link itself, never the target it points at.

@@ -69,4 +69,27 @@ final class InstanceLockTest extends TestCase
         $first->release();
         $second->release();
     }
+
+    public function testDistinctSlotsDoNotContendOnTheSameLock(): void
+    {
+        $slotOne = new InstanceLock($this->stateDir, 1);
+        $slotTwo = new InstanceLock($this->stateDir, 2);
+
+        self::assertTrue($slotOne->acquire());
+        self::assertTrue($slotTwo->acquire(), 'A second pool slot must acquire its own lock.');
+        $slotOne->release();
+        $slotTwo->release();
+    }
+
+    public function testSlotOneKeepsTheHistoricalLockPath(): void
+    {
+        self::assertSame($this->stateDir.'/coder-worker.lock', InstanceLock::path($this->stateDir, 1));
+        self::assertSame($this->stateDir.'/coder-worker-2.lock', InstanceLock::path($this->stateDir, 2));
+    }
+
+    public function testANonPositiveSlotIsRejected(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        new InstanceLock($this->stateDir, 0);
+    }
 }

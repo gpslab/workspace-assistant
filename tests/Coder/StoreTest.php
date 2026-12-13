@@ -39,8 +39,8 @@ final class StoreTest extends TestCase
         self::assertFileExists($this->dir.'/state.sqlite');
         self::assertFileExists($this->dir.'/coder.sqlite');
         self::assertSame($this->dir.'/coder.sqlite', $other->path());
-        self::assertSame(14, $other->schemaVersion());
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], $other->migrationVersions());
+        self::assertSame(15, $other->schemaVersion());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], $other->migrationVersions());
         self::assertSame(
             ['journal_mode' => 'wal', 'busy_timeout' => 4321, 'foreign_keys' => 1],
             $other->connectionSettings()
@@ -100,7 +100,7 @@ final class StoreTest extends TestCase
     {
         $this->store->enqueue('example/repo', 'coder/one');
         $this->store->reconnect();
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], $this->store->migrationVersions());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], $this->store->migrationVersions());
         self::assertCount(1, $this->store->jobs());
 
         $this->store->disconnect();
@@ -125,11 +125,13 @@ final class StoreTest extends TestCase
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN do_it_label_resolved_at');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN retry_after');
         $pdo->exec('DROP TABLE coder_notifications');
+        $pdo->exec('ALTER TABLE coder_workers DROP COLUMN refusal_reason');
+        $pdo->exec('ALTER TABLE coder_workers DROP COLUMN refused_at');
         $pdo->exec('DELETE FROM coder_schema_migrations WHERE version >= 2');
         $pdo = null;
 
         $upgraded = new Store($this->dir);
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], $upgraded->migrationVersions());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], $upgraded->migrationVersions());
         $index = $upgraded->connectionSettings();
         self::assertSame('wal', $index['journal_mode']);
         $pdo = new \PDO('sqlite:'.$this->dir.'/coder.sqlite');
@@ -155,12 +157,14 @@ final class StoreTest extends TestCase
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN retry_after');
         $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN cleanup_claimed_at');
         $pdo->exec('DROP TABLE coder_notifications');
+        $pdo->exec('ALTER TABLE coder_workers DROP COLUMN refusal_reason');
+        $pdo->exec('ALTER TABLE coder_workers DROP COLUMN refused_at');
         $pdo->exec('DELETE FROM coder_schema_migrations WHERE version >= 9');
         $pdo->exec("INSERT INTO coder_jobs (repository, branch, state, current_head, controller_worker_id, controller_lease_token, lease_expires_at, created_at, updated_at) VALUES ('example/repo', 'coder/owned', 'waiting_ci_review', 'head-sha', 1, 'controller-token', 400, 100, 100)");
         $pdo = null;
 
         $upgraded = new Store($this->dir);
-        self::assertSame(14, $upgraded->schemaVersion());
+        self::assertSame(15, $upgraded->schemaVersion());
         $backfilled = $upgraded->controllerLease(1, 1);
         self::assertNotNull($backfilled, 'Migration 9 must backfill the controller lease for an owned row.');
         self::assertSame(1, $backfilled['worker_id']);
@@ -195,7 +199,7 @@ final class StoreTest extends TestCase
 
         try {
             $results = $this->concurrently([$open, $open]);
-            self::assertSame([14, 14], array_column($results, 'version'));
+            self::assertSame([15, 15], array_column($results, 'version'));
             self::assertSame(['wal', 'wal'], array_column(array_column($results, 'settings'), 'journal_mode'));
             self::assertSame([2345, 2345], array_column(array_column($results, 'settings'), 'busy_timeout'));
 
@@ -379,6 +383,37 @@ final class StoreTest extends TestCase
         self::assertSame($second, $next['job_id']);
         self::assertSame(1, $next['worker_id']);
         self::assertSame($second, $this->worker(1)['active_job_id']);
+    }
+
+    public function testAStuckControllerOwnedJobDoesNotBlockOtherWorkersInAPool(): void
+    {
+        $this->store->registerWorker(1);
+        $this->store->registerWorker(2);
+        $this->store->registerWorker(3);
+        $first = $this->store->enqueue('example/repo', 'coder/a');
+        $second = $this->store->enqueue('example/repo', 'coder/b');
+        $third = $this->store->enqueue('example/repo', 'coder/c');
+
+        // Worker 1 takes the first job, records a publication request and becomes controller-owned
+        // (its PR now "waits"); the worker slot is released at that boundary.
+        $lease = $this->store->assign(1, 20, 100);
+        self::assertNotNull($lease);
+        self::assertSame($first, $lease['job_id']);
+        self::assertTrue($this->store->updateContext($first, 1, $lease['lease_token'], currentHead: 'head-a', diagnostics: [
+            'prompt' => 'Implement', 'local_result' => ['kind' => 'publication_request'],
+        ], now: 101));
+        self::assertTrue($this->store->transition($first, Store::AWAITING_ACTION, 1, $lease['lease_token'], 102));
+        self::assertSame(Store::AWAITING_ACTION, $this->job($first)['state']);
+        self::assertNull($this->job($first)['worker_id']);
+
+        // The stuck first job does not block the other two free workers from progressing.
+        $b = $this->store->assign(2, 20, 103);
+        $c = $this->store->assign(3, 20, 103);
+        self::assertNotNull($b);
+        self::assertNotNull($c);
+        self::assertSame($second, $b['job_id']);
+        self::assertSame($third, $c['job_id']);
+        self::assertSame(Store::AWAITING_ACTION, $this->job($first)['state'], 'The waiting job is untouched by sibling dispatch.');
     }
 
     public function testReleasedControllerOwnedJobIsNotReconciled(): void
@@ -966,6 +1001,113 @@ final class StoreTest extends TestCase
 
         self::assertCount(1, $won, 'A free worker wins once; the competing process sees no capacity.');
         self::assertCount(1, $this->store->jobs(Store::STARTING));
+        self::assertCount(1, $this->store->jobs(Store::QUEUED));
+    }
+
+    public function testGlobalConcurrencyLimitRefusesAssignmentBeyondTheCeiling(): void
+    {
+        $this->store->registerWorker(1);
+        $this->store->registerWorker(2);
+        $this->store->enqueue('example/repo', 'coder/one');
+        $this->store->enqueue('example/repo', 'coder/two');
+
+        $first = $this->store->assign(1, 30, 100, globalLimit: 1);
+        self::assertNotNull($first, 'The first job is admitted within the global limit.');
+
+        // A free worker is available, but the global limit already admits one active job.
+        self::assertNull($this->store->assign(2, 30, 100, globalLimit: 1), 'The global limit blocks a second active job.');
+        self::assertCount(1, $this->store->jobs(Store::STARTING));
+        self::assertCount(1, $this->store->jobs(Store::QUEUED));
+    }
+
+    public function testPerRepositoryConcurrencyLimitAdmitsIndependentRepositories(): void
+    {
+        $this->store->registerWorker(1);
+        $this->store->registerWorker(2);
+        $this->store->enqueue('example/one', 'coder/one');
+        $this->store->enqueue('example/one', 'coder/two');
+        $this->store->enqueue('example/two', 'coder/three');
+
+        $first = $this->store->assign(1, 30, 100, repositoryLimit: 1);
+        self::assertNotNull($first);
+        self::assertSame('example/one', $this->job($first['job_id'])['repository']);
+
+        // The second job of the same repository is blocked, but the independent repository is admitted.
+        $other = $this->store->assign(2, 30, 100, repositoryLimit: 1);
+        self::assertNotNull($other, 'An independent repository is admitted within its own per-repository limit.');
+        self::assertSame('example/two', $this->job($other['job_id'])['repository']);
+        self::assertCount(1, $this->store->jobs(Store::QUEUED), 'The second job of example/one stays queued.');
+    }
+
+    public function testWaitingControllerOwnedJobsDoNotCountAgainstTheRepositoryLimit(): void
+    {
+        $this->store->registerWorker(1);
+        $first = $this->store->enqueue('example/repo', 'coder/a');
+        $second = $this->store->enqueue('example/repo', 'coder/b');
+        $third = $this->store->enqueue('example/repo', 'coder/c');
+
+        // The first job runs, records a publication request and becomes controller-owned (no worker,
+        // no engine): it must stop counting against the per-repository limit.
+        $lease = $this->store->assign(1, 20, 100, repositoryLimit: 1);
+        self::assertNotNull($lease);
+        self::assertSame($first, $lease['job_id']);
+        self::assertTrue($this->store->updateContext($first, 1, $lease['lease_token'], currentHead: 'head-a', diagnostics: [
+            'prompt' => 'Implement', 'local_result' => ['kind' => 'publication_request'],
+        ], now: 101));
+        self::assertTrue($this->store->transition($first, Store::AWAITING_ACTION, 1, $lease['lease_token'], 102));
+        self::assertSame(Store::AWAITING_ACTION, $this->job($first)['state']);
+
+        $next = $this->store->assign(1, 20, 103, repositoryLimit: 1);
+        self::assertNotNull($next, 'An awaiting_action job must not block the next assignment under the per-repository limit.');
+        self::assertSame($second, $next['job_id']);
+
+        // The second job then waits for CI/review; the third must still be admitted.
+        self::assertTrue($this->store->updateContext($second, 1, $next['lease_token'], currentHead: 'head-b', diagnostics: [
+            'prompt' => 'Implement', 'local_result' => ['kind' => 'publication_request'],
+        ], now: 104));
+        self::assertTrue($this->store->transition($second, Store::AWAITING_ACTION, 1, $next['lease_token'], 105));
+        $controller = $this->store->controllerLease($second, 1);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->transitionToWaitingCiReview($second, 1, $controller['token'], 106));
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->job($second)['state']);
+
+        $thirdLease = $this->store->assign(1, 20, 107, repositoryLimit: 1);
+        self::assertNotNull($thirdLease, 'A waiting_ci_review job must not block the next assignment under the per-repository limit.');
+        self::assertSame($third, $thirdLease['job_id']);
+    }
+
+    public function testConcurrentDispatchNeverExceedsTheGlobalLimit(): void
+    {
+        $this->store->registerWorker(1);
+        $this->store->registerWorker(2);
+        $this->store->registerWorker(3);
+        $this->store->enqueue('example/repo', 'coder/one');
+        $this->store->enqueue('example/repo', 'coder/two');
+        $this->store->enqueue('example/repo', 'coder/three');
+
+        $results = $this->concurrentAssignments([1, 2, 3], globalLimit: 2);
+        $won = array_values(array_filter($results, static fn (array $result): bool => $result['lease'] !== null));
+
+        self::assertCount(2, $won, 'The transactional global limit admits exactly two jobs under simultaneous dispatch.');
+        self::assertCount(2, $this->store->jobs(Store::STARTING));
+        self::assertCount(1, $this->store->jobs(Store::QUEUED));
+    }
+
+    public function testConcurrentDispatchNeverExceedsThePerRepositoryLimit(): void
+    {
+        $this->store->registerWorker(1);
+        $this->store->registerWorker(2);
+        $this->store->registerWorker(3);
+        $this->store->enqueue('example/one', 'coder/one');
+        $this->store->enqueue('example/one', 'coder/two');
+        $this->store->enqueue('example/two', 'coder/three');
+
+        $results = $this->concurrentAssignments([1, 2, 3], repositoryLimit: 1);
+        $won = array_values(array_filter($results, static fn (array $result): bool => $result['lease'] !== null));
+
+        self::assertCount(2, $won, 'Each repository admits at most one job under simultaneous dispatch.');
+        $startingRepos = array_map(fn (int $id): string => (string) $this->job($id)['repository'], array_column($this->store->jobs(Store::STARTING), 'id'));
+        self::assertSame(['example/one', 'example/two'], $startingRepos, 'No repository is oversubscribed.');
         self::assertCount(1, $this->store->jobs(Store::QUEUED));
     }
 
@@ -1585,12 +1727,12 @@ final class StoreTest extends TestCase
      *
      * @return list<array{lease:array<string, mixed>|null}>
      */
-    private function concurrentAssignments(array $workerIds): array
+    private function concurrentAssignments(array $workerIds, ?int $globalLimit = null, ?int $repositoryLimit = null): array
     {
-        $operations = array_map(fn (int $workerId): \Closure => function () use ($workerId): array {
+        $operations = array_map(fn (int $workerId): \Closure => function () use ($workerId, $globalLimit, $repositoryLimit): array {
             $store = new Store($this->dir);
 
-            return ['lease' => $store->assign($workerId, 30, 100)];
+            return ['lease' => $store->assign($workerId, 30, 100, $globalLimit, $repositoryLimit)];
         }, $workerIds);
 
         return $this->concurrently($operations);

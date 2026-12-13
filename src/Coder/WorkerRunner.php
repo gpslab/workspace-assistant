@@ -15,6 +15,11 @@ use GpsLab\WorkspaceAssistant\Log;
  * It owns the single-instance lock, the persisted worker identity and the wiring of the
  * ResourceAdmission preflight into the Worker. The credential refusal happens before this class is
  * constructed (see {@see WorkerGuard}), so the Worker it builds only ever sees a clean environment.
+ *
+ * In a pool each worker is a distinct process running its own {@see WorkerRunner} with a distinct
+ * `$slot`; the slot scopes the instance lock and the persisted worker identity so concurrent
+ * workers never contend on the same files. Only slot 1 runs the cleanup janitor, keeping the
+ * tmpDir age/size sweeps single-threaded while the other workers may have live engine processes.
  */
 final class WorkerRunner
 {
@@ -32,8 +37,12 @@ final class WorkerRunner
         private readonly ?\Closure $clock = null,
         private readonly int $sleepSeconds = 5,
         private readonly int $janitorIntervalSeconds = 60,
+        private readonly int $slot = 1,
     ) {
-        $this->lock = new InstanceLock($this->config->stateDir);
+        if ($slot < 1) {
+            throw new \InvalidArgumentException('A worker slot must be positive.');
+        }
+        $this->lock = new InstanceLock($this->config->stateDir, $this->slot);
     }
 
     /** @return int the process exit code (0 clean stop, 2 a second instance is already running) */
@@ -46,7 +55,7 @@ final class WorkerRunner
         }
 
         try {
-            $workerId = (new WorkerIdentity($this->config->stateDir))->load($this->store, $this->clock);
+            $workerId = (new WorkerIdentity($this->config->stateDir, $this->slot))->load($this->store, $this->clock);
             $stop = $this->stopFlag ?? (static fn (): bool => false);
             $worker = new Worker(
                 $this->config,
@@ -68,7 +77,7 @@ final class WorkerRunner
                     // logged and the loop retries after the bounded sleep.
                     Log::line('warning: coder worker iteration failed: '.$e->getMessage());
                 }
-                if (microtime(true) - $lastJanitor >= $this->janitorIntervalSeconds) {
+                if ($this->slot === 1 && microtime(true) - $lastJanitor >= $this->janitorIntervalSeconds) {
                     $this->janitor($janitor);
                     $lastJanitor = microtime(true);
                 }

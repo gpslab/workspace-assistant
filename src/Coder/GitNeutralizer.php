@@ -29,6 +29,10 @@ namespace GpsLab\WorkspaceAssistant\Coder;
  */
 final class GitNeutralizer
 {
+    /** Filename prefix of the empty git hooks directory, shared with the cleanup janitor so it never
+     *  evicts a live directory of any worker (not just this process). */
+    public const string EMPTY_HOOKS_DIR_PREFIX = 'workspace-assistant-empty-hooks-';
+
     /** Command-executing / network-redirecting keys and their safe value for the used subcommands. */
     private const array NEUTRALIZED = [
         // Hooks run for commit, push, checkout and worktree operations. Pointing core.hooksPath at a
@@ -229,7 +233,7 @@ final class GitNeutralizer
         if (self::$emptyHooks !== null) {
             return self::$emptyHooks;
         }
-        $directory = sys_get_temp_dir().'/workspace-assistant-empty-hooks-'.bin2hex(random_bytes(16));
+        $directory = sys_get_temp_dir().'/'.self::EMPTY_HOOKS_DIR_PREFIX.bin2hex(random_bytes(16));
         if (!mkdir($directory, 0700, true) && !is_dir($directory)) {
             throw new \RuntimeException('Unable to create the empty git hooks directory.');
         }

@@ -212,6 +212,50 @@ final class CleanupJanitorTest extends TestCase
         }
     }
 
+    public function testRemoveExpiredTmpDirPreservesEveryWorkersLiveDirectories(): void
+    {
+        mkdir($this->tmpDir, 0700, true);
+        // A sibling worker's live directories carry a different random suffix than this process's
+        // statics; only the shared filename prefix marks them as live, so the janitor must skip them
+        // by prefix, not by this process's exact path.
+        $siblingConfig = $this->tmpDir.'/workspace-assistant-coder-config-'.bin2hex(random_bytes(16));
+        $siblingHooks = $this->tmpDir.'/workspace-assistant-empty-hooks-'.bin2hex(random_bytes(16));
+        mkdir($siblingConfig.'/gh', 0700, true);
+        mkdir($siblingHooks, 0700, true);
+        touch($siblingConfig, time() - 7200);
+        touch($siblingHooks, time() - 7200);
+        $stale = $this->tmpDir.'/claude-run-stale';
+        mkdir($stale, 0700, true);
+        touch($stale, time() - 7200);
+
+        $janitor = new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot);
+        self::assertSame(1, $janitor->removeExpiredTmpDir($this->tmpDir, 3600));
+        self::assertDirectoryExists($siblingConfig, 'A sibling worker\'s live credential-free config directory must survive.');
+        self::assertDirectoryExists($siblingHooks, 'A sibling worker\'s live empty git hooks directory must survive.');
+        self::assertDirectoryDoesNotExist($stale, 'Ordinary stale scratch is still removed.');
+    }
+
+    public function testRemoveOversizedPhpstanCacheIsSkippedWhileAJobIsRunning(): void
+    {
+        mkdir($this->tmpDir, 0700, true);
+        $phpstan = $this->tmpDir.'/phpstan';
+        mkdir($phpstan.'/cache/ab/cd', 0700, true);
+        file_put_contents($phpstan.'/resultCache.php', str_repeat('x', 1000));
+        file_put_contents($phpstan.'/cache/ab/cd/blob', str_repeat('x', 1000));
+
+        // A running job holds a worker slot with an executing engine; the shared phpstan cache must
+        // not be evicted from under it (a sibling worker may be running phpstan in it).
+        $workerId = $this->store->registerWorker(null, 100);
+        $id = $this->store->enqueue('acme/repo', 'fixture', diagnostics: ['prompt' => 'x'], now: 100);
+        $lease = $this->store->assign($workerId, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->transition($id, Store::RUNNING, $workerId, $lease['lease_token'], 101));
+
+        $janitor = new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot);
+        self::assertFalse($janitor->removeOversizedPhpstanCache($this->tmpDir, 1500));
+        self::assertDirectoryExists($phpstan, 'The shared PHPStan cache must survive while a job is running.');
+    }
+
     public function testRemoveExpiredTmpDirTreatsTheTmpDirPathLiterallyNotAsAGlob(): void
     {
         // A tmpDir path containing a glob metacharacter must not leak the age cleanup into sibling

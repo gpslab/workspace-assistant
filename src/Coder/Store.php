@@ -271,6 +271,10 @@ final class Store
         14 => <<<'SQL'
             ALTER TABLE coder_jobs ADD COLUMN cleanup_claimed_at INTEGER;
             SQL,
+        15 => <<<'SQL'
+            ALTER TABLE coder_workers ADD COLUMN refusal_reason TEXT;
+            ALTER TABLE coder_workers ADD COLUMN refused_at INTEGER;
+            SQL,
     ];
 
     private ?\PDO $pdo = null;
@@ -370,6 +374,38 @@ final class Store
     }
 
     /**
+     * Record the last resource-admission refusal on a worker slot, so the read-only status report can
+     * distinguish a worker that is idle because it is healthy from one that is idle because the
+     * resource admission preflight refused to start the next job.
+     */
+    public function recordWorkerRefusal(int $workerId, string $reason, ?int $now = null): bool
+    {
+        if ($reason === '') {
+            throw new \InvalidArgumentException('A coder admission refusal needs a reason.');
+        }
+        $now ??= time();
+        $stmt = $this->connection()->prepare(
+            'UPDATE coder_workers SET refusal_reason = :reason, refused_at = :now, updated_at = :now WHERE id = :worker'
+        );
+        $stmt->execute(['reason' => $reason, 'now' => $now, 'worker' => $workerId]);
+
+        return $stmt->rowCount() === 1;
+    }
+
+    /** Clear a worker slot's recorded admission refusal once the preflight admits again. */
+    public function clearWorkerRefusal(int $workerId, ?int $now = null): bool
+    {
+        $now ??= time();
+        $stmt = $this->connection()->prepare(
+            'UPDATE coder_workers SET refusal_reason = NULL, refused_at = NULL, updated_at = :now
+              WHERE id = :worker AND refusal_reason IS NOT NULL'
+        );
+        $stmt->execute(['now' => $now, 'worker' => $workerId]);
+
+        return $stmt->rowCount() === 1;
+    }
+
+    /**
      * @param array<string, mixed> $diagnostics
      */
     public function enqueue(
@@ -435,7 +471,22 @@ final class Store
         return array_values(array_map(self::jobRow(...), $stmt->fetchAll()));
     }
 
-    /** @return array{id:int, active_job_id:?int, created_at:int, updated_at:int}|null */
+    /**
+     * True while any job holds the resource-holding `starting`/`running` states — a worker slot with
+     * an executing engine. The cleanup janitor uses this to avoid evicting the shared PHPStan cache
+     * while a sibling worker's engine may be running phpstan inside it.
+     */
+    public function hasRunningJobs(): bool
+    {
+        $stmt = $this->connection()->prepare(
+            "SELECT 1 FROM coder_jobs WHERE state IN ('starting', 'running') LIMIT 1"
+        );
+        $stmt->execute();
+
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /** @return array{id:int, active_job_id:?int, created_at:int, updated_at:int, refusal_reason:?string, refused_at:?int}|null */
     public function worker(int $workerId): ?array
     {
         $stmt = $this->connection()->prepare('SELECT * FROM coder_workers WHERE id = :id');
@@ -445,7 +496,7 @@ final class Store
         return $row === false ? null : self::workerRow($row);
     }
 
-    /** @return list<array{id:int, active_job_id:?int, created_at:int, updated_at:int}> */
+    /** @return list<array{id:int, active_job_id:?int, created_at:int, updated_at:int, refusal_reason:?string, refused_at:?int}> */
     public function workers(): array
     {
         $rows = $this->query($this->connection(), 'SELECT * FROM coder_workers ORDER BY id')->fetchAll();
@@ -458,24 +509,51 @@ final class Store
      * active job. A supplied worker id restricts assignment to that worker; otherwise the lowest
      * free worker id is selected. No rows are changed when either side is unavailable.
      *
+     * The optional global and per-repository limits bound the number of concurrently running engine
+     * jobs. Only the resource-holding states count — `starting` and `running`, where a worker holds
+     * the slot and an engine is executing. `reconciling` (no worker), `waiting_ci_review` and
+     * `awaiting_action` (controller-owned, no worker and no engine) are deliberately excluded, so a
+     * PR waiting for review or a human decision never blocks dispatch. The limits are enforced inside
+     * the same immediate transaction, so simultaneous dispatches from independent workers can never
+     * oversubscribe either limit. A null limit means unlimited.
+     *
      * @return array{job_id:int, worker_id:int, lease_token:string, lease_generation:int, lease_expires_at:int}|null
      */
-    public function assign(?int $workerId = null, int $leaseSeconds = 300, ?int $now = null): ?array
+    public function assign(?int $workerId = null, int $leaseSeconds = 300, ?int $now = null, ?int $globalLimit = null, ?int $repositoryLimit = null): ?array
     {
         if ($leaseSeconds < 1) {
             throw new \InvalidArgumentException('A lease must have a positive duration.');
         }
+        if ($globalLimit !== null && $globalLimit < 1) {
+            throw new \InvalidArgumentException('The global concurrency limit must be positive.');
+        }
+        if ($repositoryLimit !== null && $repositoryLimit < 1) {
+            throw new \InvalidArgumentException('The per-repository concurrency limit must be positive.');
+        }
         $now ??= time();
-        $lease = $this->transaction(function (\PDO $pdo) use ($workerId, $leaseSeconds, $now): ?array {
+        $lease = $this->transaction(function (\PDO $pdo) use ($workerId, $leaseSeconds, $now, $globalLimit, $repositoryLimit): ?array {
             $worker = $this->freeWorker($pdo, $workerId);
             if ($worker === null) {
                 return null;
             }
             $select = $pdo->prepare(
-                "SELECT id FROM coder_jobs WHERE state = 'queued' AND cancellation_requested = 0
-                   AND (retry_after IS NULL OR retry_after <= :now) ORDER BY id LIMIT 1"
+                <<<'SQL'
+                SELECT j.id FROM coder_jobs j
+                 WHERE j.state = 'queued' AND j.cancellation_requested = 0
+                   AND (j.retry_after IS NULL OR j.retry_after <= :now)
+                   AND (:global_limit IS NULL OR (
+                       SELECT COUNT(*) FROM coder_jobs a
+                        WHERE a.state IN ('starting', 'running')
+                   ) < CAST(:global_limit AS INTEGER))
+                   AND (:repository_limit IS NULL OR (
+                       SELECT COUNT(*) FROM coder_jobs a
+                        WHERE a.repository = j.repository
+                          AND a.state IN ('starting', 'running')
+                   ) < CAST(:repository_limit AS INTEGER))
+                 ORDER BY j.id LIMIT 1
+                SQL
             );
-            $select->execute(['now' => $now]);
+            $select->execute(['now' => $now, 'global_limit' => $globalLimit, 'repository_limit' => $repositoryLimit]);
             $jobId = $select->fetchColumn();
             if ($jobId === false) {
                 return null;
@@ -2413,7 +2491,7 @@ final class Store
     }
 
     /** @param array<string, mixed> $row
-     * @return array{id:int, active_job_id:?int, created_at:int, updated_at:int}
+     * @return array{id:int, active_job_id:?int, created_at:int, updated_at:int, refusal_reason:?string, refused_at:?int}
      */
     private static function workerRow(array $row): array
     {
@@ -2422,6 +2500,8 @@ final class Store
             'active_job_id' => $row['active_job_id'] === null ? null : (int) $row['active_job_id'],
             'created_at' => (int) $row['created_at'],
             'updated_at' => (int) $row['updated_at'],
+            'refusal_reason' => $row['refusal_reason'] === null ? null : (string) $row['refusal_reason'],
+            'refused_at' => $row['refused_at'] === null ? null : (int) $row['refused_at'],
         ];
     }
 
