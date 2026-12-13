@@ -44,7 +44,7 @@ Telegram getUpdates (long poll)
                                 ├─ dirty tree? ──► pause the queue, offer commit / discard (AUTO_COMMIT=1 only)
                                 ├─ git pull --rebase (+ sub-repositories) ──fail──► retry in 60 s (AUTO_COMMIT=1; with 0 only sub-repositories)
                                 ├─ download incoming files
-                                └─ ClaudeRunner::start (claude -p --resume <session>)
+                                └─ JobRunner::launchJob (engine CLI, resumes <session>)
                                          │
             ┌── the loop keeps polling Telegram (so /cancel works) ──┐
             ▼                                                        │
@@ -496,7 +496,7 @@ removed comes back.
 ## Epics in one paragraph
 
 An epic is an author-approved set of GitHub tasks. The `Orchestrator` polls GitHub every `EPIC_POLL_SECONDS` seconds after the previous pass ends,
-queues an isolated `claude -p` run (`kind = epic`, no `--resume`, a signal file in
+queues an isolated run of the engine CLI (`kind = epic`, no session resume, a signal file in
 `WORKSPACE_ASSISTANT_EPIC_SIGNAL`) only when judgement is needed, and performs the deterministic steps
 (labels, merges, releases) itself under `Epic\Gates`/`Epic\MergeGate`. Judgement calls follow
 `prompts/epic_runbook.md.dist`. Everything else is in [../EPICS.md](../EPICS.md).

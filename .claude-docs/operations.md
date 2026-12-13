@@ -62,7 +62,7 @@ Telegram allows **one** active `getUpdates` poller per bot token. Two processes 
 
 ## `gh` authentication and monitoring
 
-`gh` (GitHub CLI) is a dependency of the bot's environment: `claude -p` calls it (issues, PRs) and so
+`gh` (GitHub CLI) is a dependency of the bot's environment: the engine CLI calls it (issues, PRs) and so
 does the PHP code of the `Orchestrator` (`GhClient`, polled every `EPIC_POLL_SECONDS` seconds). `gh` must be authorized as
 `<bot-user>`. A token can be invalidated independently of the bot (revoked app access, password change,
 organization token rotation, stricter 2FA/SSO). Symptom: `gh auth status` prints `X Failed to log in`.
@@ -79,7 +79,7 @@ sudo -u <bot-user> -H gh auth status -h github.com   # confirm
 sudo -u <bot-user> -H gh auth login -h github.com    # re-authorize (interactive)
 ```
 
-No bot restart is needed: `gh` is invoked anew by every `claude -p` run and every orchestrator poll.
+No bot restart is needed: `gh` is invoked anew by every run of the engine CLI and every orchestrator poll.
 While the token is dead the `Orchestrator` does not poll epics; after 5 failures in a row it writes once
 into the epic topic. **Exception:** the epic marker author login is cached for the process lifetime
 (`gh api user`), so after logging in as a **different** account, restart the bot, otherwise all epic
@@ -122,7 +122,7 @@ The bot is single-threaded: any blocking call freezes the whole loop.
 | Overall claude timeout          | `ClaudeRunner` | `CLAUDE_TIMEOUT`, `0` (off) by default; `>0` caps the whole call                           |
 | Job released before delivery    | `JobRunner::poll` | `finishJobState()` runs before sending to Telegram, so a delivery failure leaves no stuck job |
 
-**Subagents and the stall timeout.** Subagents run inside the same `claude -p` process and emit almost
+**Subagents and the stall timeout.** Subagents run inside the same engine CLI process and emit almost
 nothing to the parent's output for minutes. The stall timeout is the only safety net when
 `CLAUDE_TIMEOUT=0`, so keep it generous; if a subagent legitimately needs longer, raise
 `CLAUDE_STALL_TIMEOUT`, do not set it to `0`.
