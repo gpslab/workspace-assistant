@@ -211,6 +211,28 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertSame(1, $this->driver(maxJobs: 1)->poll());
     }
 
+    public function testPollProcessesControllerJobsRoundRobinNotStarvingTheNewest(): void
+    {
+        // Three controller-owned jobs with maxJobs=2. An `id ASC` order reprocesses the two lowest
+        // ids on every pass and the newest (highest id) job is never reached: its PR is never
+        // published and its lease expires unrenewed. Least-recently-renewed ordering must instead
+        // give the newest job a turn on the second pass.
+        $this->minimalOwnedJob(11, 2);
+        $this->minimalOwnedJob(12, 3);
+        $newest = $this->minimalOwnedJob(13, 4);
+        $driver = $this->driver(maxJobs: 2, maxAttempts: 10);
+
+        self::assertSame(2, $driver->poll(), 'The first pass renews and processes the two oldest jobs.');
+
+        $this->now += 10;
+        self::assertSame(2, $driver->poll(), 'The second pass must reach the newest job.');
+
+        $job = $this->store->job($newest);
+        self::assertNotNull($job);
+        self::assertSame(1, $job['retry_count'], 'The newest job must be processed at least once, not starved.');
+        self::assertSame($this->now + 300, $job['controller_lease_expires_at'], 'The newest job lease is renewed when it is processed.');
+    }
+
     public function testOneFailingJobDoesNotBlockAnother(): void
     {
         // The failing job has the lower id, so it is processed first and must not stop the valid one.
