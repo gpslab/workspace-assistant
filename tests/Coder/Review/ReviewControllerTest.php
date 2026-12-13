@@ -577,6 +577,27 @@ final class ReviewControllerTest extends PublicationTestCase
         self::assertStringContainsString('Re-review the current head.', $comments[1]['body']);
     }
 
+    public function testPollDoesNotFlagAStaleReviewThatAlreadyDroveAFixRun(): void
+    {
+        $request = $this->publishedReadyJob();
+        $old = self::B; // the commit the review was left against, now outdated
+        $this->transport->reviews['acme/repo#70'] = [self::review(42, 'reviewer', $old, 'Fix this review.')];
+        // The review already drove a fix run against its own commit, so it is not the "landed after the
+        // head moved" race: its processed event for $old must suppress the stale-review comment.
+        $this->store->recordProcessedEvent(
+            'acme/repo', 'review:finding:'.$request->jobId.':'.$old.':review:42', $request->jobId, $this->now,
+        );
+
+        self::assertNull($this->reviewController()->poll($request));
+
+        // No stale-review comment is posted for a review the coder already acted on.
+        self::assertSame([], $this->transport->comments['acme/repo#70'] ?? []);
+        // Head-protection semantics are unchanged: the finding is still collected as outdated.
+        $findings = $this->store->findings($request->jobId);
+        self::assertCount(1, $findings);
+        self::assertTrue($findings[0]->outdated);
+    }
+
     public function testPollSkipsUntrustedInlineComments(): void
     {
         $request = $this->publishedReadyJob();
