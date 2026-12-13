@@ -780,7 +780,11 @@ managed repository or the retained execution diagnostics under `coder-state/code
 computes that canonical path itself (`realpath(worktree-root)/job-ID`) rather than trusting the stored
 `cleanup_path`: a second worker may have scheduled the cleanup under its own non-canonical temp
 transient root, and the janitor still completes the cleanup by removing the canonical worktree (or
-seeing it already absent), while the stored path is kept only as a logging hint. The worker
+seeing it already absent), while the stored path is kept only as a logging hint. After removing the
+canonical path the janitor prunes stale registrations and defers the completion (leaving the row
+pending) while the job's `coder/job-ID` branch is still checked out in any other worktree, so a
+resume is never reported complete until `git worktree add` of the canonical path could actually
+succeed. The worker
 schedules cleanup for failed and locally cancelled jobs; `LifecycleController` schedules it for merged
 and controller-cancelled jobs. `Store::scheduleCleanup()` accepts the three terminal states,
 `pendingCleanups()` lists scheduled-but-unfinished cleanups and `completeCleanup()` records a finished

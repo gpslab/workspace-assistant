@@ -276,6 +276,59 @@ final class CleanupJanitorTest extends TestCase
         self::assertNotNull($this->store->job($good)['cleanup_completed_at'] ?? null);
     }
 
+    public function testJanitorDefersCleanupWhileTheBranchIsCheckedOutElsewhere(): void
+    {
+        $this->initGitRepository();
+
+        $workerId = $this->store->registerWorker(null, 100);
+        $id = $this->store->enqueue('acme/repo', 'fixture', diagnostics: ['prompt' => 'x'], now: 100);
+        $lease = $this->store->assign($workerId, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->fail($id, $workerId, $lease['lease_token'], 'boom', [], 101));
+
+        // A second worker created the job's linked worktree under its own non-canonical temp root with
+        // the deterministic branch checked out; the canonical <worktreeRoot>/job-<id> never existed.
+        $tempPath = $this->root.'/coder-worker-cmd-tmp/job-'.$id;
+        mkdir(dirname($tempPath), 0700, true);
+        exec('git -C '.escapeshellarg($this->repository).' worktree add -q -b coder/job-'.$id.' '.escapeshellarg($tempPath).' 2>&1', $out, $code);
+        self::assertSame(0, $code, 'Failed to create the non-canonical linked worktree: '.implode("\n", $out));
+        self::assertFileExists($tempPath.'/.git', 'The non-canonical worktree must be a registered linked worktree.');
+        self::assertTrue($this->store->scheduleCleanup($id, $tempPath, 102));
+
+        $janitor = new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot);
+        self::assertSame([], $janitor->run(), 'Cleanup must be deferred while the branch is checked out elsewhere.');
+        self::assertNull($this->store->job($id)['cleanup_completed_at'] ?? null, 'Cleanup is not complete while the non-canonical worktree exists.');
+        self::assertNull($this->store->job($id)['cleanup_claimed_at'] ?? null, 'The deferred cleanup must release its claim for a later retry.');
+        self::assertDirectoryExists($tempPath, 'The non-canonical worktree is never deleted by the janitor.');
+    }
+
+    public function testAFailingCleanupDoesNotBlockLaterCleanups(): void
+    {
+        $this->initGitRepository();
+
+        // A row whose branch is still checked out in a non-canonical worktree cannot be cleaned yet;
+        // it must not stop the good row next to it.
+        $workerId = $this->store->registerWorker(null, 100);
+        $bad = $this->store->enqueue('acme/repo', 'fixture', diagnostics: ['prompt' => 'x'], now: 100);
+        $lease = $this->store->assign($workerId, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->fail($bad, $workerId, $lease['lease_token'], 'boom', [], 101));
+        $tempPath = $this->root.'/coder-worker-cmd-tmp/job-'.$bad;
+        mkdir(dirname($tempPath), 0700, true);
+        exec('git -C '.escapeshellarg($this->repository).' worktree add -q -b coder/job-'.$bad.' '.escapeshellarg($tempPath).' 2>&1', $out, $code);
+        self::assertSame(0, $code, 'Failed to create the non-canonical linked worktree: '.implode("\n", $out));
+        self::assertTrue($this->store->scheduleCleanup($bad, $tempPath, 102));
+
+        $good = $this->terminalJob('failed');
+
+        $janitor = new CleanupJanitor($this->store, $this->repository, $this->worktreeRoot);
+        self::assertSame([$good], $janitor->run(), 'A deferred cleanup must not block the good row.');
+        self::assertDirectoryDoesNotExist($this->worktreeRoot.'/job-'.$good, 'The good worktree must be removed.');
+        self::assertNotNull($this->store->job($good)['cleanup_completed_at'] ?? null, 'The good cleanup must be recorded.');
+        self::assertNull($this->store->job($bad)['cleanup_completed_at'] ?? null, 'The deferred cleanup stays pending.');
+        self::assertNull($this->store->job($bad)['cleanup_claimed_at'] ?? null, 'The deferred cleanup must release its claim for a later retry.');
+    }
+
     public function testJanitorSkipsANonTerminalJobWithStaleCleanupMarkers(): void
     {
         $id = $this->terminalJob('failed');
@@ -324,5 +377,16 @@ final class CleanupJanitorTest extends TestCase
         self::assertTrue($this->store->scheduleCleanup($id, $cleanupPath ?? $path, 102));
 
         return $id;
+    }
+
+    /** Turn the plain setUp repository directory into a real git checkout with one commit. */
+    private function initGitRepository(): void
+    {
+        exec('git init -q '.escapeshellarg($this->repository));
+        exec('git -C '.escapeshellarg($this->repository).' config user.email t@t.t');
+        exec('git -C '.escapeshellarg($this->repository).' config user.name test');
+        file_put_contents($this->repository.'/README.md', 'fixture');
+        exec('git -C '.escapeshellarg($this->repository).' add -A');
+        exec('git -C '.escapeshellarg($this->repository).' commit -qm init');
     }
 }

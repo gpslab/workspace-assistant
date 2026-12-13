@@ -167,7 +167,51 @@ final readonly class CleanupJanitor
         }
         self::removeTree($target);
 
+        if (!self::isGitRepository($repository)) {
+            return !is_dir($target);
+        }
+
+        // A second worker may have created the job's linked worktree under its own non-canonical
+        // temp root with the deterministic branch checked out. Completing the cleanup while that
+        // worktree is still registered would let resumeJob() proceed and fail again at
+        // `git worktree add` ("already used by worktree at ..."), so prune the registrations whose
+        // directories are already gone (the temp root may have been removed by the tmp retention
+        // pass) and defer while the branch is still checked out anywhere else.
+        Process::run(['git', 'worktree', 'prune'], $repository, 60, ExecutionEnvironment::sanitize());
+        if (self::branchCheckedOutElsewhere($repository, 'refs/heads/'.Worktree::branch($jobId))) {
+            Log::line('warning: coder cleanup for job '.$jobId.' is deferred: its branch is still checked out in another worktree.');
+
+            return false;
+        }
+
         return !is_dir($target);
+    }
+
+    /** A git checkout has either a `.git` directory (main) or a `.git` file (linked worktree). */
+    private static function isGitRepository(string $repository): bool
+    {
+        return is_dir($repository.'/.git') || is_file($repository.'/.git');
+    }
+
+    /**
+     * True when the branch ref is still checked out in any worktree of $repository (for example a
+     * second worker's non-canonical temp worktree). A non-zero exit means there is no readable
+     * registry, so no linked worktree can be holding the branch.
+     */
+    private static function branchCheckedOutElsewhere(string $repository, string $branchRef): bool
+    {
+        $result = Process::run(['git', 'worktree', 'list', '--porcelain'], $repository, 60, ExecutionEnvironment::sanitize());
+        if ($result['exit'] !== 0) {
+            return false;
+        }
+        $needle = 'branch '.$branchRef;
+        foreach (preg_split('/\R/', $result['stdout']) ?: [] as $line) {
+            if ($line === $needle) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static function removeTree(string $path): void
