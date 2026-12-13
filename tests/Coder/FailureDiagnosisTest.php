@@ -93,18 +93,15 @@ final class FailureDiagnosisTest extends TestCase
         self::assertSame(Diagnosis::NOT_RETRYABLE, $diagnosis->originalVerdict, 'The raw verdict is preserved for observability.');
     }
 
-    public function testParseReclassifiesAnUnrecognizedNonEmptyFixTowardRetry(): void
-    {
-        $diagnosis = FailureDiagnosis::parse("Reason: upstream bug\nVerdict: not_retryable\nFix: escalate to the author\n");
-
-        self::assertNotNull($diagnosis);
-        self::assertSame(Diagnosis::RETRYABLE, $diagnosis->verdict, 'A non-placeholder fix fails toward retry, never an unhandled state.');
-        self::assertSame(Diagnosis::NOT_RETRYABLE, $diagnosis->originalVerdict);
-    }
-
     public function testParseKeepsNotRetryableWithARefusalPlaceholderFix(): void
     {
-        foreach (['none', 'n/a', 'not applicable', 'not needed', 'not possible', '-', '—'] as $fix) {
+        $refusals = [
+            'none', 'n/a', 'not applicable', 'not needed', 'not possible', '-', '—',
+            'None.', '`none`', 'N/A.', 'None needed', 'No code change', 'No fix', 'No change needed',
+            'none — needs a human decision', 'not applicable here', 'escalate to the author',
+        ];
+
+        foreach ($refusals as $fix) {
             $diagnosis = FailureDiagnosis::parse("Reason: needs a human decision\nVerdict: not_retryable\nFix: {$fix}\n");
 
             self::assertNotNull($diagnosis);

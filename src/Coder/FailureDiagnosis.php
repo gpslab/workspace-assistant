@@ -20,20 +20,38 @@ namespace GpsLab\WorkspaceAssistant\Coder;
 final class FailureDiagnosis
 {
     /**
-     * The `Fix` values that mean "no code change applies", so a `not_retryable` verdict with one of
-     * them is not re-classified. Compared trimmed and case-insensitively.
+     * The `Fix` tokens that mean "no code change applies", so a `not_retryable` verdict with one of
+     * them is not re-classified. A fix is a refusal when it equals a token or starts with one followed
+     * by a non-alphanumeric character, so "none needed" and "escalate to the author" are refusals too.
+     * The explicit "no change" tokens are what the prompt asks for; the action tokens (`escalate`,
+     * `ask`, `wait`, `rotate`) name human/upstream handoffs the retry engine cannot perform, not code
+     * changes. Matching is case-insensitive and ignores surrounding backticks/quotes and trailing
+     * punctuation.
      *
      * @var list<string>
      */
-    private const array REFUSAL_PLACEHOLDERS = [
+    private const array REFUSAL_TOKENS = [
         'none',
         'n/a',
         'not applicable',
         'not needed',
         'not possible',
-        '-',
-        '—',
+        'no code change',
+        'no change',
+        'no fix',
+        'escalate',
+        'ask',
+        'wait',
+        'rotate',
     ];
+
+    /**
+     * Single-character refusal placeholders matched exactly only, so a leading dash in an otherwise
+     * concrete fix is not mistaken for a refusal.
+     *
+     * @var list<string>
+     */
+    private const array REFUSAL_EXACT = ['-', '—'];
 
     /** @param array<string, mixed> $diagnostics */
     public static function prompt(string $lastError, array $diagnostics): string
@@ -122,6 +140,32 @@ final class FailureDiagnosis
 
     private static function isRefusalPlaceholder(string $fix): bool
     {
-        return in_array(mb_strtolower(trim($fix), 'UTF-8'), self::REFUSAL_PLACEHOLDERS, true);
+        $normalized = self::normalizeFix($fix);
+        if ($normalized === '') {
+            return false;
+        }
+        if (in_array($normalized, self::REFUSAL_EXACT, true)) {
+            return true;
+        }
+        foreach (self::REFUSAL_TOKENS as $token) {
+            if (str_starts_with($normalized, $token)
+                && (strlen($normalized) === strlen($token) || !ctype_alnum($normalized[strlen($token)]))
+            ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static function normalizeFix(string $fix): string
+    {
+        $fix = trim($fix);
+        // Strip surrounding quotes/backticks and trailing punctuation the same way normalizeVerdict()
+        // strips the verdict, so `none`, "none", None. and N/A. all normalize to a bare token.
+        $fix = trim($fix, " \t\n\r\0\x0B.,;:!?`'\"");
+        $fix = trim($fix);
+
+        return mb_strtolower($fix, 'UTF-8');
     }
 }
