@@ -90,6 +90,21 @@ final readonly class GhCliTransport implements GithubTransport
                     throw new GithubHttpException($status, self::endpoint($action, $repository, $parameters), self::runId($parameters), 'GitHub '.$action.' failed with HTTP '.$status.'.');
                 }
             }
+            if (in_array($action, ['self', 'probe'], true)) {
+                // The startup self/probe taxonomy: a timeout, a dropped connection or a rate limit is
+                // transient (retry with backoff), a definitive HTTP refusal is permanent (sticky disable).
+                // The exit code alone cannot tell them apart, so the process timeout is read explicitly
+                // and a rate limit is recognised by its status rather than lumped in with a bad token.
+                if ($result['timed_out']) {
+                    throw new GithubTransientException('GitHub '.$action.' timed out.');
+                }
+                $status = self::httpStatus($result['stderr']);
+                if ($status !== null && $status >= 400 && $status < 500 && !self::isRateLimited($status, $result['stderr'])) {
+                    throw new GithubPermanentException('GitHub '.$action.' failed with HTTP '.$status.'.');
+                }
+
+                throw new GithubTransientException('GitHub '.$action.' failed: '.trim($result['stderr']."\n".$result['stdout']));
+            }
             throw new \RuntimeException('GitHub '.$action.' failed: '.trim($result['stderr']."\n".$result['stdout']));
         }
         if (in_array($action, ['push', 'ready', 'delete_branch', 'add_label', 'remove_label', 'rerun_failed_jobs'], true)) {
@@ -164,6 +179,16 @@ final readonly class GhCliTransport implements GithubTransport
         }
 
         return (int) $matches[1];
+    }
+
+    /** A 429 is always a rate limit, and a 403 is one when its stderr names the limit; both clear on their own. */
+    private static function isRateLimited(int $status, string $stderr): bool
+    {
+        if ($status === 429) {
+            return true;
+        }
+
+        return $status === 403 && stripos($stderr, 'rate limit') !== false;
     }
 
     /** @param array<string, mixed> $parameters */

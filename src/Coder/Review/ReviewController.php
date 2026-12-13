@@ -70,7 +70,7 @@ final readonly class ReviewController
             $this->assertFindingTrusted($finding);
         }
         if ($reviewBody !== null) {
-            $error = $this->trust->reviewerMarkerError($this->trust->reviewerLogin, $reviewBody, $runId ?? '', $collectedHead);
+            $error = $this->trust->reviewerMarkerError($this->trust->reviewerLogin(), $reviewBody, $runId ?? '', $collectedHead);
             if ($error !== null) {
                 throw new \InvalidArgumentException($error);
             }

@@ -369,9 +369,13 @@ have an authorised login, but that is a lazy dependency, not a startup check: th
 and fails only on its first GitHub call.
 
 **Required to enable the controller pass.** These wire the publication, lifecycle, CI and trusted-review
-controllers. Missing or invalid `CODER_GITHUB_*`/`CODER_REVIEWER_GITHUB_*`, equal coder/reviewer logins or
-a failed repository probe log `warning: coder controller pass disabled` and keep the Bot running — only
-the controller pass is off; intake still starts and keeps creating jobs:
+controllers. Missing `CODER_GITHUB_*`/`CODER_REVIEWER_GITHUB_*` credentials or an empty
+`CODER_INTAKE_AUTHOR` log `warning: coder controller pass disabled` and keep the Bot running — only the
+controller pass is off; intake still starts and keeps creating jobs. The GitHub identity and read-access
+checks (distinct coder/reviewer logins, repository probes) run lazily on the first pass rather than at
+startup, so a transient GitHub outage makes the pass skip with a single warning and retry with backoff
+until GitHub answers, while a definitive refusal (a bad token, a lost repository, or equal
+coder/reviewer logins) hard-disables the pass with a single log:
 
 - `REPOSITORY_EXECUTORS` — the allowlist; at least one `owner/repository:coder` entry. Empty (the
   default) disables the controller pass.
@@ -482,8 +486,13 @@ refusal (protected path, secret, failed diff validation) ends the job immediatel
 reason, a safe comment and scheduled cleanup, and a transient failure is retried only up to
 `CODER_CONTROLLER_MAX_ATTEMPTS`. Before every gated write the pass reclaims or extends the
 controller lease, so a controller-owned job cannot hold the single worker slot past
-`CODER_LEASE_SECONDS`. A configuration or startup-validation failure disables only this pass with a
-warning and leaves the rest of the Bot running.
+`CODER_LEASE_SECONDS`. The identity and read-access validation runs lazily on the first pass rather
+than at startup, so a transient GitHub outage no longer disables the pass permanently: the pass skips
+with a single warning and retries with backoff, and once GitHub answers a later pass publishes the
+waiting jobs. A definitive refusal (a bad token, a lost repository, or equal coder/reviewer logins)
+hard-disables the pass with a single log, and a missing credential or an empty `CODER_INTAKE_AUTHOR`
+still disables the pass at startup — either way only this pass is off, with a warning, and the rest of
+the Bot keeps running.
 
 The coder client exposes two `eyes` reaction methods, `reactToIssue` (an issue) and
 `reactToReviewComment` (an inline review comment), which POST `content=eyes` to the issue- and

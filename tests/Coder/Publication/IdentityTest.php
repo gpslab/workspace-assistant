@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Tests\Coder\Publication;
 
+use GpsLab\WorkspaceAssistant\Coder\Github\GithubPermanentException;
 use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
 use GpsLab\WorkspaceAssistant\Coder\Github\NamedGithubClient;
 use GpsLab\WorkspaceAssistant\Coder\Github\StartupValidation;
@@ -37,7 +38,7 @@ final class IdentityTest extends PublicationTestCase
 
     public function testStartupValidatesDistinctActorsAndReadOnlyRepositoryProbes(): void
     {
-        (new StartupValidation($this->clients))->validate('human', ['acme/repo']);
+        (new StartupValidation($this->clients, 'human', ['acme/repo']))->validate();
 
         self::assertSame(['reviewer', 'coder', 'reviewer', 'coder'], array_column($this->transport->calls, 'actor'));
         self::assertSame(['self', 'self', 'probe', 'probe'], array_column($this->transport->calls, 'action'));
@@ -51,14 +52,21 @@ final class IdentityTest extends PublicationTestCase
             new NamedGithubClient($this->transport, new StaticCredentialProvider('shared', 'two', $this->stateDir.'/two')),
         );
 
-        $this->expectException(\RuntimeException::class);
+        $this->expectException(GithubPermanentException::class);
         $this->expectExceptionMessage('different actors');
-        (new StartupValidation($clients))->validate('human', []);
+        (new StartupValidation($clients, 'human', []))->validate();
+    }
+
+    public function testStartupRejectsATrustedHumanAliasedToAServiceUser(): void
+    {
+        $this->expectException(GithubPermanentException::class);
+        $this->expectExceptionMessage('service user');
+        (new StartupValidation($this->clients, 'human', [], ['reviewer']))->validate();
     }
 
     public function testStartupAllowsHumanToCoincideWithTheReviewer(): void
     {
-        (new StartupValidation($this->clientsWithLogins('human', 'coder')))->validate('human', ['acme/repo']);
+        (new StartupValidation($this->clientsWithLogins('human', 'coder'), 'human', ['acme/repo']))->validate();
 
         self::assertSame(['human', 'coder', 'human', 'coder'], array_column($this->transport->calls, 'actor'));
         self::assertSame(['self', 'self', 'probe', 'probe'], array_column($this->transport->calls, 'action'));
@@ -66,7 +74,7 @@ final class IdentityTest extends PublicationTestCase
 
     public function testStartupAllowsHumanToCoincideWithTheCoder(): void
     {
-        (new StartupValidation($this->clientsWithLogins('reviewer', 'human')))->validate('human', ['acme/repo']);
+        (new StartupValidation($this->clientsWithLogins('reviewer', 'human'), 'human', ['acme/repo']))->validate();
 
         self::assertSame(['reviewer', 'human', 'reviewer', 'human'], array_column($this->transport->calls, 'actor'));
         self::assertSame(['self', 'self', 'probe', 'probe'], array_column($this->transport->calls, 'action'));
@@ -75,9 +83,9 @@ final class IdentityTest extends PublicationTestCase
     public function testStartupLogsTheCoincidingHumanReviewerPair(): void
     {
         $messages = [];
-        (new StartupValidation($this->clientsWithLogins('human', 'coder'), static function (string $message) use (&$messages): void {
+        (new StartupValidation($this->clientsWithLogins('human', 'coder'), 'human', [], logger: static function (string $message) use (&$messages): void {
             $messages[] = $message;
-        }))->validate('human', []);
+        }))->validate();
 
         self::assertCount(1, $messages);
         self::assertStringContainsString('human and reviewer', $messages[0]);
@@ -86,9 +94,9 @@ final class IdentityTest extends PublicationTestCase
     public function testStartupLogsTheCoincidingHumanCoderPair(): void
     {
         $messages = [];
-        (new StartupValidation($this->clientsWithLogins('reviewer', 'human'), static function (string $message) use (&$messages): void {
+        (new StartupValidation($this->clientsWithLogins('reviewer', 'human'), 'human', [], logger: static function (string $message) use (&$messages): void {
             $messages[] = $message;
-        }))->validate('human', []);
+        }))->validate();
 
         self::assertCount(1, $messages);
         self::assertStringContainsString('human and coder', $messages[0]);
@@ -97,9 +105,9 @@ final class IdentityTest extends PublicationTestCase
     public function testStartupLogsNothingForThreeDistinctLogins(): void
     {
         $messages = [];
-        (new StartupValidation($this->clientsWithLogins('reviewer', 'coder'), static function (string $message) use (&$messages): void {
+        (new StartupValidation($this->clientsWithLogins('reviewer', 'coder'), 'human', [], logger: static function (string $message) use (&$messages): void {
             $messages[] = $message;
-        }))->validate('human', []);
+        }))->validate();
 
         self::assertSame([], $messages);
     }
@@ -110,7 +118,7 @@ final class IdentityTest extends PublicationTestCase
 
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('probe');
-        (new StartupValidation($this->clients))->validate('human', ['acme/repo']);
+        (new StartupValidation($this->clients, 'human', ['acme/repo']))->validate();
     }
 
     public function testSelfScopesReturnsTheParsedScopes(): void

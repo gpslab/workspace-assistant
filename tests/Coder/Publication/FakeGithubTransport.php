@@ -53,6 +53,8 @@ final class FakeGithubTransport implements GithubTransport
     public array $reruns = [];
     /** @var array<string, int> action => HTTP status to throw */
     public array $httpErrors = [];
+    /** @var array<string, \RuntimeException> action => transient/permanent exception to throw for self/probe taxonomy tests */
+    public array $selfProbeErrors = [];
     private int $nextPr = 70;
 
     public function call(string $action, string $repository, array $parameters, array $environment, int $timeoutSeconds): array
@@ -69,6 +71,9 @@ final class FakeGithubTransport implements GithubTransport
             }
         }
         $this->calls[] = ['actor' => $actor, 'action' => $action, 'repository' => $repository, 'parameters' => $parameters, 'push' => $push];
+        if (isset($this->selfProbeErrors[$action])) {
+            throw $this->selfProbeErrors[$action];
+        }
         if (isset($this->httpErrors[$action])) {
             throw new GithubHttpException($this->httpErrors[$action], 'repos/'.$repository.'/'.$action, self::fakeRunId($parameters), 'HTTP '.$this->httpErrors[$action]);
         }

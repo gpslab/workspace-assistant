@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Coder\Ci;
 
+use GpsLab\WorkspaceAssistant\Coder\Github\GithubClient;
 use GpsLab\WorkspaceAssistant\Coder\Github\GithubHttpException;
 use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 use GpsLab\WorkspaceAssistant\Coder\PublicationRequest;
 use GpsLab\WorkspaceAssistant\Coder\Store;
+use GpsLab\WorkspaceAssistant\Log;
 
 /**
  * Current-head CI readiness for one standalone coder pull request.
@@ -19,13 +21,13 @@ use GpsLab\WorkspaceAssistant\Coder\Store;
  * fail-closed `awaiting_action` with preserved evidence. All reads use the coder identity; the rerun
  * write uses the dedicated coder `CI_RERUN` action; readiness uses the C1d checked publication path.
  *
- * A bounded rerun is gated on a cached three-state `rerunCapability` probed at startup from the coder
- * token's `x-oauth-scopes` header: `can` reruns normally, `cannot` posts one explicit, idempotent PR
- * comment and moves to `awaiting_action` without calling `rerun-failed-jobs`, and `unknown` (a
- * fine-grained PAT or a failed probe) attempts the rerun with the existing 403 -> `forbidden` backstop
- * and never posts a false "insufficient permissions" comment.
+ * A bounded rerun is gated on a cached three-state `rerunCapability` resolved lazily on first use from
+ * the coder token's `x-oauth-scopes` header: `can` reruns normally, `cannot` posts one explicit,
+ * idempotent PR comment and moves to `awaiting_action` without calling `rerun-failed-jobs`, and
+ * `unknown` (a fine-grained PAT or a failed probe) attempts the rerun with the existing
+ * 403 -> `forbidden` backstop and never posts a false "insufficient permissions" comment.
  */
-final readonly class CiController
+final class CiController
 {
     private const string WAIT_ACTION = 'ci_wait';
     private const string RERUN_PREFIX = 'ci-rerun';
@@ -51,17 +53,22 @@ final readonly class CiController
     /** @var \Closure():int */
     private \Closure $clock;
 
-    /** @param \Closure():int|null $clock */
+    /** @var string|null resolved capability, or null until the first lazy probe */
+    private ?string $resolvedRerunCapability = null;
+
+    /** @param \Closure():int|null $clock
+     *  @param string|null $rerunCapability fixed capability for tests; null resolves lazily from the token */
     public function __construct(
-        private Store $store,
-        private IdentityRouter $clients,
-        private PublicationController $publication,
-        private CheckClassifier $classifier,
-        private Config $config,
+        private readonly Store $store,
+        private readonly IdentityRouter $clients,
+        private readonly PublicationController $publication,
+        private readonly CheckClassifier $classifier,
+        private readonly Config $config,
         ?\Closure $clock = null,
-        private string $rerunCapability = self::RERUN_UNKNOWN,
+        ?string $rerunCapability = null,
     ) {
         $this->clock = $clock ?? time(...);
+        $this->resolvedRerunCapability = $rerunCapability;
     }
 
     /**
@@ -85,10 +92,26 @@ final readonly class CiController
         return self::RERUN_CANNOT;
     }
 
-    /** The cached rerun capability probed once at startup. */
+    /**
+     * The three-state rerun capability, resolved lazily from the coder token on first use and cached.
+     * Composition therefore performs no network call; the probe runs only once the controller has
+     * validated its identities and read access, so an outage at startup can no longer cache `unknown`.
+     */
     public function rerunCapability(): string
     {
-        return $this->rerunCapability;
+        return $this->resolvedRerunCapability ??= self::probeRerunCapability($this->clients->coder);
+    }
+
+    /** A non-fatal network probe: a failure yields `unknown` plus a warning, never disables the lane. */
+    private static function probeRerunCapability(GithubClient $coder): string
+    {
+        try {
+            return self::resolveRerunCapability($coder->selfScopes());
+        } catch (\Throwable $e) {
+            Log::line('Coder rerun capability probe failed; treating rerun capability as unknown: '.$e->getMessage());
+
+            return self::RERUN_UNKNOWN;
+        }
     }
 
     public function poll(PublicationRequest $request): ?string
@@ -314,7 +337,7 @@ final readonly class CiController
         if ($reruns === []) {
             return null;
         }
-        if ($this->rerunCapability === self::RERUN_CANNOT) {
+        if ($this->rerunCapability() === self::RERUN_CANNOT) {
             return $this->noRerunPermission($request, $head, $base, $reruns);
         }
         $total = $this->store->publicationCount($repository, self::RERUN_PREFIX.":{$request->jobId}:{$head}:");

@@ -30,7 +30,7 @@ final class ReviewControllerTest extends PublicationTestCase
                 $this->store, $this->clients, new \GpsLab\WorkspaceAssistant\Coder\Publication\DiffGuard([]),
                 new \GpsLab\WorkspaceAssistant\Coder\Publication\Config('master'), fn (): int => $this->now,
             ),
-            $trust ?? new ReviewTrust('human', 'reviewer', 'coder'),
+            $trust ?? new ReviewTrust('human', $this->clients),
             new Config($maxDisputes),
             fn (): int => $this->now,
             $logger,
@@ -648,7 +648,7 @@ final class ReviewControllerTest extends PublicationTestCase
     public function testPollAcceptsAnAllowlistedHumanButSkipsAnUnlistedHuman(): void
     {
         $request = $this->publishedReadyJob();
-        $controller = $this->reviewController(3, new ReviewTrust('human', 'reviewer', 'coder', ['trusted-human']));
+        $controller = $this->reviewController(3, new ReviewTrust('human', $this->clients, ['trusted-human']));
         $this->transport->reviews['acme/repo#70'] = [
             self::review(40, 'human', $request->head, 'Author review.'),
             self::review(41, 'trusted-human', $request->head, 'Allowlisted human review.'),

@@ -9,6 +9,9 @@ use GpsLab\WorkspaceAssistant\Coder\Ci\CiController;
 use GpsLab\WorkspaceAssistant\Coder\Ci\Config as CiConfig;
 use GpsLab\WorkspaceAssistant\Coder\ControllerConfig;
 use GpsLab\WorkspaceAssistant\Coder\ControllerDriver;
+use GpsLab\WorkspaceAssistant\Coder\Github\GithubPermanentException;
+use GpsLab\WorkspaceAssistant\Coder\Github\GithubTransientException;
+use GpsLab\WorkspaceAssistant\Coder\Github\StartupValidation;
 use GpsLab\WorkspaceAssistant\Coder\NotificationDispatcher;
 use GpsLab\WorkspaceAssistant\Coder\Publication\CleanupScheduler;
 use GpsLab\WorkspaceAssistant\Coder\Publication\LabelReconciler;
@@ -31,7 +34,7 @@ use PHPUnit\Framework\Attributes\CoversClass;
 #[CoversClass(NotificationDispatcher::class)]
 final class ControllerDriverTest extends PublicationTestCase
 {
-    private function driver(?Routing $routing = null, int $maxJobs = 10, int $maxAttempts = 3, int $tickBudget = 100, ?NotificationDispatcher $notifications = null): ControllerDriver
+    private function driver(?Routing $routing = null, int $maxJobs = 10, int $maxAttempts = 3, int $tickBudget = 100, ?NotificationDispatcher $notifications = null, ?StartupValidation $validation = null, ?\Closure $logger = null): ControllerDriver
     {
         $routing ??= new Routing(['acme/repo' => 'coder']);
         $publication = $this->controller();
@@ -43,10 +46,12 @@ final class ControllerDriverTest extends PublicationTestCase
             $publication,
             new LifecycleController($this->store, $this->clients, $publication, new CleanupScheduler($this->store, $this->root.'/managed', $this->worktreeRoot), fn (): int => $this->now),
             new CiController($this->store, $this->clients, $publication, new CheckClassifier(), new CiConfig(), fn (): int => $this->now),
-            new ReviewController($this->store, $this->clients, $publication, new ReviewTrust('human', 'reviewer', 'coder'), new ReviewConfig(), fn (): int => $this->now),
+            new ReviewController($this->store, $this->clients, $publication, new ReviewTrust('human', $this->clients), new ReviewConfig(), fn (): int => $this->now),
             new LabelReconciler($this->store, $this->clients, $routing, fn (): int => $this->now),
             notifications: $notifications,
+            validation: $validation,
             clock: fn (): int => $this->now,
+            logger: $logger,
         );
     }
 
@@ -531,6 +536,124 @@ final class ControllerDriverTest extends PublicationTestCase
         } finally {
             exec('rm -rf '.escapeshellarg($dir));
         }
+    }
+
+    public function testFromEnvDisablesPassOnEmptyIntakeAuthor(): void
+    {
+        $dir = sys_get_temp_dir().'/coder-controller-fromenv-'.uniqid('', true);
+        mkdir($dir.'/state', 0775, true);
+        mkdir($dir.'/repo', 0775, true);
+        $envPath = $dir.'/coder.env';
+        file_put_contents($envPath, "REPOSITORY_EXECUTORS=acme/repo:coder\nCODER_INTAKE_AUTHOR=\nCODER_REVIEWER_GITHUB_LOGIN=reviewer\nCODER_REVIEWER_GITHUB_TOKEN=reviewer-token\nCODER_GITHUB_LOGIN=coder\nCODER_GITHUB_TOKEN=coder-token\n");
+        try {
+            // An empty intake author is a config error checkable without network: it still disables the
+            // pass at startup, before the first poll, even though the credentials are present.
+            self::assertNull(ControllerDriver::fromEnv(Env::load($envPath, true), $dir.'/repo', $dir.'/state', $dir.'/coder-state', $dir.'/worktrees'));
+        } finally {
+            exec('rm -rf '.escapeshellarg($dir));
+        }
+    }
+
+    public function testTransientStartupFailureSkipsThenPublishesAfterRecovery(): void
+    {
+        // A transient self/probe failure must not disable the pass: it warns once, skips, and retries
+        // after the backoff interval, so once GitHub answers a later poll publishes the waiting job.
+        $request = $this->job();
+        $this->transport->selfProbeErrors = [
+            'self' => new GithubTransientException('GitHub self failed: connection reset by peer'),
+            'probe' => new GithubTransientException('GitHub probe failed: connection reset by peer'),
+        ];
+        $logs = [];
+        $driver = $this->driver(validation: new StartupValidation($this->clients, 'human', ['acme/repo']), logger: static function (string $message) use (&$logs): void {
+            $logs[] = $message;
+        });
+
+        self::assertSame(0, $driver->poll(), 'A transient startup failure skips the pass.');
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state']);
+        self::assertSame(1, count($logs), 'The transient failure is warned about once.');
+        $loggedDuringOutage = $logs;
+        $selfCalls = fn (): int => count(array_filter($this->transport->calls, static fn (array $call): bool => $call['action'] === 'self'));
+
+        // The backoff has not elapsed: another poll must skip without re-attempting the network.
+        $this->now += 10;
+        $callsBefore = count($this->transport->calls);
+        self::assertSame(0, $driver->poll());
+        self::assertSame($loggedDuringOutage, $logs, 'The warning is not repeated while the outage persists.');
+        self::assertSame($callsBefore, count($this->transport->calls), 'No self/probe re-attempt within the backoff window.');
+
+        // After the backoff interval and once GitHub answers, the next poll re-attempts self and publishes.
+        $selfCallsBefore = $selfCalls();
+        unset($this->transport->selfProbeErrors['self'], $this->transport->selfProbeErrors['probe']);
+        $this->now += 180;
+        self::assertSame(1, $driver->poll());
+        self::assertGreaterThan($selfCallsBefore, $selfCalls(), 'The retry re-attempts the self call once the backoff elapses.');
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state']);
+    }
+
+    public function testPermanentStartupFailureHardDisablesThePass(): void
+    {
+        // A definitive refusal (a bad token / lost access) disables the pass stickily after the network
+        // has answered: a single log, then poll() returns 0 forever, even after the failure clears.
+        $request = $this->job();
+        $this->transport->selfProbeErrors = [
+            'self' => new GithubPermanentException('GitHub self failed with HTTP 401.'),
+        ];
+        $logs = [];
+        $driver = $this->driver(validation: new StartupValidation($this->clients, 'human', ['acme/repo']), logger: static function (string $message) use (&$logs): void {
+            $logs[] = $message;
+        });
+
+        self::assertSame(0, $driver->poll());
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state'], 'A permanent failure must not publish.');
+        self::assertSame(1, count($logs));
+        self::assertStringContainsString('disabled', $logs[0]);
+        $loggedAtDisable = $logs;
+
+        // The disable is sticky: clearing the failure and waiting must not resume the pass.
+        $this->transport->selfProbeErrors = [];
+        $this->now += 1000;
+        self::assertNull($driver->pollDueAt(), 'A disabled pass is never scheduled again.');
+        self::assertSame(0, $driver->poll());
+        self::assertSame($loggedAtDisable, $logs, 'The permanent failure is logged exactly once.');
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state']);
+    }
+
+    public function testTrustedHumanAliasedToAServiceUserDisablesThePassOnce(): void
+    {
+        // A trusted human must not be the reviewer or coder service user. The check runs in the lazy
+        // startup validation, so the alias disables the whole pass (sticky) with a single log — it must
+        // not leak into a per-job "job N failed" warning on every poll.
+        $request = $this->job();
+        $logs = [];
+        $driver = $this->driver(
+            validation: new StartupValidation($this->clients, 'human', ['acme/repo'], ['reviewer']),
+            logger: static function (string $message) use (&$logs): void {
+                $logs[] = $message;
+            },
+        );
+
+        self::assertSame(0, $driver->poll());
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state']);
+        self::assertSame(1, count($logs), 'The alias disables the pass with a single log.');
+        self::assertStringContainsString('disabled', $logs[0]);
+        self::assertStringContainsString('service user', $logs[0]);
+        $loggedAtDisable = $logs;
+
+        // The disable is sticky: a later poll stays disabled with no further log.
+        $this->now += 1000;
+        self::assertNull($driver->pollDueAt(), 'A disabled pass is never scheduled again.');
+        self::assertSame(0, $driver->poll());
+        self::assertSame($loggedAtDisable, $logs, 'The alias failure is logged exactly once.');
     }
 
     public function testTerminalJobWithoutPrHasItsDoItLabelRemovedOnTheNextPass(): void
