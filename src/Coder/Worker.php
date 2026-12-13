@@ -192,7 +192,7 @@ final class Worker
             if ($isFixRun) {
                 $diagnostics = $this->resetForFixRun($job, $diagnostics);
             }
-            $baseHead = $this->fixRunResumeBaseHead($job, $path, self::nullableString($diagnostics['base_head'] ?? null), $tick);
+            $baseHead = $this->fixRunResumeBaseHead($job, self::nullableString($diagnostics['base_head'] ?? null), $tick);
             $prepared = $this->worktrees->prepare($jobId, $issueNumber, $baseHead, $tick);
             $path = $prepared['path'];
             $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
@@ -288,7 +288,7 @@ final class Worker
                         throw new \RuntimeException('A merge-conflict fix run requires the recorded base branch ref.');
                     }
                     try {
-                        $merge = $this->worktrees->verifyMergeConflictResolution($path, $preMergeHead, $mergeBase, $baseRef, $tick);
+                        $merge = $this->worktrees->verifyMergeConflictResolution($path, $preMergeHead, $mergeBase, $baseRef, 'HEAD', $tick);
                     } catch (MergeConflictUnresolvable $e) {
                         // A conflict the engine cannot resolve without dropping a side (or a rebase)
                         // falls back to `awaiting_action`; only there does a human decide. A transient git
@@ -318,7 +318,7 @@ final class Worker
                         throw new \RuntimeException('A fix run requires its starting head to verify a base merge.');
                     }
                     try {
-                        $merge = $this->worktrees->advancedMergeBase($path, $preMergeHead, $prepared['base_head'], $this->config->baseBranch, $tick);
+                        $merge = $this->worktrees->advancedMergeBase($branch, $preMergeHead, $prepared['base_head'], $this->config->baseBranch, $tick);
                     } catch (MergeConflictUnresolvable $e) {
                         // A smuggled second parent or a backwards base is a deterministic topology
                         // violation, never a retryable code failure; escalate to `awaiting_action` where a
@@ -898,7 +898,7 @@ final class Worker
                 $diagnostics = $job['diagnostics'] ?? [];
                 $this->reconcileProcesses($diagnostics);
                 if ($job !== null && isset($diagnostics['base_head'], $diagnostics['branch']) && is_string($diagnostics['base_head']) && is_string($diagnostics['branch'])) {
-                    $baseHead = $this->fixRunResumeBaseHead($job, $this->worktreePath($jobId), $diagnostics['base_head']);
+                    $baseHead = $this->fixRunResumeBaseHead($job, $diagnostics['base_head']);
                     $prepared = $this->worktrees->prepare($jobId, self::issueNumber($job), $baseHead);
                     $this->worktrees->reconcile($prepared['path'], $diagnostics['branch'], $prepared['base_head'], self::issueNumber($job), $jobId);
                 }
@@ -919,26 +919,28 @@ final class Worker
     }
 
     /**
-     * Compute the base head for a fix-run resume. If the worktree already contains a merge commit (a
-     * previous run was interrupted after the engine committed it), verify it and return the advanced base
-     * head; otherwise return the stored base head, so the first reconcile never runs over the foreign base
-     * commits the merge brought in. A merge-conflict fix run carries the conflicted head, recorded base and
-     * base ref in its stored evidence; any other fix run computes the pre-merge head as the merge's first
-     * parent and verifies against the configured base branch and the stored base head.
+     * Compute the base head for a fix-run resume. If the branch already contains a merge commit (a previous
+     * run was interrupted after the engine committed it, and its worktree may already be cleaned up), verify
+     * it against the branch ref in the shared `.git` and return the advanced base head; otherwise return the
+     * stored base head, so the first reconcile never runs over the foreign base commits the merge brought
+     * in. A merge-conflict fix run carries the conflicted head, recorded base and base ref in its stored
+     * evidence; any other fix run computes the pre-merge head as the merge's first parent and verifies
+     * against the configured base branch and the stored base head.
      *
      * @param array<string, mixed> $job
      * @param \Closure():void|null $onTick
      */
-    private function fixRunResumeBaseHead(array $job, string $path, ?string $storedBaseHead, ?\Closure $onTick = null): ?string
+    private function fixRunResumeBaseHead(array $job, ?string $storedBaseHead, ?\Closure $onTick = null): ?string
     {
+        $branch = Worktree::branch((int) $job['id']);
         $evidence = $job['fix_run_evidence'] ?? [];
-        if (($evidence['kind'] ?? null) === FixRunPrompt::KIND_MERGE_CONFLICT && is_dir($path)) {
+        if (($evidence['kind'] ?? null) === FixRunPrompt::KIND_MERGE_CONFLICT) {
             $base = $evidence['base'] ?? null;
             $preMergeHead = $evidence['head'] ?? null;
             $baseRef = $evidence['base_ref'] ?? null;
             if (is_string($base) && $base !== '' && is_string($preMergeHead) && $preMergeHead !== ''
                 && is_string($baseRef) && $baseRef !== '') {
-                $advanced = $this->worktrees->advancedMergeConflictBase($path, $preMergeHead, $base, $baseRef, $onTick);
+                $advanced = $this->worktrees->advancedMergeConflictBase($branch, $preMergeHead, $base, $baseRef, $onTick);
 
                 return $advanced['base_head'] ?? $storedBaseHead;
             }
@@ -949,14 +951,14 @@ final class Worker
         // past it, using the configured base branch, the fix-run head as the pre-merge head (the coder's
         // side must survive the merge) and the stored base head as the "did not go backwards" anchor. The
         // merge is optional, so a fresh run with no merge keeps the stored base head.
-        if (!($job['fix_run_requested'] ?? false) || $storedBaseHead === null || $storedBaseHead === '' || !is_dir($path)) {
+        if (!($job['fix_run_requested'] ?? false) || $storedBaseHead === null || $storedBaseHead === '') {
             return $storedBaseHead;
         }
         $preMergeHead = $job['fix_run_head'] ?? null;
         if (!is_string($preMergeHead) || $preMergeHead === '') {
             return $storedBaseHead;
         }
-        $advanced = $this->worktrees->advancedMergeBase($path, $preMergeHead, $storedBaseHead, $this->config->baseBranch, $onTick);
+        $advanced = $this->worktrees->advancedMergeBase($branch, $preMergeHead, $storedBaseHead, $this->config->baseBranch, $onTick);
 
         return $advanced['base_head'] ?? $storedBaseHead;
     }

@@ -161,17 +161,18 @@ SHELL;
      * @param string $preMergeHead the branch head before the engine merged the base
      * @param string $base         the base head the run recorded (the "did not go backwards" anchor)
      * @param string $baseRef      the base branch ref (e.g. `master`) the controller already fetched
+     * @param string $headRef      the ref to walk from (the worktree `HEAD`, or the branch ref on a resume)
      *
      * @return array{base_head:string, merge_commit:string} the merged base head (the new diff-scope base head) and the merge commit
      */
-    public function verifyMergeConflictResolution(string $path, string $preMergeHead, string $base, string $baseRef, ?\Closure $onTick = null): array
+    public function verifyMergeConflictResolution(string $path, string $preMergeHead, string $base, string $baseRef, string $headRef = 'HEAD', ?\Closure $onTick = null): array
     {
         // The controller already fetched `origin/<baseRef>` over HTTPS, so this verifies against what the
         // forge actually has — never a commit the untrusted engine picked, and never a fetch the sanitized
         // worker (`IdentityFile=/dev/null`, `git@` origin) cannot perform.
         $remoteBase = $this->git($path, ['rev-parse', 'origin/'.$baseRef], $onTick);
 
-        $merge = $this->git($path, ['rev-list', '--first-parent', '--merges', '--max-count=1', $preMergeHead.'..HEAD'], $onTick);
+        $merge = $this->git($path, ['rev-list', '--first-parent', '--merges', '--max-count=1', $preMergeHead.'..'.$headRef], $onTick);
         if ($merge === '') {
             throw new MergeConflictUnresolvable('The merge conflict was not resolved by a plain merge commit (no merge commit on the branch); a rebase, squash or reset is not a resolution.');
         }
@@ -187,25 +188,33 @@ SHELL;
     }
 
     /**
-     * Resume helper for a merge-conflict fix run: if the worktree already contains the merge commit (a
-     * previous run was interrupted after the engine committed it), verify it and return the advanced base
-     * head; otherwise return null, so the caller keeps the stored base head. The cheap `rev-list` probe
-     * avoids resolving `origin` on a fresh run that has not merged yet.
+     * Resume helper for a merge-conflict fix run: if the branch already contains the merge commit (a
+     * previous run was interrupted after the engine committed it, and its worktree may already be cleaned
+     * up), verify it against the branch ref in the shared `.git` and return the advanced base head;
+     * otherwise return null, so the caller keeps the stored base head. The cheap `rev-list` probe avoids
+     * resolving `origin` on a fresh run that has not merged yet.
      *
+     * @param string $branch       the deterministic branch (e.g. `coder/job-61`)
      * @param string $preMergeHead the stored conflicted head
      * @param string $base         the recorded base head
      * @param string $baseRef      the base branch ref (e.g. `master`)
      *
      * @return array{base_head:string, merge_commit:string}|null
      */
-    public function advancedMergeConflictBase(string $path, string $preMergeHead, string $base, string $baseRef, ?\Closure $onTick = null): ?array
+    public function advancedMergeConflictBase(string $branch, string $preMergeHead, string $base, string $baseRef, ?\Closure $onTick = null): ?array
     {
-        $merge = $this->git($path, ['rev-list', '--first-parent', '--merges', '--max-count=1', $preMergeHead.'..HEAD'], $onTick);
+        $head = 'refs/heads/'.$branch;
+        // A missing branch ref (a manual `git branch -D`, or a re-cloned repository) means there is
+        // nothing to resume: fall back to the stored base head instead of a raw git fatal from the walk.
+        if (Process::run(['git', 'show-ref', '--verify', '--quiet', $head], $this->repository, 30, $this->environment, $onTick)['exit'] !== 0) {
+            return null;
+        }
+        $merge = $this->git($this->repository, ['rev-list', '--first-parent', '--merges', '--max-count=1', $preMergeHead.'..'.$head], $onTick);
         if ($merge === '') {
             return null;
         }
 
-        return $this->verifyMergeConflictResolution($path, $preMergeHead, $base, $baseRef, $onTick);
+        return $this->verifyMergeConflictResolution($this->repository, $preMergeHead, $base, $baseRef, $head, $onTick);
     }
 
     /**
@@ -217,15 +226,22 @@ SHELL;
      * ref to verify against, then return the advanced base head. When there is no merge commit the base
      * is unchanged and `null` is returned, so a fix run that never merged pays no `rev-parse`.
      *
+     * @param string $branch       the deterministic branch (e.g. `coder/job-61`)
      * @param string $preMergeHead the head the fix run started from (the coder's side must survive the merge)
      * @param string $base         the stored base head the run started from
      * @param string $baseRef      the base branch ref (e.g. `master`) the controller already fetched
      *
      * @return array{base_head:string, merge_commit:string}|null
      */
-    public function advancedMergeBase(string $path, string $preMergeHead, string $base, string $baseRef, ?\Closure $onTick = null): ?array
+    public function advancedMergeBase(string $branch, string $preMergeHead, string $base, string $baseRef, ?\Closure $onTick = null): ?array
     {
-        $merge = $this->git($path, ['rev-list', '--first-parent', '--merges', '--max-count=1', $base.'..HEAD'], $onTick);
+        $head = 'refs/heads/'.$branch;
+        // A missing branch ref (a manual `git branch -D`, or a re-cloned repository) means there is
+        // nothing to resume: fall back to the stored base head instead of a raw git fatal from the walk.
+        if (Process::run(['git', 'show-ref', '--verify', '--quiet', $head], $this->repository, 30, $this->environment, $onTick)['exit'] !== 0) {
+            return null;
+        }
+        $merge = $this->git($this->repository, ['rev-list', '--first-parent', '--merges', '--max-count=1', $base.'..'.$head], $onTick);
         if ($merge === '') {
             return null;
         }
@@ -233,11 +249,11 @@ SHELL;
         // advanced past this merge on an earlier fix run), the first-parent walk still reaches it because
         // it never traverses the second parent, but there is nothing new to advance to or verify. A later
         // fix run, resume or recovery must not re-fetch and re-verify the old merge.
-        if ($this->git($path, ['rev-parse', $merge.'^2'], $onTick) === $base) {
+        if ($this->git($this->repository, ['rev-parse', $merge.'^2'], $onTick) === $base) {
             return null;
         }
 
-        return $this->verifyMergeConflictResolution($path, $preMergeHead, $base, $baseRef, $onTick);
+        return $this->verifyMergeConflictResolution($this->repository, $preMergeHead, $base, $baseRef, $head, $onTick);
     }
 
     /**
