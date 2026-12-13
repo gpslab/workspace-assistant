@@ -279,6 +279,33 @@ final class PublicationControllerTest extends PublicationTestCase
         self::assertCount(1, $this->transport->writes('comment'));
     }
 
+    public function testStaleReviewCommentDoesNotRepeatOnAHeadShift(): void
+    {
+        $request = $this->job();
+        $controller = $this->controller();
+        $controller->publish($request, 'Title', 'Body');
+
+        $controller->respondToStaleReview($request, '42', str_repeat('b', 40), $request->head);
+        // A later head shift changes only the "new head" text; the idempotency key is the review id, so
+        // the same review never produces a second comment.
+        $controller->respondToStaleReview($request, '42', str_repeat('b', 40), str_repeat('c', 40));
+
+        self::assertCount(1, $this->transport->comments['acme/repo#70']);
+        $key = 'coder-publication:'.$request->jobId.':stale-review:42';
+        self::assertSame('confirmed', $this->store->publication('acme/repo', $key)['state'] ?? null);
+    }
+
+    public function testStaleReviewCommentRejectsAMalformedReviewId(): void
+    {
+        $request = $this->job();
+        $controller = $this->controller();
+        $controller->publish($request, 'Title', 'Body');
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('numeric review id');
+        $controller->respondToStaleReview($request, 'not-a-number', str_repeat('b', 40), $request->head);
+    }
+
     public function testWorkerHasNoGithubWriteClientOrPublicationMethod(): void
     {
         $constructor = new \ReflectionMethod(Worker::class, '__construct');
