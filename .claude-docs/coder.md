@@ -21,9 +21,13 @@ constructor throws when a coder route has no author, so the Bot exits with `fata
 CODER_INTAKE_AUTHOR is required when a repository is routed to coder.`
 
 **Required to enable the controller pass.** These wire the publication, lifecycle, CI and trusted-review
-controllers. Missing or invalid `CODER_GITHUB_*`/`CODER_REVIEWER_GITHUB_*`, equal coder/reviewer logins or
-a failed repository probe log `warning: coder controller pass disabled` and keep the Bot running — only
-the controller pass is off; intake still starts and keeps creating jobs:
+controllers. Missing `CODER_GITHUB_*`/`CODER_REVIEWER_GITHUB_*` credentials or an empty
+`CODER_INTAKE_AUTHOR` log `warning: coder controller pass disabled` and keep the Bot running — only the
+controller pass is off; intake still starts and keeps creating jobs. The GitHub identity and read-access
+checks (distinct coder/reviewer logins, repository probes) run lazily on the first pass rather than at
+startup, so a transient GitHub outage makes the pass skip with a single warning and retry with backoff
+until GitHub answers, while a definitive refusal (a bad token, a lost repository, or equal
+coder/reviewer logins) hard-disables the pass with a single log:
 
 - `REPOSITORY_EXECUTORS` — at least one `owner/repository:coder` entry; empty (the default) disables
   the controller pass (`Coder\ControllerDriver::fromEnv()` returns `null`).
@@ -226,13 +230,18 @@ Each `NamedGithubClient` has its own expected login, credential provider and `se
 identity selection calls `putenv()` or mutates process-global authorization. The coder token's rerun
 capability is read from the token itself, never declared in `.env`:
 `NamedGithubClient::selfScopes()` calls the `self_scopes` action (`gh api user -i`) and parses the
-`x-oauth-scopes` header. `ControllerFactory::fromEnv()` performs startup validation:
-the reviewer and coder logins must be distinct (an account cannot request changes on its own pull
-request); the human may coincide with either, so full role separation is opt-in, and a warning names
-the coinciding pair. Both clients must complete non-mutating repository
-probes. These probes establish current read access only; they do not claim
-to prove every future write permission. Read-only polling explicitly selects the coder client. A
-non-fatal startup probe (outside the fail-fast validation) then reads `selfScopes()` and caches a
+`x-oauth-scopes` header. `ControllerFactory::fromEnv()` composes the clients and controllers without
+performing the identity and read-access validation: the reviewer and coder logins must be distinct (an
+account cannot request changes on its own pull request), the human may coincide with either (full role
+separation is opt-in, and a warning names the coinciding pair), and both clients must complete
+non-mutating repository probes. These checks live in a lazy `StartupValidation` that `ControllerDriver`
+runs on the first pass, so composing the lane never touches the network; only an empty
+`CODER_INTAKE_AUTHOR` still fails fast at composition. On the first pass a transient self/probe failure
+skips the pass with a single warning and retries with backoff (`GithubTransientException`), while a
+definitive refusal — a 4xx status or equal reviewer/coder logins — hard-disables the pass with a single
+log (`GithubPermanentException`). The probes establish current read access only; they do not claim to
+prove every future write permission. Read-only polling explicitly selects the coder client. A
+non-fatal startup probe (separate from the lazy identity/read-access validation) reads `selfScopes()` and caches a
 three-state rerun capability — `can` (the header carries `workflow`), `cannot` (the header is present
 without `workflow`) or `unknown` (the header is absent, i.e. a fine-grained PAT, or the probe errored,
 which is only logged); a failure never disables the lane. The capability is read once, at startup, so

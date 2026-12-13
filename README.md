@@ -375,8 +375,12 @@ ruleset, team or separate OS user. The minimal setup splits the knobs into three
 - **Required to enable the controller pass** — `REPOSITORY_EXECUTORS` (at least one `:coder` entry),
   `CODER_GITHUB_LOGIN` + `CODER_GITHUB_TOKEN`, and `CODER_REVIEWER_GITHUB_LOGIN` +
   `CODER_REVIEWER_GITHUB_TOKEN` (may be your own account; only coder and reviewer must differ). Missing
-  or invalid controller credentials log `warning: coder controller pass disabled` and keep the Bot
-  running — only the controller pass (publication, CI, review) is off; intake still starts.
+  credentials or an empty `CODER_INTAKE_AUTHOR` log `warning: coder controller pass disabled` and keep
+  the Bot running — only the controller pass (publication, CI, review) is off; intake still starts.
+  The GitHub identity and read-access checks (distinct actor logins, repository probes) run lazily on
+  the first pass, not at startup: a transient GitHub outage makes the pass skip with a single warning
+  and retry with backoff until GitHub answers, while a definitive refusal (a bad token, a lost
+  repository, or equal coder/reviewer logins) hard-disables the pass with a single log.
 - **Optional** — a separate reviewer account, the blocking review gate (branch protection / ruleset /
   team), a separate coder OS user, resource limits, `CODER_BASE_BRANCH` (default `master`) and
   `CODER_STATE_DIR`.
