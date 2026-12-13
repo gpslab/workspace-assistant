@@ -598,6 +598,32 @@ final class ReviewControllerTest extends PublicationTestCase
         self::assertTrue($findings[0]->outdated);
     }
 
+    public function testPollStartsAFixRunBeforeFlaggingAStaleReview(): void
+    {
+        $request = $this->publishedReadyJob();
+        $old = self::B;
+        // A stale top-level review (against $old) plus a fresh blocking review (against the current head).
+        $this->transport->reviews['acme/repo#70'] = [
+            self::review(42, 'reviewer', $old, 'Stale review.'),
+            self::review(43, 'reviewer', $request->head, 'Fresh review.'),
+        ];
+        // The stale-review comment write crashes; the fix run for the fresh finding must still start.
+        $this->transport->crashAfter = 'comment';
+
+        try {
+            $this->reviewController()->poll($request);
+            self::fail('The injected crash must surface as an uncertain outcome.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('uncertain', $e->getMessage());
+        }
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::RUNNING, $job['state']);
+        self::assertTrue($job['fix_run_requested']);
+        self::assertSame(['review:43'], $job['fix_run_evidence']['finding_ids'] ?? null);
+    }
+
     public function testPollSkipsUntrustedInlineComments(): void
     {
         $request = $this->publishedReadyJob();

@@ -131,11 +131,14 @@ final readonly class ReviewController
         if ($collected['findings'] !== []) {
             $this->collect($request->jobId, $head, $collected['findings']);
         }
+        // Start the fix run for the active blocking findings first, so a failure to flag a stale
+        // review (a supplementary coder comment) can never prevent the fix run from starting.
+        $state = $this->requestFixes($request, $repository, $head);
         foreach ($collected['stale_reviews'] as $stale) {
             $this->publication->respondToStaleReview($request, $stale['review_id'], $stale['old_sha'], $head);
         }
 
-        return $this->requestFixes($request, $repository, $head);
+        return $state;
     }
 
     /**
