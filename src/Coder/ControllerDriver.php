@@ -394,9 +394,14 @@ final class ControllerDriver
     /** @param array<string, mixed> $job */
     private function renew(array $job): void
     {
-        $this->store->renewControllerLease(
+        $renewed = $this->store->renewControllerLease(
             $job['id'], (int) $job['controller_worker_id'], $this->controllerToken($job), $this->config->leaseSeconds, ($this->clock)(),
         );
+        if (!$renewed) {
+            // A failed renewal is never silent: the stale expiry would keep the job at the front of
+            // the round-robin sort forever while the gated writes still fail closed beneath it.
+            Log::line("warning: coder controller job {$job['id']} lease renewal failed");
+        }
     }
 
     private function renewFor(PublicationRequest $request): void
@@ -437,7 +442,18 @@ final class ControllerDriver
         );
     }
 
-    /** @return list<array<string, mixed>> controller-owned jobs, oldest first */
+    /**
+     * Controller-owned jobs, least-recently-renewed first.
+     *
+     * Ordering by `controller_lease_expires_at` (ascending) puts the job closest to expiring — the
+     * one least recently processed — first. `process()` renews the lease on every pass, so a
+     * just-processed job gets a fresh expiry and moves to the back. The poll therefore round-robins
+     * across a backlog instead of re-processing the lowest ids forever and starving the newest job
+     * under a `maxJobs` smaller than the backlog. The job id is only the deterministic tiebreaker
+     * for jobs that share an expiry.
+     *
+     * @return list<array<string, mixed>>
+     */
     private function controllerJobs(): array
     {
         $jobs = [];
@@ -448,7 +464,8 @@ final class ControllerDriver
                 }
             }
         }
-        usort($jobs, static fn (array $a, array $b): int => $a['id'] <=> $b['id']);
+        usort($jobs, static fn (array $a, array $b): int => [$a['controller_lease_expires_at'] ?? 0, $a['id']]
+            <=> [$b['controller_lease_expires_at'] ?? 0, $b['id']]);
 
         return $jobs;
     }
