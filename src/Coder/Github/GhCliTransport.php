@@ -39,6 +39,7 @@ final readonly class GhCliTransport implements GithubTransport
             'reviews' => ['gh', 'api', '--paginate', '--slurp', "repos/{$repo}/pulls/{$number}/reviews?per_page=100"],
             'review_comments' => ['gh', 'api', '--paginate', '--slurp', "repos/{$repo}/pulls/{$number}/comments?per_page=100"],
             'delete_branch' => ['git', 'push', '--force-with-lease=refs/heads/'.$branch.':'.(string) $parameters['head'], '--delete', $url, 'refs/heads/'.$branch],
+            'fetch' => ['git', 'fetch', $url, '+refs/heads/'.(string) $parameters['base_ref'].':refs/remotes/origin/'.(string) $parameters['base_ref']],
             'create_pr' => ['gh', 'api', '-X', 'POST', "repos/{$repo}/pulls", '-f', 'title='.(string) $parameters['title'], '-f', 'body='.(string) $parameters['body'], '-f', 'head='.$branch, '-f', 'base='.(string) $parameters['base'], '-F', 'draft=true'],
             'update_pr' => ['gh', 'api', '-X', 'PATCH', "repos/{$repo}/pulls/{$number}", '-f', 'title='.(string) $parameters['title'], '-f', 'body='.(string) $parameters['body']],
             'ready' => ['gh', 'pr', 'ready', (string) $number, '--repo', $repo],
@@ -59,14 +60,17 @@ final readonly class GhCliTransport implements GithubTransport
         $inherited = getenv();
         $environment = [...ExecutionEnvironment::sanitize($inherited), ...$environment];
 
-        if ($action === 'push') {
+        if ($action === 'push' || $action === 'fetch') {
             $cwd = (string) $parameters['worktree'];
-            // Neutralize engine-controlled repository configuration and refuse the push when the
-            // repository holds its own http.* keys; the head check and push share one environment.
+            // Neutralize engine-controlled repository configuration and refuse the network operation
+            // when the repository holds its own http.* keys; the credential-bearing push and fetch
+            // share one environment.
             $environment = GitNeutralizer::environment($environment, $cwd, true);
-            $head = $this->run(['git', 'rev-parse', 'HEAD'], $cwd, $environment, $timeoutSeconds);
-            if (trim($head['stdout']) !== (string) $parameters['head']) {
-                throw new \RuntimeException('The worktree head changed before coder push.');
+            if ($action === 'push') {
+                $head = $this->run(['git', 'rev-parse', 'HEAD'], $cwd, $environment, $timeoutSeconds);
+                if (trim($head['stdout']) !== (string) $parameters['head']) {
+                    throw new \RuntimeException('The worktree head changed before coder push.');
+                }
             }
             $argv = ['git', ...array_slice($argv, 1)];
         } elseif ($action === 'delete_branch') {
@@ -107,7 +111,7 @@ final readonly class GhCliTransport implements GithubTransport
             }
             throw new \RuntimeException('GitHub '.$action.' failed: '.trim($result['stderr']."\n".$result['stdout']));
         }
-        if (in_array($action, ['push', 'ready', 'delete_branch', 'add_label', 'remove_label', 'rerun_failed_jobs'], true)) {
+        if (in_array($action, ['push', 'fetch', 'ready', 'delete_branch', 'add_label', 'remove_label', 'rerun_failed_jobs'], true)) {
             return [];
         }
         if ($action === 'self_scopes') {

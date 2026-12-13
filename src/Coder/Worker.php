@@ -850,6 +850,7 @@ final class Worker
             Failure::WINDOW => "The coder task {$task} hit a rolling usage window that did not reset in time and was stopped.",
             Failure::RATE => "The coder task {$task} is repeatedly rate-limited (429). It will keep retrying with a cooldown.",
             Failure::ENVIRONMENTAL => "The coder task {$task} could not self-heal its environment and was stopped.",
+            Failure::FORGE => "The coder task {$task} could not authenticate to the forge and was stopped after repeated retries.",
             default => throw new \InvalidArgumentException("Unknown coder notification kind '{$kind}'."),
         };
     }

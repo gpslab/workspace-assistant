@@ -143,6 +143,11 @@ final class NamedGithubClient implements GithubClient
         $this->call('push', $repository, ['branch' => $branch, 'worktree' => $worktree, 'head' => $expectedHead], true);
     }
 
+    public function fetch(string $repository, string $baseRef, string $worktree): void
+    {
+        $this->call('fetch', $repository, ['base_ref' => $baseRef, 'worktree' => $worktree], true);
+    }
+
     public function deleteBranch(string $repository, string $branch, string $expectedHead): void
     {
         $this->call('delete_branch', $repository, ['branch' => $branch, 'head' => $expectedHead], true);
@@ -244,13 +249,13 @@ final class NamedGithubClient implements GithubClient
     /** @param array<string, mixed> $parameters
      * @return array<string, mixed>|list<array<string, mixed>>
      */
-    private function call(string $action, string $repository, array $parameters = [], bool $push = false): array
+    private function call(string $action, string $repository, array $parameters = [], bool $gitCredential = false): array
     {
         return $this->transport->call(
             $action,
             $repository,
             $parameters,
-            $push ? $this->credentials->pushEnvironment($repository) : $this->credentials->apiEnvironment(),
+            $gitCredential ? $this->credentials->pushEnvironment($repository) : $this->credentials->apiEnvironment(),
             $this->timeoutSeconds,
         );
     }

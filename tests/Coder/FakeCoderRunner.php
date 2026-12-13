@@ -76,7 +76,7 @@ final class FakeCoderRunner implements AgentRunner
             $this->git(['merge', '--no-edit', 'master']);
         } elseif ($this->mode === 'merge_default_main') {
             // The same as `merge_default`, but against a fixture whose base branch is `main`, so the
-            // worker must read `Config::$baseBranch` (never hard-code `master`) to fetch and verify it.
+            // worker must read `Config::$baseBranch` (never hard-code `master`) to resolve and verify it.
             $this->git(['merge', '--no-edit', 'main']);
         } elseif ($this->mode === 'merge_smuggled') {
             // Simulate the engine merging a smuggled branch (a second parent not on the base lineage):

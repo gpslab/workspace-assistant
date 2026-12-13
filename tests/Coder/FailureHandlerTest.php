@@ -14,13 +14,14 @@ use PHPUnit\Framework\TestCase;
 #[CoversClass(FailureAction::class)]
 final class FailureHandlerTest extends TestCase
 {
-    private function handler(int $notifyAfter = 3, int $cooldown = 300, int $windowRetry = 1800, int $parkCeiling = FailureHandler::RATE_PARK_CEILING): FailureHandler
+    private function handler(int $notifyAfter = 3, int $cooldown = 300, int $windowRetry = 1800, int $parkCeiling = FailureHandler::RATE_PARK_CEILING, int $forgeParkCeiling = FailureHandler::FORGE_PARK_CEILING): FailureHandler
     {
         return new FailureHandler(
             rateNotifyAfter: $notifyAfter,
             rateCooldownSeconds: $cooldown,
             rateParkCeiling: $parkCeiling,
             windowRetrySeconds: $windowRetry,
+            forgeParkCeiling: $forgeParkCeiling,
         );
     }
 
@@ -131,6 +132,26 @@ final class FailureHandlerTest extends TestCase
         self::assertSame(FailureAction::SELF_HEAL, $this->handler()->action(new Failure(Failure::ENVIRONMENTAL), 'claude', 100)->kind);
     }
 
+    public function testForgeParksForTheCooldown(): void
+    {
+        $action = $this->handler()->action(new Failure(Failure::FORGE), 'claude', 100);
+
+        self::assertSame(FailureAction::PARK, $action->kind);
+        self::assertSame(100 + FailureHandler::FORGE_COOLDOWN_SEC, $action->parkUntil);
+        self::assertNull($action->notifyKind);
+        self::assertSame(1, $action->state['forge_count']);
+    }
+
+    public function testForgeEscalatesAfterTheParkCeiling(): void
+    {
+        $handler = $this->handler(forgeParkCeiling: 5);
+        $action = $handler->action(new Failure(Failure::FORGE), 'claude', 100, ['forge_count' => 4]);
+
+        self::assertSame(FailureAction::TERMINAL, $action->kind);
+        self::assertSame('forge_failure_exhausted', $action->reason);
+        self::assertSame(Failure::FORGE, $action->notifyKind);
+    }
+
     public function testCodeAndUnknownDiagnose(): void
     {
         self::assertSame(FailureAction::DIAGNOSE, $this->handler()->action(new Failure(Failure::CODE), 'claude', 100)->kind);
@@ -139,7 +160,7 @@ final class FailureHandlerTest extends TestCase
 
     public function testLimitClassesNeverDiagnose(): void
     {
-        foreach ([Failure::QUOTA, Failure::WINDOW, Failure::LONG_LIMIT, Failure::RATE] as $class) {
+        foreach ([Failure::QUOTA, Failure::WINDOW, Failure::LONG_LIMIT, Failure::RATE, Failure::FORGE] as $class) {
             $action = $this->handler()->action(new Failure($class, resetTimestamp: 500, retryAfterSeconds: 42), 'claude', 100);
             self::assertNotSame(FailureAction::DIAGNOSE, $action->kind, "{$class} must never invoke an LLM diagnosis.");
         }

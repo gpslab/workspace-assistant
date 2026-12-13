@@ -149,25 +149,26 @@ SHELL;
     }
 
     /**
-     * Verify a base merge after the engine merged the base. The worker (not the engine) fetches the base
-     * ref from origin and requires the merged base to lie on that fetched lineage, so an engine-authored
-     * commit smuggled in as the merge's second parent can never skip the author/subject gate and the
-     * DiffGuard. The merge commit is found by a first-parent walk — the engine may commit a follow-up fix
-     * on top of the merge — and both the pre-merge branch head and the recorded base must remain
-     * ancestors of the merged base, so a side can never be silently dropped. This is the topology guard
-     * behind a merge-conflict fix run and behind any other fix run that merged the base.
+     * Verify a base merge after the engine merged the base. The controller (not the engine, not the
+     * worker) fetched the base ref from origin over HTTPS into the shared `.git`, and this requires the
+     * merged base to lie on that already-fetched lineage, so an engine-authored commit smuggled in as the
+     * merge's second parent can never skip the author/subject gate and the DiffGuard. The merge commit is
+     * found by a first-parent walk — the engine may commit a follow-up fix on top of the merge — and both
+     * the pre-merge branch head and the recorded base must remain ancestors of the merged base, so a side
+     * can never be silently dropped. This is the topology guard behind a merge-conflict fix run and behind
+     * any other fix run that merged the base.
      *
      * @param string $preMergeHead the branch head before the engine merged the base
      * @param string $base         the base head the run recorded (the "did not go backwards" anchor)
-     * @param string $baseRef      the base branch ref (e.g. `master`) to fetch from origin
+     * @param string $baseRef      the base branch ref (e.g. `master`) the controller already fetched
      *
      * @return array{base_head:string, merge_commit:string} the merged base head (the new diff-scope base head) and the merge commit
      */
     public function verifyMergeConflictResolution(string $path, string $preMergeHead, string $base, string $baseRef, ?\Closure $onTick = null): array
     {
-        // Fetch the base ref ourselves, so the merged base is verified against what origin actually has —
-        // never a commit the untrusted engine picked.
-        $this->git($path, ['fetch', 'origin', $baseRef], $onTick);
+        // The controller already fetched `origin/<baseRef>` over HTTPS, so this verifies against what the
+        // forge actually has — never a commit the untrusted engine picked, and never a fetch the sanitized
+        // worker (`IdentityFile=/dev/null`, `git@` origin) cannot perform.
         $remoteBase = $this->git($path, ['rev-parse', 'origin/'.$baseRef], $onTick);
 
         $merge = $this->git($path, ['rev-list', '--first-parent', '--merges', '--max-count=1', $preMergeHead.'..HEAD'], $onTick);
@@ -189,7 +190,7 @@ SHELL;
      * Resume helper for a merge-conflict fix run: if the worktree already contains the merge commit (a
      * previous run was interrupted after the engine committed it), verify it and return the advanced base
      * head; otherwise return null, so the caller keeps the stored base head. The cheap `rev-list` probe
-     * avoids fetching origin on a fresh run that has not merged yet.
+     * avoids resolving `origin` on a fresh run that has not merged yet.
      *
      * @param string $preMergeHead the stored conflicted head
      * @param string $base         the recorded base head
@@ -213,12 +214,12 @@ SHELL;
      * merges), verify it with {@see verifyMergeConflictResolution()} using the head the fix run started
      * from as the pre-merge head (so the coder's own side is verified to have survived the merge, not
      * dropped by a reset), the stored base head as the "did not go backwards" anchor, and the base branch
-     * ref to fetch, then return the advanced base head. When there is no merge commit the base is
-     * unchanged and `null` is returned, so a fix run that never merged pays no fetch.
+     * ref to verify against, then return the advanced base head. When there is no merge commit the base
+     * is unchanged and `null` is returned, so a fix run that never merged pays no `rev-parse`.
      *
      * @param string $preMergeHead the head the fix run started from (the coder's side must survive the merge)
      * @param string $base         the stored base head the run started from
-     * @param string $baseRef      the base branch ref (e.g. `master`) to fetch from origin
+     * @param string $baseRef      the base branch ref (e.g. `master`) the controller already fetched
      *
      * @return array{base_head:string, merge_commit:string}|null
      */

@@ -25,7 +25,10 @@ use GpsLab\WorkspaceAssistant\Coder\Publication\Config as PublicationConfig;
 use GpsLab\WorkspaceAssistant\Coder\Publication\DiffGuard;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 use GpsLab\WorkspaceAssistant\Coder\PublicationRequest;
+use GpsLab\WorkspaceAssistant\Coder\Review\Config as ReviewConfig;
 use GpsLab\WorkspaceAssistant\Coder\Review\Finding;
+use GpsLab\WorkspaceAssistant\Coder\Review\ReviewController;
+use GpsLab\WorkspaceAssistant\Coder\Review\ReviewTrust;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Coder\Worker;
 use GpsLab\WorkspaceAssistant\Coder\Worktree;
@@ -1795,8 +1798,9 @@ final class WorkerTest extends TestCase
 
     public function testMergeConflictFixRunFailsOnGitFailureInsteadOfEscalating(): void
     {
-        // No origin is seeded: the worker's own fetch in verifyMergeConflictResolution() fails with a plain
-        // git error, which must fail the run as retryable — never escalate it as an unresolvable conflict.
+        // No origin is seeded and the controller never pre-fetched `origin/master`: the worker's
+        // `rev-parse origin/master` in verifyMergeConflictResolution() fails with a plain git error,
+        // which must fail the run as retryable — never escalate it as an unresolvable conflict.
         $now = time();
         $clock = static function () use (&$now): int { return $now; };
         $worker = $this->worker(clock: $clock);
@@ -1816,8 +1820,9 @@ final class WorkerTest extends TestCase
         $this->transport->pullRequests['example/repo#70']['mergeable_state'] = 'dirty';
         self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
 
-        // The engine merges the base, but the worker's fetch of `origin` fails: the run must fail as a
-        // retryable git error, not escalate to awaiting_action with a misleading "unresolvable" comment.
+        // The engine merges the base, but the worker's `rev-parse origin/master` fails (the controller
+        // never pre-fetched it): the run must fail as a retryable git error, not escalate to
+        // awaiting_action with a misleading "unresolvable" comment.
         $second = $this->worker(mode: 'merge', clock: $clock)->runNext();
 
         self::assertNotNull($second);
@@ -1917,10 +1922,56 @@ final class WorkerTest extends TestCase
         self::assertSame($base, $job['diagnostics']['base_head'] ?? null, 'The stored base head advances to the merged base head.');
     }
 
+    public function testFindingFixRunMergingAMovedBaseAfterTheControllerPreFetch(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        // The base branch moves upstream (S2) while the shared repo's `origin/master` stays stale (S1):
+        // the move is fetched into the bare origin directly, without touching the remote-tracking ref.
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $origin = $this->root.'/origin.git';
+        $this->git($this->root, ['--git-dir='.$origin, 'fetch', $this->repository, 'master:refs/heads/master']);
+
+        // The controller pre-fetches the base over HTTPS; the fake transport performs the real local fetch.
+        $this->transport->fetchRemote = $origin;
+
+        // A trusted review drives the fix run through the review controller, which pre-fetches the base.
+        $this->transport->pullRequests['example/repo#70']['draft'] = false;
+        $this->transport->reviews['example/repo#70'] = [
+            ['id' => 42, 'user' => ['login' => 'reviewer'], 'body' => 'Fix this.', 'commit_id' => $request->head, 'state' => 'changes_requested'],
+        ];
+        self::assertSame(Store::RUNNING, $this->reviewController($clock)->poll($request));
+        self::assertTrue($this->store->job($id)['fix_run_requested'] ?? false);
+
+        // The engine merges the now-fresh base; the worker verifies against `origin/master` and advances
+        // instead of escalating a legitimate merge as "dropped the fetched base".
+        $now += 400;
+        $second = $this->worker(mode: 'merge_default', clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame($base, $job['diagnostics']['base_head'] ?? null, 'The stored base head advances to the merged moved base.');
+    }
+
     public function testFindingFixRunUsesTheConfiguredBaseBranch(): void
     {
-        // A fixture whose base branch is `main`: the worker must read Config::$baseBranch to fetch and
-        // verify the merge, never hard-code `master`.
+        // A fixture whose base branch is `main`: the worker must read Config::$baseBranch to resolve and
+        // verify the merge against `origin/main`, never hard-code `master`.
         $this->seedOriginMain();
         $now = time();
         $clock = static function () use (&$now): int { return $now; };
@@ -1968,8 +2019,8 @@ final class WorkerTest extends TestCase
 
     public function testFindingFixRunFailsWhenTheConfiguredBaseBranchMismatches(): void
     {
-        // The fixture base branch is `main` but the worker is configured with `master`: the fetch of
-        // `origin/master` fails (origin only carries `main`), so the run fails instead of advancing.
+        // The fixture base branch is `main` but the worker is configured with `master`: `origin/master`
+        // is absent (origin only carries `main`), so the run fails instead of advancing.
         $this->seedOriginMain();
         $now = time();
         $clock = static function () use (&$now): int { return $now; };
@@ -2609,6 +2660,14 @@ final class WorkerTest extends TestCase
         );
     }
 
+    private function reviewController(?\Closure $clock = null): ReviewController
+    {
+        return new ReviewController(
+            $this->store, $this->clients, $this->publicationController($clock), new ReviewTrust('human', $this->clients), new ReviewConfig(),
+            $clock ?? time(...),
+        );
+    }
+
     /** @param list<array<string, mixed>> $checkRuns
      * @param list<array<string, mixed>> $workflowRuns */
     private function setChecks(string $repository, string $head, array $checkRuns, array $workflowRuns): void
@@ -2788,7 +2847,7 @@ final class WorkerTest extends TestCase
         return trim($result['stdout']);
     }
 
-    /** Seed a local bare `origin` for the managed repository, so the worker-side fetch has a real remote. */
+    /** Seed a local bare `origin` for the managed repository, so `origin/master` is present in the shared `.git` for verification. */
     private function seedOrigin(): void
     {
         $origin = $this->root.'/origin.git';

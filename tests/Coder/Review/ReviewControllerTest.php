@@ -395,6 +395,22 @@ final class ReviewControllerTest extends PublicationTestCase
         ));
     }
 
+    public function testPollPreFetchesTheBaseBeforeRequestingAFixRun(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviews['acme/repo#70'] = [self::review(42, 'reviewer', $request->head, 'Fix this review.')];
+
+        self::assertSame(Store::RUNNING, $this->reviewController()->poll($request));
+
+        $fetches = array_values(array_filter(
+            $this->transport->calls,
+            static fn (array $call): bool => $call['action'] === 'fetch',
+        ));
+        self::assertCount(1, $fetches, 'A finding fix run pre-fetches the base so an optional base merge verifies against a fresh ref.');
+        self::assertSame('master', $fetches[0]['parameters']['base_ref'] ?? null);
+        self::assertTrue($this->store->job($request->jobId)['fix_run_requested'] ?? false);
+    }
+
     public function testPollSkipsUntrustedAuthors(): void
     {
         $request = $this->publishedReadyJob();

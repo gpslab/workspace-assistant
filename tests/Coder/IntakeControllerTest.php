@@ -164,6 +164,11 @@ final class FakeReactor implements GithubClient
         throw new \LogicException('Intake never pushes through the reactor.');
     }
 
+    public function fetch(string $repository, string $baseRef, string $worktree): void
+    {
+        throw new \LogicException('Intake never fetches through the reactor.');
+    }
+
     public function deleteBranch(string $repository, string $branch, string $expectedHead): void
     {
         throw new \LogicException('Intake never deletes branches through the reactor.');

@@ -507,6 +507,68 @@ final class CiControllerTest extends PublicationTestCase
         self::assertSame([], $this->transport->comments['acme/repo#70'] ?? []);
     }
 
+    public function testMergeConflictPreFetchesTheBaseOverHttps(): void
+    {
+        $request = $this->publishedJob();
+        $this->transport->pullRequests['acme/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'dirty';
+
+        self::assertSame(Store::RUNNING, $this->ci()->poll($request));
+
+        // The fake transport enforces the repository-scoped HTTPS credential for `fetch` (the same check
+        // as `push`), so a base fetch attempted over SSH (or without the coder token) would throw here.
+        $fetches = array_values(array_filter(
+            $this->transport->calls,
+            static fn (array $call): bool => $call['action'] === 'fetch',
+        ));
+        self::assertCount(1, $fetches, 'The controller pre-fetches the base before requesting the fix run.');
+        self::assertSame('master', $fetches[0]['parameters']['base_ref'] ?? null);
+        self::assertSame($request->worktree, $fetches[0]['parameters']['worktree'] ?? null);
+        self::assertTrue($this->store->job($request->jobId)['fix_run_requested'] ?? false, 'The fix-run request follows the successful fetch.');
+    }
+
+    public function testMergeConflictFetchFailureIsBoundedAndEscalates(): void
+    {
+        $request = $this->publishedJob();
+        $this->transport->pullRequests['acme/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'dirty';
+        // A persistently throwing fetch: the controller must not loop forever below the ceiling.
+        $this->transport->httpErrors['fetch'] = 500;
+        $config = new CiConfig(conflictResolveAttempts: 2);
+
+        // Below the ceiling the failed fetch consumes a durable attempt and no fix run is requested
+        // (the fetch runs before the request, so a failed fetch must never request a fix run).
+        self::assertNull($this->ci($config)->poll($request));
+        self::assertFalse($this->store->job($request->jobId)['fix_run_requested'] ?? true, 'A failed fetch must not request a fix run.');
+
+        self::assertNull($this->ci($config)->poll($request));
+
+        // At the ceiling the failed fetch escalates instead of throwing again.
+        self::assertSame(Store::AWAITING_ACTION, $this->ci($config)->poll($request));
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state']);
+        self::assertSame('merge_conflict_fetch_failed', $job['diagnostics']['ci']['classification'] ?? null);
+        self::assertFalse($job['fix_run_requested']);
+        self::assertCount(1, $this->transport->comments['acme/repo#70'] ?? [], 'The escalation posts one author-visible comment.');
+    }
+
+    public function testRegressionPreFetchesTheBase(): void
+    {
+        $request = $this->publishedJob();
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'failure')], [self::workflowRun(10, 500, 'failure')]);
+
+        self::assertSame(Store::RUNNING, $this->ci()->poll($request));
+
+        $fetches = array_values(array_filter(
+            $this->transport->calls,
+            static fn (array $call): bool => $call['action'] === 'fetch',
+        ));
+        self::assertCount(1, $fetches, 'A CI fix run pre-fetches the base so an optional base merge verifies against a fresh ref.');
+        self::assertSame('master', $fetches[0]['parameters']['base_ref'] ?? null);
+        self::assertTrue($this->store->job($request->jobId)['fix_run_requested'] ?? false);
+    }
+
     public function testDirtyMergeableStateAloneRequestsMergeConflictFixRun(): void
     {
         // The `mergeable_state === 'dirty'` branch must trigger even when `mergeable` is not yet false.

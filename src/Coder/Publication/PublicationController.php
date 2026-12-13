@@ -32,6 +32,12 @@ final class PublicationController
         $this->clock = $clock ?? time(...);
     }
 
+    /** The configured base branch (``CODER_BASE_BRANCH``), the ref the controller pre-fetches for fix runs. */
+    public function baseBranch(): string
+    {
+        return $this->config->baseBranch;
+    }
+
     /** @return array{pull_request:array<string, mixed>, response:array<string, mixed>} */
     public function publish(PublicationRequest $request, string $title, string $body): array
     {

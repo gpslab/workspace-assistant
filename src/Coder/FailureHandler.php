@@ -23,6 +23,10 @@ final class FailureHandler
     public const int RATE_PARK_CEILING = 10;
     public const int WINDOW_RETRY_SEC = 1800;
     public const int WINDOW_FALLBACK_SEC = 3600;
+    /** Cooldown between retries of a transient forge (SSH authentication) failure. */
+    public const int FORGE_COOLDOWN_SEC = 300;
+    /** Ceiling on consecutive forge parks: after this many the job escalates instead of parking forever. */
+    public const int FORGE_PARK_CEILING = 10;
 
     public function __construct(
         private readonly int $rateNotifyAfter = self::RATE_NOTIFY_AFTER,
@@ -30,6 +34,7 @@ final class FailureHandler
         private readonly int $rateParkCeiling = self::RATE_PARK_CEILING,
         private readonly int $windowRetrySeconds = self::WINDOW_RETRY_SEC,
         private readonly int $windowFallbackSeconds = self::WINDOW_FALLBACK_SEC,
+        private readonly int $forgeParkCeiling = self::FORGE_PARK_CEILING,
     ) {
     }
 
@@ -54,6 +59,7 @@ final class FailureHandler
             Failure::WINDOW => $this->windowAction($failure, $engine, $now, $state),
             Failure::RATE => $this->rateAction($failure, $now, $state),
             Failure::ENVIRONMENTAL => new FailureAction(FailureAction::SELF_HEAL),
+            Failure::FORGE => $this->forgeAction($now, $state),
             default => new FailureAction(FailureAction::DIAGNOSE),
         };
     }
@@ -113,6 +119,29 @@ final class FailureHandler
             parkUntil: $parkUntil,
             notifyKind: $count >= $this->rateNotifyAfter ? Failure::RATE : null,
             state: ['rate_count' => $count],
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $state
+     */
+    private function forgeAction(int $now, array $state): FailureAction
+    {
+        $count = (int) ($state['forge_count'] ?? 0) + 1;
+        // A transient forge (SSH authentication) failure is short-lived; persisting past the ceiling
+        // means it is not actually transient, so the job escalates instead of parking forever.
+        if ($count >= $this->forgeParkCeiling) {
+            return new FailureAction(
+                FailureAction::TERMINAL,
+                reason: 'forge_failure_exhausted',
+                notifyKind: Failure::FORGE,
+            );
+        }
+
+        return new FailureAction(
+            FailureAction::PARK,
+            parkUntil: $now + self::FORGE_COOLDOWN_SEC,
+            state: ['forge_count' => $count],
         );
     }
 }
