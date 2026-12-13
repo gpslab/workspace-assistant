@@ -62,6 +62,16 @@ final class ConfigTest extends TestCase
         self::assertSame(1, $this->config('CODER_MAX_RETRIES=0')->maxRetries);
     }
 
+    public function testBaseBranchDefaultsToMaster(): void
+    {
+        self::assertSame('master', $this->config('')->baseBranch);
+    }
+
+    public function testBaseBranchIsReadFromTheCoderEnv(): void
+    {
+        self::assertSame('main', $this->config('CODER_BASE_BRANCH=main')->baseBranch);
+    }
+
     public function testCoderEngineOverridesEngine(): void
     {
         self::assertSame('opencode', $this->config("ENGINE=claude\nCODER_ENGINE=opencode")->engine);

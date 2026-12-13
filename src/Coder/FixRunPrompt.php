@@ -95,7 +95,7 @@ final class FixRunPrompt
             ."\n"
             .'3. Merge the base into this branch (`git merge origin/'.$baseRef.'`), reading both this job\'s own change and the conflicting base change to resolve each conflict without dropping either side.'
             ."\n"
-            .'4. Commit the merge with the explicit subject `#'.$issue.': resolve merge conflict with '.$baseRef.'` — never the default "Merge branch …" subject, which fails the commit-subject gate.'
+            .'4. Commit the merge, preferably with the explicit subject `#'.$issue.': resolve merge conflict with '.$baseRef.'` (the default "Merge branch …" subject is also accepted: a merge commit is exempt from the commit-subject gate).'
             ."\n\n"
             .'Both the pre-merge head and the merged base must remain ancestors of the merge commit; a side may never be silently dropped.'
             ."\n\n"

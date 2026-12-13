@@ -354,9 +354,12 @@ must start with `#<N>:` for the job's issue number, and a missing prefix or a wr
 with no amend, rebase or filter-branch. A job created before this grammar shipped carries the worker's
 legacy `Coder job <jobId>` subject on its branch, and a fix run or recovery keeps that commit in
 `baseHead..HEAD`, so `reconcile()` also accepts the exact legacy `Coder job <jobId>` subject (author
-still gated); new commits always use the `#<N>: <description>` grammar. Only the issue-number prefix is
-gated; description quality is instructed through the prompt and never checked, and the worker never
-generates a description from the diff.
+still gated); new commits always use the `#<N>: <description>` grammar. A merge commit (more than one
+parent, read from `%P`) is exempt from the subject gate — the engine's `git merge` carries the default
+"Merge …" subject — but its author and `Co-authored-by` trailers are still gated; the foreign base
+commits the merge brought in are excluded by the base-head advancement, never by this check. Only the
+issue-number prefix is gated; description quality is instructed through the prompt and never checked, and
+the worker never generates a description from the diff.
 
 Commit co-authorship is configured the same worktree-scoped way. `Coder\Config` reads the
 comma-separated `CODER_COMMIT_TRAILERS` list of `Name <email>` entries (default empty, disabled) and
@@ -450,14 +453,20 @@ The conflict-resolution fix run reuses the existing fix-run slot and idempotency
 fetches the latest base and merges it (`git merge`, never rebase — rebasing violates the coder's
 no-rebase hygiene), discovers the conflicting files itself via a merge dry-run (`git merge
 --no-commit` / `git merge-tree`; the REST PR object carries no conflicting-files list), resolves each
-conflict by reading both the job's own change and the conflicting base change, and commits with the
-explicit `#<N>: resolve merge conflict with <base>` subject — never the default "Merge branch …"
-subject, which would fail the author/subject gate. The run advances the stored `base_head` to the
-merged base head before the next `reconcile()`, so the author/subject gate and the `changedFiles()` /
-`DiffGuard` diff scope apply to the coder's own commits plus the merge commit, never the foreign base
-commits the merge brought in. A deterministic topology guard runs after the merge: both the pre-merge
-head and the merged base must remain ancestors of the merge commit (`git merge-base --is-ancestor`),
-so a side can never be silently dropped; semantic preservation is then verified by the full test suite.
+conflict by reading both the job's own change and the conflicting base change, and commits the merge
+(preferring the explicit `#<N>: resolve merge conflict with <base>` subject; the default "Merge branch …"
+subject is also accepted — a merge commit is exempt from the subject gate). The run advances the stored
+`base_head` to the merged base head before the next `reconcile()`, so the author/subject gate and the
+`changedFiles()` / `DiffGuard` diff scope apply to the coder's own commits plus the merge commit, never
+the foreign base commits the merge brought in. The same base-head advancement and topology guard apply
+to any fix run whose engine merged the base (a finding or CI fix run that merges `origin/master` to
+reference a tool or resolve a conflict): the merge is found by a first-parent walk over `base_head..HEAD`,
+its second parent is verified against the fetched base lineage (`CODER_BASE_BRANCH`, default `master`),
+and the stored base head must remain an ancestor of it (the merge did not go backwards). A deterministic
+topology guard runs after the merge: the head the fix run started from (`fix_run_head`) and the merged
+base must both remain ancestors of the merge commit (`git merge-base --is-ancestor`), so neither the
+coder's side nor the base side can be silently dropped (for a merge-conflict fix run the same role is
+played by the recorded conflicted head); semantic preservation is then verified by the full test suite.
 The attempt is counted per job (each attempt produces a new head) through a durable publication row and
 bounded by `CODER_CI_CONFLICT_RESOLVE_ATTEMPTS` (default 3); after the ceiling — or when the topology
 guard fails, or the full suite stays red after a resolution — the job falls back to `awaiting_action`
