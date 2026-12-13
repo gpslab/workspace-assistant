@@ -2063,6 +2063,130 @@ final class WorkerTest extends TestCase
         self::assertSame($base, $job['diagnostics']['base_head'] ?? null, 'The resume advances the base head past the merge.');
     }
 
+    public function testFindingFixRunEscalatesWhenTheEngineSmugglesASecondParent(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+
+        $sha = str_repeat('a', 40);
+        $this->store->recordFindings($id, [
+            Finding::fromGitHub(Finding::SOURCE_REVIEW, '42', 'reviewer', 'The loop condition is inverted.', 'src/loop.php', 3, $sha, $sha, $sha),
+        ]);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['review'] = ['classification' => 'accepted_findings', 'head' => $request->head, 'finding_ids' => ['review:42']];
+        $controller = $this->store->controllerLease($id, $first->workerId);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->requestFixRun(
+            $id, $first->workerId, $controller['token'], $request->head,
+            ['kind' => FixRunPrompt::KIND_FINDING, 'finding_ids' => ['review:42']],
+            $diagnostics, now: $now,
+        ));
+
+        // The engine smuggles its own commit in as the merge's second parent: the topology guard must
+        // escalate to awaiting_action, never burn the bounded retry on a deterministic violation.
+        $now += 400;
+        $second = $this->worker(mode: 'merge_smuggled', clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::ESCALATED, $second->status, (string) ($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state'], 'The smuggled merge parks in awaiting_action for a human.');
+        self::assertSame('merge_conflict_unresolvable', $job['diagnostics']['ci']['classification'] ?? null);
+        self::assertNull($job['worker_id'], 'The worker slot is released by the escalation.');
+    }
+
+    public function testSecondFixRunDoesNotReverifyTheFirstRunsMerge(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+
+        // First finding fix run: the engine merges the base (the only run that merges).
+        $sha = str_repeat('a', 40);
+        $this->store->recordFindings($id, [
+            Finding::fromGitHub(Finding::SOURCE_REVIEW, '42', 'reviewer', 'First finding.', 'src/loop.php', 3, $sha, $sha, $sha),
+        ]);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['review'] = ['classification' => 'accepted_findings', 'head' => $request->head, 'finding_ids' => ['review:42']];
+        $controller = $this->store->controllerLease($id, $first->workerId);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->requestFixRun(
+            $id, $first->workerId, $controller['token'], $request->head,
+            ['kind' => FixRunPrompt::KIND_FINDING, 'finding_ids' => ['review:42']],
+            $diagnostics, now: $now,
+        ));
+
+        $now += 400;
+        $mergeRun = $this->worker(mode: 'merge_default', clock: $clock)->runNext();
+        self::assertNotNull($mergeRun);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $mergeRun->status, (string) ($mergeRun->details['error'] ?? ''));
+        $mergeHead = $mergeRun->head;
+        self::assertIsString($mergeHead, 'The first fix run must publish a merge head.');
+        $mergeRequest = $mergeRun->publicationRequest();
+        self::assertNotNull($mergeRequest);
+        $this->publicationController($clock)->publish($mergeRequest, 'Title', 'Body');
+
+        // A second finding fix run that does NOT merge: the worker must not re-fetch and re-verify the
+        // already-incorporated first merge, whose second parent is now the stored base head.
+        $sha2 = str_repeat('b', 40);
+        $this->store->recordFindings($id, [
+            Finding::fromGitHub(Finding::SOURCE_REVIEW, '43', 'reviewer', 'Second finding.', 'src/loop.php', 3, $sha2, $sha2, $sha2),
+        ]);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['review'] = ['classification' => 'accepted_findings', 'head' => $mergeHead, 'finding_ids' => ['review:43']];
+        $controller = $this->store->controllerLease($id, $mergeRun->workerId);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->requestFixRun(
+            $id, $mergeRun->workerId, $controller['token'], $mergeHead,
+            ['kind' => FixRunPrompt::KIND_FINDING, 'finding_ids' => ['review:43']],
+            $diagnostics, now: $now,
+        ));
+
+        $now += 400;
+        $second = $this->worker(clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame($base, $job['diagnostics']['base_head'] ?? null, 'The second fix run keeps the first run\'s advanced base head.');
+    }
+
     public function testFixRunAcceptsLegacyCoderJobSubjectCommit(): void
     {
         $now = time();

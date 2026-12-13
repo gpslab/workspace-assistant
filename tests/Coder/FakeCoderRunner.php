@@ -78,6 +78,16 @@ final class FakeCoderRunner implements AgentRunner
             // The same as `merge_default`, but against a fixture whose base branch is `main`, so the
             // worker must read `Config::$baseBranch` (never hard-code `master`) to fetch and verify it.
             $this->git(['merge', '--no-edit', 'main']);
+        } elseif ($this->mode === 'merge_smuggled') {
+            // Simulate the engine merging a smuggled branch (a second parent not on the base lineage):
+            // branch off the base, commit anything, then merge it, so the worker's topology guard must
+            // reject the merge instead of treating it as the new diff-scope base head.
+            $this->git(['switch', '-q', '-c', 'evil', 'master']);
+            file_put_contents($this->worktree.'/evil.txt', "evil\n");
+            $this->git(['add', '-A']);
+            $this->git(['commit', '-q', '-m', 'Smuggled commit']);
+            $this->git(['switch', '-q', '-']);
+            $this->git(['merge', '-m', 'Merge smuggled', 'evil']);
         } elseif ($this->mode === 'rebase') {
             // Simulate the engine rebasing instead of merging: HEAD becomes a linear commit with no second
             // parent, so the worker's topology guard must escalate the resolution to unresolvable.

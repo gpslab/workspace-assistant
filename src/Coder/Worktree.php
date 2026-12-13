@@ -228,6 +228,13 @@ SHELL;
         if ($merge === '') {
             return null;
         }
+        // Skip an already-incorporated merge: when the base is the merge's second parent (the base was
+        // advanced past this merge on an earlier fix run), the first-parent walk still reaches it because
+        // it never traverses the second parent, but there is nothing new to advance to or verify. A later
+        // fix run, resume or recovery must not re-fetch and re-verify the old merge.
+        if ($this->git($path, ['rev-parse', $merge.'^2'], $onTick) === $base) {
+            return null;
+        }
 
         return $this->verifyMergeConflictResolution($path, $preMergeHead, $base, $baseRef, $onTick);
     }

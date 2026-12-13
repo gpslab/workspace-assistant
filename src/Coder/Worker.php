@@ -293,16 +293,7 @@ final class Worker
                         // A conflict the engine cannot resolve without dropping a side (or a rebase)
                         // falls back to `awaiting_action`; only there does a human decide. A transient git
                         // failure is a plain RuntimeException and propagates to the retry path, never here.
-                        $ci = is_array($diagnostics['ci'] ?? null) ? $diagnostics['ci'] : [];
-                        $ci['classification'] = 'merge_conflict_unresolvable';
-                        $diagnostics['ci'] = $ci;
-                        $diagnostics['merge_conflict_error'] = $e->getMessage();
-                        if ($this->store->escalateFixRunToAwaitingAction(
-                            $jobId, $this->workerId, $lease['lease_token'], $lease['lease_generation'], $diagnostics, 'Coder CI: merge_conflict_unresolvable', ($this->clock)(),
-                        )) {
-                            return new LocalResult(LocalResult::ESCALATED, $jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
-                        }
-                        throw $e;
+                        return $this->escalateUnresolvableMerge($lease, $diagnostics, $e->getMessage(), $runId, $branch, $path, $head, $sessionId, $jobId);
                     }
                     $prepared['base_head'] = $merge['base_head'];
                     $diagnostics['base_head'] = $merge['base_head'];
@@ -326,7 +317,14 @@ final class Worker
                     if (!is_string($preMergeHead) || $preMergeHead === '') {
                         throw new \RuntimeException('A fix run requires its starting head to verify a base merge.');
                     }
-                    $merge = $this->worktrees->advancedMergeBase($path, $preMergeHead, $prepared['base_head'], $this->config->baseBranch, $tick);
+                    try {
+                        $merge = $this->worktrees->advancedMergeBase($path, $preMergeHead, $prepared['base_head'], $this->config->baseBranch, $tick);
+                    } catch (MergeConflictUnresolvable $e) {
+                        // A smuggled second parent or a backwards base is a deterministic topology
+                        // violation, never a retryable code failure; escalate to `awaiting_action` where a
+                        // human decides, exactly like a merge-conflict fix run.
+                        return $this->escalateUnresolvableMerge($lease, $diagnostics, $e->getMessage(), $runId, $branch, $path, $head, $sessionId, $jobId);
+                    }
                     if ($merge !== null) {
                         $prepared['base_head'] = $merge['base_head'];
                         $diagnostics['base_head'] = $merge['base_head'];
@@ -960,6 +958,30 @@ final class Worker
         $advanced = $this->worktrees->advancedMergeBase($path, $preMergeHead, $storedBaseHead, $this->config->baseBranch, $onTick);
 
         return $advanced['base_head'] ?? $storedBaseHead;
+    }
+
+    /**
+     * Escalate a fix run whose engine produced a structurally invalid merge (a rebase/squash/reset, a
+     * dropped side or a smuggled second parent) to `awaiting_action`, where a human decides. A
+     * deterministic topology violation is never retried: a retry would fail the same way before the
+     * engine even runs.
+     *
+     * @param array{job_id:int,worker_id:int,lease_token:string,lease_generation:int,lease_expires_at:int} $lease
+     * @param array<string, mixed>                                                                         $diagnostics
+     */
+    private function escalateUnresolvableMerge(array $lease, array $diagnostics, string $message, string $runId, string $branch, string $path, ?string $head, ?string $sessionId, int $jobId): LocalResult
+    {
+        $ci = is_array($diagnostics['ci'] ?? null) ? $diagnostics['ci'] : [];
+        $ci['classification'] = 'merge_conflict_unresolvable';
+        $diagnostics['ci'] = $ci;
+        $diagnostics['merge_conflict_error'] = $message;
+        if ($this->store->escalateFixRunToAwaitingAction(
+            $jobId, $this->workerId, $lease['lease_token'], $lease['lease_generation'], $diagnostics, 'Coder CI: merge_conflict_unresolvable', ($this->clock)(),
+        )) {
+            return new LocalResult(LocalResult::ESCALATED, $jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
+        }
+
+        throw new MergeConflictUnresolvable($message);
     }
 
     /** @param array<string, mixed> $diagnostics */
