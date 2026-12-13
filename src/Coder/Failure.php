@@ -35,11 +35,12 @@ final readonly class Failure
     public const string LONG_LIMIT = 'long_limit';
     public const string RATE = 'rate';
     public const string ENVIRONMENTAL = 'environmental';
+    public const string FORGE = 'forge';
     public const string CODE = 'code';
     public const string UNKNOWN = 'unknown';
 
     public const array CLASSES = [
-        self::QUOTA, self::WINDOW, self::LONG_LIMIT, self::RATE, self::ENVIRONMENTAL, self::CODE, self::UNKNOWN,
+        self::QUOTA, self::WINDOW, self::LONG_LIMIT, self::RATE, self::ENVIRONMENTAL, self::FORGE, self::CODE, self::UNKNOWN,
     ];
 
     /** The engine fingerprint of the default (Claude) engine. */
@@ -72,6 +73,10 @@ final readonly class Failure
 
         if (self::isEnvironmental($text)) {
             return new self(self::ENVIRONMENTAL);
+        }
+
+        if (self::isSshAuth($text)) {
+            return new self(self::FORGE);
         }
 
         if (self::isWindow($engine, $text)) {
@@ -113,7 +118,24 @@ final readonly class Failure
      */
     private static function isEnvironmental(string $text): bool
     {
+        // SSH authentication ("git@…: Permission denied (publickey)") is a forge/credential failure,
+        // not a file-ownership problem; it must never trigger the `.git`-oriented self-heal.
+        if (self::isSshAuth($text)) {
+            return false;
+        }
+
         return preg_match('/permission denied/i', $text) === 1;
+    }
+
+    /**
+     * An SSH-authentication failure (the sanitized worker's `git@github.com` with `IdentityFile=/dev/null`
+     * is rejected by the forge). It is a transient forge/credential failure, classified `forge` and parked
+     * for a retry — never a file-ownership self-heal and never an LLM diagnosis.
+     */
+    private static function isSshAuth(string $text): bool
+    {
+        return preg_match('/permission denied\s*\(publickey\)/i', $text) === 1
+            || str_contains($text, 'git@');
     }
 
     /** A short rolling limit: Kimi "window"/"N-hour usage limit" and Claude "session limit". */

@@ -121,6 +121,20 @@ final class FailureTest extends TestCase
         self::assertSame(Failure::ENVIRONMENTAL, $this->classify(null, null, '.git/config: Permission denied')->class);
     }
 
+    public function testSshPermissionDeniedIsForgeNotEnvironmental(): void
+    {
+        $failure = $this->classify(null, null, 'git@github.com: Permission denied (publickey).');
+
+        self::assertSame(Failure::FORGE, $failure->class);
+    }
+
+    public function testPublickeyPermissionDeniedWithoutGitAtIsForge(): void
+    {
+        $failure = $this->classify(null, null, 'Permission denied (publickey).');
+
+        self::assertSame(Failure::FORGE, $failure->class);
+    }
+
     public function testRateLimitCarriesTheRetryAfterValue(): void
     {
         $failure = $this->classify(null, null, 'Rate limited: Retry-After: 42 seconds');
