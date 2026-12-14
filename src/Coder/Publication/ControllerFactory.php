@@ -14,6 +14,7 @@ use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
 use GpsLab\WorkspaceAssistant\Coder\Github\NamedGithubClient;
 use GpsLab\WorkspaceAssistant\Coder\Github\StartupValidation;
 use GpsLab\WorkspaceAssistant\Coder\Review\Config as ReviewConfig;
+use GpsLab\WorkspaceAssistant\Coder\Review\MentionReactor;
 use GpsLab\WorkspaceAssistant\Coder\Review\ReviewController;
 use GpsLab\WorkspaceAssistant\Coder\Review\ReviewTrust;
 use GpsLab\WorkspaceAssistant\Coder\Routing;
@@ -26,7 +27,7 @@ final readonly class ControllerFactory
     /**
      * @param GithubTransport|null $transport test seam; defaults to the real `gh` transport
      *
-     * @return array{publication:PublicationController, lifecycle:LifecycleController, ci:CiController, review:ReviewController, labels:LabelReconciler, clients:IdentityRouter, validation:StartupValidation}
+     * @return array{publication:PublicationController, lifecycle:LifecycleController, ci:CiController, review:ReviewController, mentions:MentionReactor, labels:LabelReconciler, clients:IdentityRouter, validation:StartupValidation}
      */
     public static function fromEnv(Env $env, Store $store, string $repository, string $stateDirectory, string $worktreeDirectory, ?GithubTransport $transport = null): array
     {
@@ -49,16 +50,17 @@ final readonly class ControllerFactory
         }
         $publication = new PublicationController($store, $clients, new DiffGuard($config->protectedPaths), $config);
         $reviewConfig = ReviewConfig::fromEnv($env);
+        $trust = new ReviewTrust(
+            $humanLogin,
+            $clients,
+            $reviewConfig->trustedHumans,
+            ReviewTrust::COLD_REVIEWER,
+        );
         $review = new ReviewController(
             $store,
             $clients,
             $publication,
-            new ReviewTrust(
-                $humanLogin,
-                $clients,
-                $reviewConfig->trustedHumans,
-                ReviewTrust::COLD_REVIEWER,
-            ),
+            $trust,
             $reviewConfig,
         );
 
@@ -71,6 +73,7 @@ final readonly class ControllerFactory
                 $store, $clients, $publication, new CheckClassifier(), CiConfig::fromEnv($env),
             ),
             'review' => $review,
+            'mentions' => new MentionReactor($store, $clients, $trust),
             'labels' => new LabelReconciler($store, $clients, Routing::fromEnv($env)),
             'clients' => $clients,
             'validation' => new StartupValidation($clients, $humanLogin, Routing::fromEnv($env)->coderRepositories(), $reviewConfig->trustedHumans),

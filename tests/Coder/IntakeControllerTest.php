@@ -104,6 +104,11 @@ final class FakeReactor implements GithubClient
         throw new \LogicException('Intake never reacts to review comments.');
     }
 
+    public function reactToIssueComment(string $repository, int $commentId): array
+    {
+        throw new \LogicException('Intake never reacts to issue comments.');
+    }
+
     public function selfLogin(): string
     {
         throw new \LogicException('Intake never reads the reactor login.');

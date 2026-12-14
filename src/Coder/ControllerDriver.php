@@ -12,6 +12,7 @@ use GpsLab\WorkspaceAssistant\Coder\Publication\LabelReconciler;
 use GpsLab\WorkspaceAssistant\Coder\Publication\LifecycleController;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationRefused;
+use GpsLab\WorkspaceAssistant\Coder\Review\MentionReactor;
 use GpsLab\WorkspaceAssistant\Coder\Review\ReviewController;
 use GpsLab\WorkspaceAssistant\Env;
 use GpsLab\WorkspaceAssistant\Log;
@@ -109,6 +110,7 @@ final class ControllerDriver
         private readonly LifecycleController $lifecycle,
         private readonly CiController $ci,
         private readonly ReviewController $review,
+        private readonly MentionReactor $mentions,
         private readonly LabelReconciler $labels,
         private readonly ?NotificationDispatcher $notifications = null,
         private readonly ?StartupValidation $validation = null,
@@ -157,6 +159,7 @@ final class ControllerDriver
             $controllers['lifecycle'],
             $controllers['ci'],
             $controllers['review'],
+            $controllers['mentions'],
             $controllers['labels'],
             $notifications,
             $controllers['validation'],
@@ -195,6 +198,7 @@ final class ControllerDriver
         $deadline = $now + $this->config->tickBudgetSeconds;
         $processed = 0;
         $notified = 0;
+        $mentioned = 0;
         // Durable Telegram notifications run first and on their own small budget: the worker records
         // requests, never sends. A quota or long-limit stop is already terminal, so it must not wait
         // behind a backlog of controller jobs that would exhaust `maxJobs` on every pass. Each send
@@ -244,8 +248,27 @@ final class ControllerDriver
                 Log::line("warning: coder label reconciliation job {$job['id']} failed: ".$e->getMessage());
             }
         }
+        // Trusted @mention acknowledgement: a lease-free pass over every active job with a PR, including
+        // the worker-owned `running`/`starting`/`reconciling` states controllerJobs() never sees, so a
+        // trusted commenter's `@coder` ping on the PR is acknowledged with a 👀 reaction even while the
+        // fix-run is in flight. The durable comment-reacted marker makes the pass idempotent across polls.
+        // Each candidate is a cheap read plus an idempotent reaction, so it is bounded only by the
+        // wall-clock deadline, never the shared `maxJobs` budget: a backlog of controller or label jobs
+        // must never starve an acknowledgement, and a bounded slot would otherwise keep re-selecting the
+        // same `ORDER BY id` prefix and leave newer PRs unanswered for good.
+        foreach ($this->store->reactionCandidates() as $job) {
+            if (($this->clock)() >= $deadline) {
+                break;
+            }
+            ++$mentioned;
+            try {
+                $this->mentions->react($job);
+            } catch (\Throwable $e) {
+                Log::line("warning: coder mention reaction job {$job['id']} failed: ".$e->getMessage());
+            }
+        }
 
-        return $processed + $notified;
+        return $processed + $notified + $mentioned;
     }
 
     /**

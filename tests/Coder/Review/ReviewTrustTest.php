@@ -183,4 +183,16 @@ final class ReviewTrustTest extends TestCase
         $this->expectExceptionMessage('service user');
         $this->trust('human', 'reviewer', 'coder', ['coder'])->reviewerLogin();
     }
+
+    public function testTrustedCommenterIsTheHumanAuthorOrAnAllowlistedHumanOnly(): void
+    {
+        $trust = $this->trust('human', 'reviewer', 'coder', ['alice']);
+
+        self::assertTrue($trust->isTrustedCommenter('human'), 'The human author is a trusted commenter.');
+        self::assertTrue($trust->isTrustedCommenter('Alice'), 'An allowlisted trusted human is a trusted commenter (case-insensitive).');
+        self::assertFalse($trust->isTrustedCommenter('reviewer'), 'The reviewer service user is never a trusted commenter.');
+        self::assertFalse($trust->isTrustedCommenter('coder'), 'The coder service user is never a trusted commenter.');
+        self::assertFalse($trust->isTrustedCommenter('claude[bot]'), 'A machine finding identity is never a trusted commenter.');
+        self::assertFalse($trust->isTrustedCommenter('stranger'), 'An arbitrary human is never a trusted commenter.');
+    }
 }
