@@ -159,20 +159,73 @@ final readonly class CleanupJanitor
     {
         $root = realpath($this->worktreeRoot);
         $repository = realpath($this->repository);
-        if ($root === false || $repository === false || $path !== $root.'/job-'.$jobId) {
-            throw new \RuntimeException('Coder cleanup rejected: the worktree is not the deterministic job path.');
+        if ($root === false || $repository === false) {
+            throw new \RuntimeException('Coder cleanup rejected: the worktree root is not resolvable.');
         }
         if (self::inside($root, $repository) || self::inside($repository, $root)) {
             throw new \RuntimeException('Coder cleanup rejected: worktrees and the managed repository overlap.');
         }
+        // The stored cleanup_path is only a hint for logging, never trusted: a second worker may
+        // have scheduled this cleanup under a non-canonical temp root. The deletion target is always
+        // the deterministic canonical path, computed here so the safety property — never delete
+        // anything outside <worktreeRoot>/job-<id> or the managed repository — holds regardless of
+        // what was stored.
+        $target = $root.'/job-'.$jobId;
+        if ($path !== $target) {
+            Log::line('warning: coder cleanup for job '.$jobId.' was scheduled under a non-canonical path; removing the canonical worktree '.$target.' instead.');
+        }
         // Drop the linked-worktree registration first so git does not hold a stale reference,
         // then remove the directory tree including its installed dependency cache.
-        if (is_file($path.'/.git')) {
-            Process::run(['git', 'worktree', 'remove', '--force', $path], $repository, 60, ExecutionEnvironment::sanitize());
+        if (is_file($target.'/.git')) {
+            Process::run(['git', 'worktree', 'remove', '--force', $target], $repository, 60, ExecutionEnvironment::sanitize());
         }
-        self::removeTree($path);
+        self::removeTree($target);
 
-        return !is_dir($path);
+        if (!self::isGitRepository($repository)) {
+            return !is_dir($target);
+        }
+
+        // A second worker may have created the job's linked worktree under its own non-canonical
+        // temp root with the deterministic branch checked out. Completing the cleanup while that
+        // worktree is still registered would let resumeJob() proceed and fail again at
+        // `git worktree add` ("already used by worktree at ..."), so prune the registrations whose
+        // directories are already gone (the temp root may have been removed by the tmp retention
+        // pass) and defer while the branch is still checked out anywhere else.
+        Process::run(['git', 'worktree', 'prune'], $repository, 60, ExecutionEnvironment::sanitize());
+        if (self::branchCheckedOutElsewhere($repository, 'refs/heads/'.Worktree::branch($jobId))) {
+            Log::line('warning: coder cleanup for job '.$jobId.' is deferred: its branch is still checked out in another worktree.');
+
+            return false;
+        }
+
+        return !is_dir($target);
+    }
+
+    /** A git checkout has either a `.git` directory (main) or a `.git` file (linked worktree). */
+    private static function isGitRepository(string $repository): bool
+    {
+        return is_dir($repository.'/.git') || is_file($repository.'/.git');
+    }
+
+    /**
+     * True when the branch ref is still checked out in any worktree of $repository (for example a
+     * second worker's non-canonical temp worktree). A non-zero exit means there is no readable
+     * registry, so no linked worktree can be holding the branch.
+     */
+    private static function branchCheckedOutElsewhere(string $repository, string $branchRef): bool
+    {
+        $result = Process::run(['git', 'worktree', 'list', '--porcelain'], $repository, 60, ExecutionEnvironment::sanitize());
+        if ($result['exit'] !== 0) {
+            return false;
+        }
+        $needle = 'branch '.$branchRef;
+        foreach (preg_split('/\R/', $result['stdout']) ?: [] as $line) {
+            if ($line === $needle) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static function removeTree(string $path): void
