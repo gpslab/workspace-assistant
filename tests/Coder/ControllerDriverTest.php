@@ -560,6 +560,28 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertSame('coder', $this->transport->writes('react_issue_comment')[0]['actor']);
     }
 
+    public function testMentionPassIsNotStarvedByControllerJobs(): void
+    {
+        // Two controller-owned jobs exhaust the maxJobs budget on every pass; the mention pass must
+        // still acknowledge a trusted @mention on a running PR it would otherwise never reach.
+        $this->minimalOwnedJob(11, 2);
+        $this->minimalOwnedJob(12, 3);
+
+        $pr = $this->store->enqueue('acme/repo', 'coder/running-pr', 7, pullRequestNumber: 70, now: 100);
+        $this->store->registerWorker(5, 100);
+        $lease = $this->store->assign(5, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->transition($pr, Store::RUNNING, 5, $lease['lease_token'], 101));
+        $this->transport->comments['acme/repo#70'] = [
+            ['id' => 42, 'user' => ['login' => 'human'], 'body' => '@coder please look'],
+        ];
+
+        $this->driver(maxJobs: 2)->poll();
+
+        self::assertCount(1, $this->transport->writes('react_issue_comment'));
+        self::assertSame('coder', $this->transport->writes('react_issue_comment')[0]['actor']);
+    }
+
     public function testFromEnvDisablesPassOnEmptyIntakeAuthor(): void
     {
         $dir = sys_get_temp_dir().'/coder-controller-fromenv-'.uniqid('', true);
