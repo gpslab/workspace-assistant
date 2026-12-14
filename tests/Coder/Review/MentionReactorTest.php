@@ -59,6 +59,7 @@ final class MentionReactorTest extends PublicationTestCase
             ['id' => 41, 'user' => ['login' => 'human'], 'body' => 'Please @CODER fix it'],
             ['id' => 42, 'user' => ['login' => 'human'], 'body' => 'please @coder, thanks'],
             ['id' => 43, 'user' => ['login' => 'human'], 'body' => 'do not mention @coderX'],
+            ['id' => 44, 'user' => ['login' => 'human'], 'body' => 'that ping was for @coder-ops'],
         ];
 
         $this->reactor()->react(self::prJob());
@@ -67,6 +68,7 @@ final class MentionReactorTest extends PublicationTestCase
         self::assertTrue($this->store->commentReacted('acme/repo', 41));
         self::assertTrue($this->store->commentReacted('acme/repo', 42));
         self::assertFalse($this->store->commentReacted('acme/repo', 43), '`@coderX` has no word boundary and is not a mention.');
+        self::assertFalse($this->store->commentReacted('acme/repo', 44), '`@coder-ops` is a different login and is not a mention of `@coder`.');
     }
 
     public function testANonTrustedAuthorMentionIsIgnored(): void

@@ -70,14 +70,18 @@ final readonly class MentionReactor
         }
     }
 
-    /** A case-insensitive, word-bounded `@<coderLogin>` mention: `@coderX` has no boundary and is not one. */
+    /**
+     * A case-insensitive, word-bounded `@<coderLogin>` mention: `@coderX` and `@coder-ops` are a
+     * different login and are not a mention of `@coder`. GitHub logins may contain `-`, so both the
+     * lookbehind and the lookahead exclude `\w` and `-`; `\b` alone would treat the hyphen as a boundary.
+     */
     private static function mentions(string $body, string $coderLogin): bool
     {
         if ($coderLogin === '') {
             return false;
         }
 
-        return preg_match('/(?<![\w])@'.preg_quote($coderLogin, '/').'\b/i', $body) === 1;
+        return preg_match('/(?<![\w-])@'.preg_quote($coderLogin, '/').'(?![\w-])/i', $body) === 1;
     }
 
     private static function commentId(mixed $value): ?int
