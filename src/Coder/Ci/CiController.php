@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Coder\Ci;
 
+use GpsLab\WorkspaceAssistant\Coder\Github\GithubClient;
 use GpsLab\WorkspaceAssistant\Coder\Github\GithubHttpException;
 use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 use GpsLab\WorkspaceAssistant\Coder\PublicationRequest;
 use GpsLab\WorkspaceAssistant\Coder\Store;
+use GpsLab\WorkspaceAssistant\Log;
 
 /**
  * Current-head CI readiness for one standalone coder pull request.
@@ -19,17 +21,31 @@ use GpsLab\WorkspaceAssistant\Coder\Store;
  * fail-closed `awaiting_action` with preserved evidence. All reads use the coder identity; the rerun
  * write uses the dedicated coder `CI_RERUN` action; readiness uses the C1d checked publication path.
  *
- * A bounded rerun is gated on a cached three-state `rerunCapability` probed at startup from the coder
- * token's `x-oauth-scopes` header: `can` reruns normally, `cannot` posts one explicit, idempotent PR
- * comment and moves to `awaiting_action` without calling `rerun-failed-jobs`, and `unknown` (a
- * fine-grained PAT or a failed probe) attempts the rerun with the existing 403 -> `forbidden` backstop
- * and never posts a false "insufficient permissions" comment.
+ * A bounded rerun is gated on a cached three-state `rerunCapability` resolved lazily on first use from
+ * the coder token's `x-oauth-scopes` header: `can` reruns normally, `cannot` posts one explicit,
+ * idempotent PR comment and moves to `awaiting_action` without calling `rerun-failed-jobs`, and
+ * `unknown` (a fine-grained PAT or a failed probe) attempts the rerun with the existing
+ * 403 -> `forbidden` backstop and never posts a false "insufficient permissions" comment.
  */
-final readonly class CiController
+final class CiController
 {
     private const string WAIT_ACTION = 'ci_wait';
     private const string RERUN_PREFIX = 'ci-rerun';
     private const string EVENT_REGRESSION = 'regression';
+    private const string CONFLICT_RESOLVE_PREFIX = 'ci-conflict-resolve';
+    private const string CONFLICT_RESOLVE_FETCH_PREFIX = 'ci-conflict-resolve-fetch';
+
+    /**
+     * Author-visible, idempotent comment posted on the pull request when automatic merge-conflict
+     * resolution is exhausted (the attempt ceiling) and a human must merge the base instead.
+     */
+    private const string MERGE_CONFLICT_CEILING_MESSAGE = 'The coder could not resolve this pull request\'s merge conflict within its attempt limit. Merge the latest base branch into this branch, resolve the conflicts, and push the result; CI will then run on the new head.';
+
+    /**
+     * Author-visible, idempotent comment posted on the pull request when the controller could not fetch
+     * the base branch for the merge-conflict resolution (the attempt ceiling) and a human must merge it.
+     */
+    private const string MERGE_CONFLICT_FETCH_FAILED_MESSAGE = 'The coder could not fetch the base branch for this pull request\'s merge conflict, so it could not attempt an automatic resolution. Merge the latest base branch into this branch, resolve the conflicts, and push the result; CI will then run on the new head.';
 
     /** The coder token's `x-oauth-scopes` header carried the literal `workflow` scope. */
     public const string RERUN_CAN = 'can';
@@ -38,26 +54,28 @@ final readonly class CiController
     /** The `x-oauth-scopes` header was absent (fine-grained PAT) or the startup probe errored. */
     public const string RERUN_UNKNOWN = 'unknown';
 
-    /** Author-visible, idempotent comment posted on the pull request when it definitively conflicts. */
-    private const string MERGE_CONFLICT_MESSAGE = 'This pull request has a merge conflict with its base branch, so GitHub cannot run CI for it. The coder does not resolve merge conflicts itself. Merge the latest base branch into this branch, resolve the conflicts, and push the result; CI will then run on the new head.';
-
     /** Explicit outcome of a poll that confirmed current-head CI readiness (the review loop may run). */
     public const string READY = 'ci_ready';
 
     /** @var \Closure():int */
     private \Closure $clock;
 
-    /** @param \Closure():int|null $clock */
+    /** @var string|null resolved capability, or null until the first lazy probe */
+    private ?string $resolvedRerunCapability = null;
+
+    /** @param \Closure():int|null $clock
+     *  @param string|null $rerunCapability fixed capability for tests; null resolves lazily from the token */
     public function __construct(
-        private Store $store,
-        private IdentityRouter $clients,
-        private PublicationController $publication,
-        private CheckClassifier $classifier,
-        private Config $config,
+        private readonly Store $store,
+        private readonly IdentityRouter $clients,
+        private readonly PublicationController $publication,
+        private readonly CheckClassifier $classifier,
+        private readonly Config $config,
         ?\Closure $clock = null,
-        private string $rerunCapability = self::RERUN_UNKNOWN,
+        ?string $rerunCapability = null,
     ) {
         $this->clock = $clock ?? time(...);
+        $this->resolvedRerunCapability = $rerunCapability;
     }
 
     /**
@@ -81,10 +99,26 @@ final readonly class CiController
         return self::RERUN_CANNOT;
     }
 
-    /** The cached rerun capability probed once at startup. */
+    /**
+     * The three-state rerun capability, resolved lazily from the coder token on first use and cached.
+     * Composition therefore performs no network call; the probe runs only once the controller has
+     * validated its identities and read access, so an outage at startup can no longer cache `unknown`.
+     */
     public function rerunCapability(): string
     {
-        return $this->rerunCapability;
+        return $this->resolvedRerunCapability ??= self::probeRerunCapability($this->clients->coder);
+    }
+
+    /** A non-fatal network probe: a failure yields `unknown` plus a warning, never disables the lane. */
+    private static function probeRerunCapability(GithubClient $coder): string
+    {
+        try {
+            return self::resolveRerunCapability($coder->selfScopes());
+        } catch (\Throwable $e) {
+            Log::line('Coder rerun capability probe failed; treating rerun capability as unknown: '.$e->getMessage());
+
+            return self::RERUN_UNKNOWN;
+        }
     }
 
     public function poll(PublicationRequest $request): ?string
@@ -283,6 +317,9 @@ final readonly class CiController
         $check = $regressions[0]['check'];
         $eventKey = self::eventKey($request, $head, self::EVENT_REGRESSION, (string) $check->id);
         $diagnostics = $this->ciDiagnostics($request, $head, $base, 'regression', $check, null);
+        // Pre-fetch the base over HTTPS so a fix run that merges it verifies against a fresh ref (the
+        // merge is optional, so a failed pre-fetch is tolerated here — unlike the merge-conflict path).
+        $this->prefetchBase($repository, $request->worktree);
         // Request first: when the row does not change (lease mismatch or cancellation) the
         // regression must not be consumed, so a later poll on this head can still start the fix run.
         if (!$this->store->requestFixRun(
@@ -310,7 +347,7 @@ final readonly class CiController
         if ($reruns === []) {
             return null;
         }
-        if ($this->rerunCapability === self::RERUN_CANNOT) {
+        if ($this->rerunCapability() === self::RERUN_CANNOT) {
             return $this->noRerunPermission($request, $head, $base, $reruns);
         }
         $total = $this->store->publicationCount($repository, self::RERUN_PREFIX.":{$request->jobId}:{$head}:");
@@ -424,31 +461,117 @@ final readonly class CiController
 
     /**
      * A definitively conflicted pull request: GitHub never creates check runs for its head, so the
-     * controller escalates to `awaiting_action` immediately (no pending wait) and posts an author-visible,
-     * idempotent comment on the pull request. The escalation is sticky, exactly like every other CI
-     * escalation, so the normal resolution is the author merging the base and pushing; `lifecycle->poll()`
-     * already reaches `merged`/`closed` from `awaiting_action`.
+     * controller requests a coder fix run of the "resolve merge conflict" kind instead of parking the
+     * job in `awaiting_action`. The job returns to `running`; the worker re-engages, merges the latest
+     * base (never rebase), resolves the conflicts by reading both sides and commits with an explicit
+     * `#<N>: resolve merge conflict with <base>` subject.
      *
-     * The comment is posted before the sticky transition: if the comment write or its gate throws (lease,
-     * diff validation, GitHub error, 403), the job is still `waiting_ci_review`, so the next poll
-     * re-enters this path, reconciles the already-posted marker (idempotent, no duplicate) and retries
-     * the transition. A comment-first order guarantees the author is notified exactly once.
+     * The attempt is counted per job (each attempt produces a new head) through a durable publication
+     * row, so a conflict the engine cannot resolve without dropping a side — or one still conflicted
+     * after the ceiling — falls back to `awaiting_action` with a clear message, like the rerun ceilings.
+     * The request is made before the attempt is recorded, so a rejected request (lease mismatch or
+     * cancellation) consumes nothing.
      *
      * @param array<string, mixed> $pr
      */
     private function mergeConflict(PublicationRequest $request, string $repository, string $head, string $base, array $pr): ?string
     {
-        $this->publication->respondToPullRequest($request, self::MERGE_CONFLICT_MESSAGE);
+        $attempts = $this->store->publicationCount($repository, self::CONFLICT_RESOLVE_PREFIX.":{$request->jobId}:");
+        if ($attempts >= $this->config->conflictResolveAttempts) {
+            $diagnostics = $this->mergeConflictDiagnostics($request, $head, $base, $pr);
+            $diagnostics['ci']['classification'] = 'merge_conflict_ceiling';
+            $diagnostics['ci']['attempts'] = $attempts;
+            // Post the author-visible comment before the sticky transition (idempotent, retried on the
+            // next poll), so a human is told exactly once that manual base-merge work is required.
+            $this->publication->respondToPullRequest($request, self::MERGE_CONFLICT_CEILING_MESSAGE);
+            if (!$this->store->transitionWaitingCi(
+                $request->jobId, Store::AWAITING_ACTION, $request->workerId, $this->controllerToken($request),
+                $diagnostics, 'Coder CI: merge_conflict_ceiling', ($this->clock)(),
+            )) {
+                return null;
+            }
+
+            return Store::AWAITING_ACTION;
+        }
 
         $diagnostics = $this->mergeConflictDiagnostics($request, $head, $base, $pr);
-        if (!$this->store->transitionWaitingCi(
-            $request->jobId, Store::AWAITING_ACTION, $request->workerId, $this->controllerToken($request),
-            $diagnostics, 'Coder CI: merge_conflict', ($this->clock)(),
+        $baseRef = is_string($pr['base']['ref'] ?? null) && $pr['base']['ref'] !== '' ? $pr['base']['ref'] : 'master';
+        // Pre-fetch the base ref over HTTPS with the coder token before requesting the fix run, so the
+        // worker's worktree sees a fresh `origin/<base_ref>` in the shared `.git` without any SSH
+        // credential in the sanitized engine/worker environment (`IdentityFile=/dev/null`, `git@` origin).
+        try {
+            $this->clients->forAction(IdentityRouter::FETCH)->fetch($repository, $baseRef, $request->worktree);
+        } catch (\Throwable $e) {
+            return $this->mergeConflictFetchFailed($request, $repository, $head, $base, $pr, $e);
+        }
+        $key = self::CONFLICT_RESOLVE_PREFIX.":{$request->jobId}:{$head}";
+        // Request the fix run and record the per-head attempt in one transaction, so a crash between the
+        // two writes cannot give the engine an uncounted run.
+        if (!$this->store->requestConflictResolveFixRun(
+            $repository,
+            $key,
+            $request->jobId,
+            $request->workerId,
+            $this->controllerToken($request),
+            $head,
+            ['kind' => 'merge_conflict', 'base_ref' => $baseRef, 'head' => $head, 'base' => $base],
+            $diagnostics,
+            ['head' => $head, 'base' => $base],
+            'Coder CI: merge_conflict',
+            ($this->clock)(),
         )) {
             return null;
         }
 
-        return Store::AWAITING_ACTION;
+        return Store::RUNNING;
+    }
+
+    /**
+     * A base pre-fetch that failed must be bounded, not an exception that every poll re-throws before the
+     * fix-run request: count the failure durably and, after the same ceiling as a resolution attempt,
+     * escalate to `awaiting_action` with a diagnostic, so the conflicted pull request never loops silently.
+     *
+     * @param array<string, mixed> $pr
+     */
+    private function mergeConflictFetchFailed(PublicationRequest $request, string $repository, string $head, string $base, array $pr, \Throwable $e): ?string
+    {
+        $attempts = $this->store->publicationCount($repository, self::CONFLICT_RESOLVE_FETCH_PREFIX.":{$request->jobId}:");
+        if ($attempts >= $this->config->conflictResolveAttempts) {
+            $diagnostics = $this->mergeConflictDiagnostics($request, $head, $base, $pr);
+            $diagnostics['ci']['classification'] = 'merge_conflict_fetch_failed';
+            $diagnostics['ci']['attempts'] = $attempts;
+            $diagnostics['ci']['fetch_error'] = $e->getMessage();
+            $this->publication->respondToPullRequest($request, self::MERGE_CONFLICT_FETCH_FAILED_MESSAGE);
+            if (!$this->store->transitionWaitingCi(
+                $request->jobId, Store::AWAITING_ACTION, $request->workerId, $this->controllerToken($request),
+                $diagnostics, 'Coder CI: merge_conflict_fetch_failed', ($this->clock)(),
+            )) {
+                return null;
+            }
+
+            return Store::AWAITING_ACTION;
+        }
+
+        // Record a durable fetch-failure attempt, so the next poll counts it and, after the ceiling, escalates.
+        $key = self::CONFLICT_RESOLVE_FETCH_PREFIX.":{$request->jobId}:{$head}:".$attempts;
+        $this->store->beginPublication($repository, $key, $request->jobId, 'conflict_resolve_fetch', ['head' => $head, 'error' => $e->getMessage()], ($this->clock)());
+        $this->store->confirmPublication($repository, $key, ['head' => $head, 'error' => $e->getMessage()], ($this->clock)());
+
+        return null;
+    }
+
+    /**
+     * Best-effort base pre-fetch for the finding/CI fix runs whose engine may merge the base. Unlike the
+     * merge-conflict path, the merge is optional, so a transient fetch failure is logged and the fix run
+     * still starts; the topology guard then verifies against whatever `origin/<base>` is present.
+     */
+    private function prefetchBase(string $repository, string $worktree): void
+    {
+        try {
+            $this->clients->forAction(IdentityRouter::FETCH)->fetch($repository, $this->publication->baseBranch(), $worktree);
+        } catch (\Throwable $e) {
+            Log::line("warning: coder fix-run base pre-fetch failed for {$repository}: ".$e->getMessage());
+        }
     }
 
     /** @param list<Check> $pending */
@@ -516,6 +639,7 @@ final readonly class CiController
             'classification' => 'merge_conflict',
             'head' => $head,
             'base' => $base,
+            'base_ref' => is_string($pr['base']['ref'] ?? null) && $pr['base']['ref'] !== '' ? $pr['base']['ref'] : 'master',
             'mergeable' => $pr['mergeable'] ?? null,
             'mergeable_state' => $pr['mergeable_state'] ?? null,
             'at' => ($this->clock)(),

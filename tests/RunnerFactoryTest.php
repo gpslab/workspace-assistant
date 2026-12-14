@@ -156,6 +156,28 @@ final class RunnerFactoryTest extends TestCase
         self::assertInstanceOf(OpencodeRunner::class, $runner);
     }
 
+    /**
+     * `RunnerFactory::params()` never sets `disableWebTools`: the bot's assistant path leaves the flag
+     * at its default, so web search keeps working for the assistant. The coder is the only caller that
+     * sets it (see WorkerRunnerTest / WorkerTest).
+     */
+    public function testRunnerFactoryLeavesDisableWebToolsAtItsDefault(): void
+    {
+        $runner = $this->factory($this->config(engine: Config::ENGINE_OPENCODE))->create(
+            SystemPrompt::MODE_ARCH,
+            '',
+            [],
+            Locale::DEFAULT,
+            true,
+            false,
+            null,
+            null,
+        );
+
+        self::assertInstanceOf(OpencodeRunner::class, $runner);
+        self::assertFalse((new \ReflectionProperty(OpencodeRunner::class, 'disableWebTools'))->getValue($runner));
+    }
+
     public function testOpencodePinsTheInstanceModelAndIgnoresTheTopicModel(): void
     {
         // The queue item carries a Claude Code alias ('sonnet'): on OpenCode it is dropped, the

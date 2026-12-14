@@ -8,6 +8,7 @@ namespace GpsLab\WorkspaceAssistant\Coder\Github;
 final readonly class IdentityRouter
 {
     public const string PUSH = 'coder_push';
+    public const string FETCH = 'coder_fetch';
     public const string DELETE_BRANCH = 'coder_delete_branch';
     public const string PR_CREATE = 'coder_pr_create';
     public const string PR_FIND = 'coder_pr_find';
@@ -29,7 +30,7 @@ final readonly class IdentityRouter
     public function forAction(string $action): GithubClient
     {
         return match ($action) {
-            self::PUSH, self::DELETE_BRANCH, self::PR_CREATE, self::PR_FIND, self::PR_UPDATE,
+            self::PUSH, self::FETCH, self::DELETE_BRANCH, self::PR_CREATE, self::PR_FIND, self::PR_UPDATE,
             self::READY, self::CI_RERUN, self::LABEL, self::COMMENT, self::REACT => $this->coder,
             self::REVIEW, self::EPIC => $this->reviewer,
             default => throw new \InvalidArgumentException("No explicit GitHub identity is configured for '{$action}'."),

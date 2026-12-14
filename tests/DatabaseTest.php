@@ -584,6 +584,17 @@ final class DatabaseTest extends TestCase
         self::assertNull($reopened->getDirtyOwner());
     }
 
+    public function testKimiWindowFirstSeenMarkerSurvivesReopeningAndClears(): void
+    {
+        self::assertSame(0, $this->db->getKimiWindowFirstSeen());
+
+        $this->db->setKimiWindowFirstSeen(1234567890);
+        self::assertSame(1234567890, (new Database($this->dir))->getKimiWindowFirstSeen());
+
+        $this->db->clearKimiWindowFirstSeen();
+        self::assertSame(0, $this->db->getKimiWindowFirstSeen());
+    }
+
     public function testQueueCancelThreadTouchesOnlyThatTopic(): void
     {
         $this->db->queueAdd(100, 1, 10, 'chat', 'pm', []);

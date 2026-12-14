@@ -186,6 +186,29 @@ final class Keyboards
         return new Keyboard(['inline_keyboard' => [$buttons]], $skipped);
     }
 
+    /**
+     * The fork decision: one button per option label, callback_data is 'fork:<thread_id>:<label>'.
+     * A label whose callback_data does not fit Telegram's 64-byte limit gets no button.
+     *
+     * @param list<string> $labels
+     */
+    public static function fork(int $threadId, array $labels): Keyboard
+    {
+        $buttons = [];
+        $skipped = false;
+        foreach ($labels as $label) {
+            $button = self::button($label, "fork:{$threadId}:{$label}");
+            if ($button === null) {
+                $skipped = true;
+
+                continue;
+            }
+            $buttons[] = $button;
+        }
+
+        return new Keyboard(['inline_keyboard' => [$buttons]], $skipped);
+    }
+
     /** The commit/discard decision on a dirty tree. */
     public static function decision(string $commitLabel, string $discardLabel): Keyboard
     {

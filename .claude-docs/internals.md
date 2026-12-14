@@ -44,7 +44,7 @@ Telegram getUpdates (long poll)
                                 ├─ dirty tree? ──► pause the queue, offer commit / discard (AUTO_COMMIT=1 only)
                                 ├─ git pull --rebase (+ sub-repositories) ──fail──► retry in 60 s (AUTO_COMMIT=1; with 0 only sub-repositories)
                                 ├─ download incoming files
-                                └─ ClaudeRunner::start (claude -p --resume <session>)
+                                └─ JobRunner::launchJob (engine CLI, resumes <session>)
                                          │
             ┌── the loop keeps polling Telegram (so /cancel works) ──┐
             ▼                                                        │
@@ -444,7 +444,7 @@ Authoritative list with comments: `.env.dist`. Main variables:
 | `REPOSITORY_EXECUTORS`  | exclusive `owner/repository:openronin|coder` map; coder entries are the standalone intake allowlist | empty (intake off) |
 | `CODER_INTAKE_*`        | trusted human approval login and bounded read-only intake schedule, tick/work budgets and request timeout ([coder.md](coder.md)) | off with empty routing |
 | `CODER_GITHUB_*`, `CODER_REVIEWER_GITHUB_*` | separately named coder/reviewer logins, tokens and isolated CLI config; coder scopes must exclude `workflow` ([coder.md](coder.md)) | explicit controller composition only |
-| `CODER_BASE_BRANCH`, `CODER_PROTECTED_PATHS`, `CODER_PUBLICATION_TIMEOUT` | draft PR base, additional protected diff globs and GitHub request timeout | `master`, empty, `30` |
+| `CODER_BASE_BRANCH`, `CODER_PROTECTED_PATHS`, `CODER_PUBLICATION_TIMEOUT` | draft PR base (and the base branch the controller pre-fetches over HTTPS so the worker can verify a fix run that merged the base), additional protected diff globs and GitHub request timeout | `master`, empty, `30` |
 | `ENGINE`                | agent engine that runs the jobs: `claude`, `opencode` or `kimi` (any other value fails startup); on `opencode` the factory builds an `OpencodeRunner`, on `kimi` a `KimiRunner`, and on both `/model` is read-only | `claude` |
 | `CLAUDE_BIN`            | path to the claude binary                                      | `claude`                         |
 | `OPENCODE_BIN`          | path to the opencode binary (`ENGINE=opencode`; the installer checks this one instead of `CLAUDE_BIN`) | `opencode` |
@@ -496,7 +496,7 @@ removed comes back.
 ## Epics in one paragraph
 
 An epic is an author-approved set of GitHub tasks. The `Orchestrator` polls GitHub every `EPIC_POLL_SECONDS` seconds after the previous pass ends,
-queues an isolated `claude -p` run (`kind = epic`, no `--resume`, a signal file in
+queues an isolated run of the engine CLI (`kind = epic`, no session resume, a signal file in
 `WORKSPACE_ASSISTANT_EPIC_SIGNAL`) only when judgement is needed, and performs the deterministic steps
 (labels, merges, releases) itself under `Epic\Gates`/`Epic\MergeGate`. Judgement calls follow
 `prompts/epic_runbook.md.dist`. Everything else is in [../EPICS.md](../EPICS.md).
@@ -530,6 +530,13 @@ its parser and its environment rely on.
   `OPENCODE_DISABLE_PROJECT_CONFIG=1` the explicit `deny` holds and the model sees `Permission denied: shell`.
   `OPENCODE_CONFIG_DIR` replaces `~/.config/opencode`. `.claude` directories are read only for skills and are
   disabled by `OPENCODE_DISABLE_CLAUDE_CODE=1`; `~/.agents` is read and has no switch.
+- **Web tools off (coder):** `websearch: false` in the explicit config removes the `websearch` tool from the
+  primary agent (the model no longer sees it), so the "select a web search provider" input request cannot be
+  triggered. A top-level `permissions` deny `{"action":"webfetch","resource":"*","effect":"deny"}` removes the
+  `webfetch` tool and denies the `fetch` network action (`fetch` inside the `execute` runtime): the attempt
+  surfaces as `Permission denied: webfetch` on the tool call — a tool-level error, not a run-level `error`
+  event — and the run continues (exit 0; see `run/web-tools-disabled.ndjson`). Both keys are accepted (no
+  `ConfigInvalidError`).
 - **Plugins:** a plugin is a directory (`package.json` + `index.js`, ES module, no build step) listed in `plugins` of the
   explicit config; it loads under `OPENCODE_DISABLE_PROJECT_CONFIG=1`. `import { Plugin } from "@opencode/plugin"` is
   resolved by OpenCode. `ctx.permission.hook("evaluate", e => …)` receives `action` (`shell`), `resources` (the

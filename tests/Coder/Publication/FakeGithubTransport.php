@@ -6,6 +6,7 @@ namespace GpsLab\WorkspaceAssistant\Tests\Coder\Publication;
 
 use GpsLab\WorkspaceAssistant\Coder\Github\GithubHttpException;
 use GpsLab\WorkspaceAssistant\Coder\Github\GithubTransport;
+use GpsLab\WorkspaceAssistant\Coder\Process;
 
 /** Stateful fake GitHub API with explicit actor attribution and crash injection. */
 final class FakeGithubTransport implements GithubTransport
@@ -53,13 +54,17 @@ final class FakeGithubTransport implements GithubTransport
     public array $reruns = [];
     /** @var array<string, int> action => HTTP status to throw */
     public array $httpErrors = [];
+    /** @var array<string, \RuntimeException> action => transient/permanent exception to throw for self/probe taxonomy tests */
+    public array $selfProbeErrors = [];
+    /** @var string|null when set, the `fetch` action performs a real `git fetch` from this remote */
+    public ?string $fetchRemote = null;
     private int $nextPr = 70;
 
     public function call(string $action, string $repository, array $parameters, array $environment, int $timeoutSeconds): array
     {
         $token = $environment['GH_TOKEN'] ?? '';
         $actor = $this->actors[$token] ?? 'unknown';
-        $push = in_array($action, ['push', 'delete_branch'], true);
+        $push = in_array($action, ['push', 'fetch', 'delete_branch'], true);
         if ($push) {
             $expected = 'AUTHORIZATION: basic '.base64_encode('x-access-token:'.$token);
             if (($environment['GIT_CONFIG_VALUE_1'] ?? '') !== $expected
@@ -69,6 +74,9 @@ final class FakeGithubTransport implements GithubTransport
             }
         }
         $this->calls[] = ['actor' => $actor, 'action' => $action, 'repository' => $repository, 'parameters' => $parameters, 'push' => $push];
+        if (isset($this->selfProbeErrors[$action])) {
+            throw $this->selfProbeErrors[$action];
+        }
         if (isset($this->httpErrors[$action])) {
             throw new GithubHttpException($this->httpErrors[$action], 'repos/'.$repository.'/'.$action, self::fakeRunId($parameters), 'HTTP '.$this->httpErrors[$action]);
         }
@@ -155,6 +163,14 @@ final class FakeGithubTransport implements GithubTransport
                 unset($this->branches[$key]);
 
                 return [];
+            case 'fetch':
+                // The controller pre-fetches the base ref over HTTPS; when a real remote is configured the
+                // fake performs the actual git fetch, otherwise it only records the request.
+                if ($this->fetchRemote !== null) {
+                    $this->realFetch($this->fetchRemote, (string) $parameters['worktree'], (string) $parameters['base_ref']);
+                }
+
+                return [];
             case 'create_pr':
                 $number = $this->nextPr++;
                 $pr = $this->newPr($repository, $number, $branch, (string) $parameters['title'], (string) $parameters['body']);
@@ -232,9 +248,25 @@ final class FakeGithubTransport implements GithubTransport
     /** @return list<array{actor:string,action:string,repository:string,parameters:array<string, mixed>,push:bool}> */
     public function writes(?string $action = null): array
     {
-        $reads = ['self', 'self_scopes', 'probe', 'issue', 'issue_events', 'branch', 'find_pr', 'pr', 'comments', 'reviews', 'review_comments', 'check_runs', 'workflow_runs', 'workflow_run', 'check_annotations'];
+        $reads = ['self', 'self_scopes', 'probe', 'issue', 'issue_events', 'branch', 'find_pr', 'pr', 'comments', 'reviews', 'review_comments', 'check_runs', 'workflow_runs', 'workflow_run', 'check_annotations', 'fetch'];
 
         return array_values(array_filter($this->calls, static fn (array $call): bool => !in_array($call['action'], $reads, true) && ($action === null || $call['action'] === $action)));
+    }
+
+    /** Perform the real `git fetch` the controller would run, mirroring the transport refspec. */
+    private function realFetch(string $remote, string $worktree, string $baseRef): void
+    {
+        /** @var array<string, string> $environment */
+        $environment = getenv();
+        $result = Process::run(
+            ['git', 'fetch', $remote, '+refs/heads/'.$baseRef.':refs/remotes/origin/'.$baseRef],
+            $worktree,
+            30,
+            $environment,
+        );
+        if ($result['exit'] !== 0) {
+            throw new \RuntimeException('The fake git fetch failed: '.trim($result['stderr']."\n".$result['stdout']));
+        }
     }
 
     /** @param array<string, mixed> $parameters */

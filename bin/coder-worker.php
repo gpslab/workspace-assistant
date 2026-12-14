@@ -10,7 +10,7 @@ use GpsLab\WorkspaceAssistant\Coder\ResourceAdmission;
 use GpsLab\WorkspaceAssistant\Coder\ResourceBudget;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Coder\WorkerGuard;
-use GpsLab\WorkspaceAssistant\Coder\WorkerRunner;
+use GpsLab\WorkspaceAssistant\Coder\WorkerPool;
 
 /*
  * Standalone coder worker — the one explicitly invoked long-running process that leases and
@@ -63,24 +63,9 @@ try {
     $store = new Store($config->stateDir);
     $admission = new ResourceAdmission(new LinuxSystemResources(), ResourceBudget::fromEnv($env), $config->tmpDir);
 
-    $stopped = false;
-    pcntl_async_signals(true);
-    foreach ([SIGTERM, SIGINT] as $signal) {
-        pcntl_signal($signal, static function () use (&$stopped): void {
-            $stopped = true;
-        });
-    }
+    $pool = new WorkerPool($config, $store, $admission);
 
-    $runner = new WorkerRunner(
-        $config,
-        $store,
-        $admission,
-        stopFlag: static function () use (&$stopped): bool {
-            return $stopped;
-        },
-    );
-
-    exit($runner->run());
+    exit($pool->run());
 } catch (\Throwable $e) {
     Log::line('fatal error: '.$e->getMessage());
     exit(1);

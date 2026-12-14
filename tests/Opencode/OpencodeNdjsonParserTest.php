@@ -77,6 +77,27 @@ final class OpencodeNdjsonParserTest extends TestCase
         self::assertFalse($turn->isError());
     }
 
+    /**
+     * The coder's `websearch: false` + top-level `webfetch` deny config: the model has no
+     * `websearch`/`webfetch` tool, so the `fetch` attempt surfaces as `Permission denied: webfetch` on
+     * the `execute` tool call. That is a tool-level error, not a run-level `error` event: the run is
+     * not dropped.
+     */
+    public function testWebToolsDisabledRunDeniesWebfetchWithoutDroppingTheRun(): void
+    {
+        $turn = $this->parse('web-tools-disabled.ndjson');
+
+        self::assertSame(
+            [
+                ['tool' => 'execute', 'command' => null, 'status' => 'completed'],
+                ['tool' => 'shell', 'command' => 'curl -s https://example.com | head -20', 'status' => 'completed'],
+            ],
+            $turn->toolCalls,
+        );
+        self::assertFalse($turn->isError());
+        self::assertNull($turn->error);
+    }
+
     public function testErrorEventSetsTheErrorFlag(): void
     {
         $turn = $this->parse('error-provider-quota.ndjson');

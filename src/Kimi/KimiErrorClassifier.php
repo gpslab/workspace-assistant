@@ -20,6 +20,13 @@ use GpsLab\WorkspaceAssistant\ClaudeErrorText;
  * `30-mock-*` fixtures itself carries the words "quota" and "rate limit", so a text-first
  * classifier would answer on those words rather than on the code and the name.
  *
+ * One exception to "text only when code and name give no class": the `name`
+ * `APIProviderQuotaExhaustedError` branch sub-classifies by the message text. That name is shared by
+ * a true balance exhaustion and by the Kimi subscription's rolling window limit, which differ only
+ * by their wording — the window message ("5-hour usage limit", "… window ends") must become
+ * {@see KimiErrorClass::Window}, not `Quota`. The window-phrase check runs strictly before any
+ * quota reading: the verbatim window message also contains the word "quota".
+ *
  * The text classification is {@see ClaudeErrorText::foreignLimit()}, reused and not copied. It sees
  * the `message` of a wire error only when the code and the name give no class, and stderr only when
  * the run left no wire error at all: the generic stderr line must not override a classified wire
@@ -68,7 +75,11 @@ final class KimiErrorClassifier
                 return KimiErrorClass::Rate;
             }
             if ($wireError->name === self::NAME_QUOTA_EXHAUSTED) {
-                return KimiErrorClass::Quota;
+                // The name is shared by a true balance exhaustion and the subscription's rolling
+                // window limit; only the message tells them apart (see {@see KimiLimit}).
+                return KimiLimit::isWindowMessage($wireError->message)
+                    ? KimiErrorClass::Window
+                    : KimiErrorClass::Quota;
             }
         }
 

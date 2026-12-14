@@ -833,6 +833,27 @@ final class Database
     }
 
     /**
+     * Delete every row of the epic — `epics`, `epic_tasks`, `epic_releases` — in one transaction.
+     * Used by the maintainer reset tool (`bin/epic-reset.php`); nothing in the bot's own flow calls it.
+     */
+    public function epicDelete(string $slug): void
+    {
+        $this->pdo->beginTransaction();
+        try {
+            $this->pdo->prepare('DELETE FROM epic_releases WHERE slug = :slug')->execute(['slug' => $slug]);
+            $this->pdo->prepare('DELETE FROM epic_tasks WHERE slug = :slug')->execute(['slug' => $slug]);
+            $this->pdo->prepare('DELETE FROM epics WHERE slug = :slug')->execute(['slug' => $slug]);
+            $this->pdo->commit();
+        } catch (\Throwable $e) {
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+
+            throw $e;
+        }
+    }
+
+    /**
      * @param list<string> $after
      */
     private function epicInsertTask(string $slug, string $task, string $source, array $after): bool
@@ -1451,6 +1472,23 @@ final class Database
     public function getLimitPauseUntil(): int
     {
         return (int) ($this->kvGet('limit_pause_until') ?? 0);
+    }
+
+    /** First moment (unix) the Kimi rolling window limit was seen; 0 when it has not been seen. */
+    public function setKimiWindowFirstSeen(int $timestamp): void
+    {
+        $this->kvSet('kimi_window_first_seen', (string) $timestamp);
+    }
+
+    public function getKimiWindowFirstSeen(): int
+    {
+        return (int) ($this->kvGet('kimi_window_first_seen') ?? 0);
+    }
+
+    /** The window is open again (a Kimi run ended without error): drop the first-seen marker. */
+    public function clearKimiWindowFirstSeen(): void
+    {
+        $this->kvDelete('kimi_window_first_seen');
     }
 
     /** Retry of the head after a transient start failure: the item and the unix time of the retry. */

@@ -187,8 +187,45 @@ final class StatusTest extends TestCase
 
         $report = $this->report($dir);
 
-        self::assertStringContainsString('worker 1: job '.$jobId, $report);
-        self::assertStringContainsString('worker 2: idle (liveness unknown; check `systemctl status workspace-assistant-coder.service`)', $report);
+        self::assertStringContainsString('worker 1: active (job '.$jobId.')', $report);
+        self::assertStringContainsString('worker 2: free (liveness unknown; check `systemctl status workspace-assistant-coder.service`)', $report);
+    }
+
+    public function testReportDistinguishesAResourceRefusedWorkerSlot(): void
+    {
+        $dir = $this->dir();
+        $rw = $this->rwStore($dir);
+        $worker = $rw->registerWorker();
+        self::assertTrue($rw->recordWorkerRefusal($worker, 'Coder admission refused: insufficient free RAM (512 bytes available, 1024 required).', 100));
+        $rw->disconnect();
+
+        $report = $this->report($dir);
+
+        self::assertStringContainsString('worker '.$worker.': refused (insufficient free RAM (512 bytes available, 1024 required).)', $report);
+        self::assertStringNotContainsString('worker '.$worker.': free', $report);
+    }
+
+    public function testReportShowsTheWaitReasonForAwaitingAndReconcilingJobs(): void
+    {
+        $dir = $this->dir();
+        $rw = $this->rwStore($dir);
+        $worker = $rw->registerWorker();
+
+        $publication = $rw->enqueue('example/one', 'branch', 311, null, null, null, null, ['local_result' => ['kind' => 'publication_request']]);
+        $lease = $rw->assign($worker, 300, 1000);
+        self::assertNotNull($lease);
+        $rw->transition($publication, Store::AWAITING_ACTION, $worker, $lease['lease_token'], 1000, 300);
+
+        $reconciling = $rw->enqueue('example/two', 'branch', 312);
+        $lease = $rw->assign($worker, 1, 1000);
+        self::assertNotNull($lease);
+        $rw->reconcileExpiredLeases(2000);
+        $rw->disconnect();
+
+        $report = $this->report($dir, 1200);
+
+        self::assertStringContainsString('wait: awaiting controller publication', $report);
+        self::assertStringContainsString('wait: reconciliation required', $report);
     }
 
     public function testReportShowsPerJobFields(): void

@@ -1,6 +1,6 @@
 {
     "name": "gpslab/workspace-assistant",
-    "description": "Telegram bot that runs Claude Code CLI against a git-based knowledge base (workspace) and commits the result",
+    "description": "Telegram bot that runs the configured engine CLI against a git-based knowledge base (workspace) and commits the result",
     "type": "project",
     "license": "MIT",
     "require": {

@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace GpsLab\WorkspaceAssistant\Coder;
 
 use GpsLab\WorkspaceAssistant\Coder\Ci\CiController;
+use GpsLab\WorkspaceAssistant\Coder\Github\GithubTransientException;
 use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
+use GpsLab\WorkspaceAssistant\Coder\Github\StartupValidation;
 use GpsLab\WorkspaceAssistant\Coder\Publication\LabelReconciler;
 use GpsLab\WorkspaceAssistant\Coder\Publication\LifecycleController;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
@@ -15,6 +17,7 @@ use GpsLab\WorkspaceAssistant\Coder\Review\ReviewController;
 use GpsLab\WorkspaceAssistant\Env;
 use GpsLab\WorkspaceAssistant\Log;
 use GpsLab\WorkspaceAssistant\SecretScanner;
+use GpsLab\WorkspaceAssistant\TelegramClient;
 
 /**
  * Bounded standalone controller pass, driven by the Bot loop.
@@ -33,6 +36,12 @@ use GpsLab\WorkspaceAssistant\SecretScanner;
  * failure is bounded by a consecutive retry ceiling, and a polling failure on an already-published job
  * is only logged and retried on the next pass.
  *
+ * The startup self/probe validation is deferred to the first pass: a transient GitHub outage skips the
+ * pass with a single warning and is retried with backoff, while a permanent refusal (a bad token, a lost
+ * repository or a reviewer/coder alias) hard-disables the pass with a single log. The drivers are still
+ * composed at startup without network, so the only fail-fast startup failure is an empty
+ * `CODER_INTAKE_AUTHOR`.
+ *
  * Deploy note: this pass runs in `bin/bot.php` while the slot release runs in the coder worker
  * (`bin/coder-worker.php`), so an upgrade must restart both processes with the bot first (or together
  * with the worker). An older bot still reads the worker slot (`worker_id`) and, once the new worker
@@ -44,14 +53,43 @@ final class ControllerDriver
 {
     private const string REFUSAL_RETRY_CEILING = 'retry ceiling exhausted';
 
+    /**
+     * Author-visible, idempotent comment posted on the pull request when the engine could not resolve a
+     * merge conflict without dropping a side (or used a rebase), and a human must merge the base instead.
+     */
+    private const string MERGE_CONFLICT_UNRESOLVABLE_MESSAGE = 'The coder could not resolve this pull request\'s merge conflict without dropping a side. Merge the latest base branch into this branch, resolve the conflicts, and push the result; CI will then run on the new head.';
+
     /** Upper bound of the whole PR body, in bytes (summary plus the `Closes #N` trailer). */
     private const int PR_BODY_MAX_BYTES = 65536;
     /** Sentinel appended when the summary is truncated to fit within {@see self::PR_BODY_MAX_BYTES}. */
     private const string PR_BODY_TRUNCATED = '…[truncated]';
 
+    /**
+     * Per-pass budget of the notification dispatch. Notifications are cheap (one sendText each) but
+     * time-sensitive (a quota/long-limit stop must reach the author), so they get their own small
+     * budget instead of sharing the controller job budget, where a backlog of awaiting/published jobs
+     * could starve them on every pass.
+     */
+    private const int NOTIFICATION_MAX_PER_PASS = 10;
+
+    /** Minimum delay between startup self/probe re-attempts after a transient failure. */
+    private const int VALIDATION_RETRY_SECONDS = 180;
+
     private float $lastPollAt = 0.0;
     /** @var \Closure():int */
     private readonly \Closure $clock;
+
+    /** Sticky, whole-pass disable set once a permanent startup failure is observed. */
+    private bool $disabled = false;
+    /** Startup self/probe validation has passed (or is absent, e.g. in tests that compose directly). */
+    private bool $validated;
+    /** Unix time of the next allowed self/probe re-attempt after a transient failure. */
+    private int $nextValidationAttemptAt = 0;
+    /** The transient-failure warning has already been logged for the current outage. */
+    private bool $transientWarned = false;
+
+    /** @var \Closure(string):void */
+    private readonly \Closure $logger;
 
     /**
      * Consecutive transient publish failures per job, used only to bound the publish branch. Polling
@@ -62,7 +100,8 @@ final class ControllerDriver
      */
     private array $publishFailures = [];
 
-    /** @param \Closure():int|null $clock */
+    /** @param \Closure():int|null $clock
+     *  @param \Closure(string):void|null $logger */
     public function __construct(
         private readonly Store $store,
         private readonly ControllerConfig $config,
@@ -73,17 +112,25 @@ final class ControllerDriver
         private readonly ReviewController $review,
         private readonly MentionReactor $mentions,
         private readonly LabelReconciler $labels,
+        private readonly ?NotificationDispatcher $notifications = null,
+        private readonly ?StartupValidation $validation = null,
         ?\Closure $clock = null,
+        ?\Closure $logger = null,
     ) {
         $this->clock = $clock ?? time(...);
+        $this->logger = $logger ?? static function (string $message): void {
+            Log::line($message);
+        };
+        $this->validated = $validation === null;
     }
 
     /**
      * Compose the controllers once and return a driver, or null when coder routing is empty or a
-     * configuration/startup-validation failure disables the pass. A failure is logged as an
-     * operator-visible warning and never stops the rest of the Bot.
+     * configuration failure (an empty `CODER_INTAKE_AUTHOR` or missing credentials) disables the pass.
+     * A failure is logged as an operator-visible warning and never stops the rest of the Bot. The
+     * network-bound self/probe validation is deferred to the first {@see self::poll()}.
      */
-    public static function fromEnv(Env $env, string $repository, string $stateDirectory, string $coderStateDirectory, string $worktreeDirectory): ?self
+    public static function fromEnv(Env $env, string $repository, string $stateDirectory, string $coderStateDirectory, string $worktreeDirectory, ?TelegramClient $telegram = null, int $chatId = 0): ?self
     {
         $routing = Routing::fromEnv($env);
         if ($routing->coderRepositories() === []) {
@@ -100,6 +147,9 @@ final class ControllerDriver
 
             return null;
         }
+        $notifications = $telegram !== null && $chatId > 0
+            ? new NotificationDispatcher($store, $telegram, $chatId)
+            : null;
 
         return new self(
             $store,
@@ -111,13 +161,15 @@ final class ControllerDriver
             $controllers['review'],
             $controllers['mentions'],
             $controllers['labels'],
+            $notifications,
+            $controllers['validation'],
         );
     }
 
-    /** Unix time of the next scheduled pass, or null when the explicit coder allowlist is empty. */
+    /** Unix time of the next scheduled pass, or null when the allowlist is empty or the pass is disabled. */
     public function pollDueAt(): ?int
     {
-        if ($this->config->routing->coderRepositories() === []) {
+        if ($this->config->routing->coderRepositories() === [] || $this->disabled) {
             return null;
         }
 
@@ -131,12 +183,39 @@ final class ControllerDriver
     public function poll(): int
     {
         $now = ($this->clock)();
+        if ($this->disabled) {
+            return 0;
+        }
         if ($this->config->routing->coderRepositories() === [] || $now < $this->lastPollAt + $this->config->pollSeconds) {
             return 0;
         }
         $this->lastPollAt = $now;
+        // Resolve the deferred self/probe validation before touching GitHub: a transient failure skips
+        // this pass (with a single warning and backoff), a permanent one hard-disables the pass.
+        if (!$this->validated && !$this->validateStartup($now)) {
+            return 0;
+        }
         $deadline = $now + $this->config->tickBudgetSeconds;
         $processed = 0;
+        $notified = 0;
+        // Durable Telegram notifications run first and on their own small budget: the worker records
+        // requests, never sends. A quota or long-limit stop is already terminal, so it must not wait
+        // behind a backlog of controller jobs that would exhaust `maxJobs` on every pass. Each send
+        // marks the request sent only after success, so a failed send retries on the next pass and a
+        // re-run never duplicates a sent request.
+        if ($this->notifications !== null) {
+            foreach ($this->notifications->unsent() as $notification) {
+                if ($notified >= self::NOTIFICATION_MAX_PER_PASS || ($this->clock)() >= $deadline) {
+                    break;
+                }
+                ++$notified;
+                try {
+                    $this->notifications->dispatch($notification);
+                } catch (\Throwable $e) {
+                    Log::line("warning: coder notification {$notification['id']} failed: ".$e->getMessage());
+                }
+            }
+        }
         foreach ($this->controllerJobs() as $job) {
             if ($processed >= $this->config->maxJobs || ($this->clock)() >= $deadline) {
                 break;
@@ -184,7 +263,45 @@ final class ControllerDriver
             }
         }
 
-        return $processed;
+        return $processed + $notified;
+    }
+
+    /**
+     * Resolve the deferred self/probe validation exactly once, then never again. A transient failure is
+     * warned about once per outage and re-attempted no more often than {@see self::VALIDATION_RETRY_SECONDS};
+     * a permanent failure hard-disables the pass with a single log. Returns true when the pass may proceed.
+     */
+    private function validateStartup(int $now): bool
+    {
+        $validation = $this->validation;
+        if ($validation === null) {
+            $this->validated = true;
+
+            return true;
+        }
+        if ($now < $this->nextValidationAttemptAt) {
+            return false;
+        }
+        try {
+            $validation->validate();
+            $this->validated = true;
+            $this->transientWarned = false;
+
+            return true;
+        } catch (GithubTransientException $e) {
+            if (!$this->transientWarned) {
+                ($this->logger)('warning: coder controller pass is waiting for GitHub to answer (transient failure): '.$e->getMessage());
+                $this->transientWarned = true;
+            }
+            $this->nextValidationAttemptAt = $now + self::VALIDATION_RETRY_SECONDS;
+
+            return false;
+        } catch (\Throwable $e) {
+            $this->disabled = true;
+            ($this->logger)('warning: coder controller pass disabled: '.$e->getMessage());
+
+            return false;
+        }
     }
 
     /** @param array<string, mixed> $job */
@@ -201,6 +318,14 @@ final class ControllerDriver
                 $this->publish($request, $job, $deadline);
 
                 return;
+            }
+            // A merge-conflict fix run the engine could not resolve parks the job for a human. Post one
+            // idempotent author-visible comment before polling lifecycle, so the author is told exactly
+            // once that manual base-merge work is required. The terminal-cleanup flag skips the diff
+            // validation: the escalated worktree holds the engine's rejected (rebased) head, not a clean
+            // publishable diff, but the comment is a fixed notification, not a diff publication.
+            if (($job['diagnostics']['ci']['classification'] ?? null) === 'merge_conflict_unresolvable') {
+                $this->publication->respondToPullRequest($request, self::MERGE_CONFLICT_UNRESOLVABLE_MESSAGE, true);
             }
             // An escalated `awaiting_action` keeps its publication request but has a PR; poll lifecycle
             // so a merged or closed PR still reaches its terminal state and releases the slot.
@@ -365,9 +490,14 @@ final class ControllerDriver
     /** @param array<string, mixed> $job */
     private function renew(array $job): void
     {
-        $this->store->renewControllerLease(
+        $renewed = $this->store->renewControllerLease(
             $job['id'], (int) $job['controller_worker_id'], $this->controllerToken($job), $this->config->leaseSeconds, ($this->clock)(),
         );
+        if (!$renewed) {
+            // A failed renewal is never silent: the stale expiry would keep the job at the front of
+            // the round-robin sort forever while the gated writes still fail closed beneath it.
+            Log::line("warning: coder controller job {$job['id']} lease renewal failed");
+        }
     }
 
     private function renewFor(PublicationRequest $request): void
@@ -408,7 +538,18 @@ final class ControllerDriver
         );
     }
 
-    /** @return list<array<string, mixed>> controller-owned jobs, oldest first */
+    /**
+     * Controller-owned jobs, least-recently-renewed first.
+     *
+     * Ordering by `controller_lease_expires_at` (ascending) puts the job closest to expiring — the
+     * one least recently processed — first. `process()` renews the lease on every pass, so a
+     * just-processed job gets a fresh expiry and moves to the back. The poll therefore round-robins
+     * across a backlog instead of re-processing the lowest ids forever and starving the newest job
+     * under a `maxJobs` smaller than the backlog. The job id is only the deterministic tiebreaker
+     * for jobs that share an expiry.
+     *
+     * @return list<array<string, mixed>>
+     */
     private function controllerJobs(): array
     {
         $jobs = [];
@@ -419,7 +560,8 @@ final class ControllerDriver
                 }
             }
         }
-        usort($jobs, static fn (array $a, array $b): int => $a['id'] <=> $b['id']);
+        usort($jobs, static fn (array $a, array $b): int => [$a['controller_lease_expires_at'] ?? 0, $a['id']]
+            <=> [$b['controller_lease_expires_at'] ?? 0, $b['id']]);
 
         return $jobs;
     }

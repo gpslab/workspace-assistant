@@ -40,6 +40,8 @@ interface GithubClient
 
     public function push(string $repository, string $branch, string $worktree, string $expectedHead): void;
 
+    public function fetch(string $repository, string $baseRef, string $worktree): void;
+
     public function deleteBranch(string $repository, string $branch, string $expectedHead): void;
 
     /** @return array<string, mixed> */

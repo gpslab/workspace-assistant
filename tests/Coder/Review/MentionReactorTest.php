@@ -18,7 +18,7 @@ final class MentionReactorTest extends PublicationTestCase
         return new MentionReactor(
             $this->store,
             $this->clients,
-            $trust ?? new ReviewTrust('human', 'reviewer', 'coder'),
+            $trust ?? new ReviewTrust('human', $this->clients),
             fn (): int => $this->now,
         );
     }
@@ -100,7 +100,7 @@ final class MentionReactorTest extends PublicationTestCase
             ['id' => 42, 'user' => ['login' => 'trusted-human'], 'body' => '@coder please fix this'],
         ];
 
-        $this->reactor(new ReviewTrust('human', 'reviewer', 'coder', ['trusted-human']))->react(self::prJob());
+        $this->reactor(new ReviewTrust('human', $this->clients, ['trusted-human']))->react(self::prJob());
 
         self::assertCount(1, $this->reactions());
     }

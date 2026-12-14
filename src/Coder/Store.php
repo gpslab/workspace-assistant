@@ -228,6 +228,53 @@ final class Store
         11 => <<<'SQL'
             ALTER TABLE coder_jobs ADD COLUMN do_it_label_resolved_at INTEGER;
             SQL,
+        12 => <<<'SQL'
+            ALTER TABLE coder_jobs ADD COLUMN retry_after INTEGER;
+            CREATE TABLE IF NOT EXISTS coder_notifications (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id     INTEGER NOT NULL REFERENCES coder_jobs(id) ON DELETE CASCADE,
+                kind       TEXT NOT NULL CHECK (kind IN ('quota', 'window', 'long_limit', 'rate', 'environmental')),
+                text       TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                sent_at    INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS coder_notifications_unsent ON coder_notifications(sent_at, id);
+            CREATE UNIQUE INDEX IF NOT EXISTS coder_notifications_one_per_job_kind ON coder_notifications(job_id, kind);
+            SQL,
+        13 => <<<'SQL'
+            CREATE TABLE IF NOT EXISTS coder_job_attempts (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id     INTEGER NOT NULL REFERENCES coder_jobs(id) ON DELETE CASCADE,
+                attempt    INTEGER NOT NULL,
+                signature  TEXT NOT NULL,
+                class      TEXT NOT NULL,
+                reason     TEXT,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS coder_job_attempts_job ON coder_job_attempts(job_id, attempt);
+
+            CREATE TABLE IF NOT EXISTS coder_notifications_v13 (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id     INTEGER NOT NULL REFERENCES coder_jobs(id) ON DELETE CASCADE,
+                kind       TEXT NOT NULL CHECK (kind IN ('quota', 'window', 'long_limit', 'rate', 'environmental', 'code')),
+                text       TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                sent_at    INTEGER
+            );
+            INSERT INTO coder_notifications_v13 (id, job_id, kind, text, created_at, sent_at)
+                SELECT id, job_id, kind, text, created_at, sent_at FROM coder_notifications;
+            DROP TABLE coder_notifications;
+            ALTER TABLE coder_notifications_v13 RENAME TO coder_notifications;
+            CREATE INDEX IF NOT EXISTS coder_notifications_unsent ON coder_notifications(sent_at, id);
+            CREATE UNIQUE INDEX IF NOT EXISTS coder_notifications_one_per_job_kind ON coder_notifications(job_id, kind);
+            SQL,
+        14 => <<<'SQL'
+            ALTER TABLE coder_jobs ADD COLUMN cleanup_claimed_at INTEGER;
+            SQL,
+        15 => <<<'SQL'
+            ALTER TABLE coder_workers ADD COLUMN refusal_reason TEXT;
+            ALTER TABLE coder_workers ADD COLUMN refused_at INTEGER;
+            SQL,
     ];
 
     private ?\PDO $pdo = null;
@@ -327,6 +374,38 @@ final class Store
     }
 
     /**
+     * Record the last resource-admission refusal on a worker slot, so the read-only status report can
+     * distinguish a worker that is idle because it is healthy from one that is idle because the
+     * resource admission preflight refused to start the next job.
+     */
+    public function recordWorkerRefusal(int $workerId, string $reason, ?int $now = null): bool
+    {
+        if ($reason === '') {
+            throw new \InvalidArgumentException('A coder admission refusal needs a reason.');
+        }
+        $now ??= time();
+        $stmt = $this->connection()->prepare(
+            'UPDATE coder_workers SET refusal_reason = :reason, refused_at = :now, updated_at = :now WHERE id = :worker'
+        );
+        $stmt->execute(['reason' => $reason, 'now' => $now, 'worker' => $workerId]);
+
+        return $stmt->rowCount() === 1;
+    }
+
+    /** Clear a worker slot's recorded admission refusal once the preflight admits again. */
+    public function clearWorkerRefusal(int $workerId, ?int $now = null): bool
+    {
+        $now ??= time();
+        $stmt = $this->connection()->prepare(
+            'UPDATE coder_workers SET refusal_reason = NULL, refused_at = NULL, updated_at = :now
+              WHERE id = :worker AND refusal_reason IS NOT NULL'
+        );
+        $stmt->execute(['now' => $now, 'worker' => $workerId]);
+
+        return $stmt->rowCount() === 1;
+    }
+
+    /**
      * @param array<string, mixed> $diagnostics
      */
     public function enqueue(
@@ -392,7 +471,22 @@ final class Store
         return array_values(array_map(self::jobRow(...), $stmt->fetchAll()));
     }
 
-    /** @return array{id:int, active_job_id:?int, created_at:int, updated_at:int}|null */
+    /**
+     * True while any job holds the resource-holding `starting`/`running` states — a worker slot with
+     * an executing engine. The cleanup janitor uses this to avoid evicting the shared PHPStan cache
+     * while a sibling worker's engine may be running phpstan inside it.
+     */
+    public function hasRunningJobs(): bool
+    {
+        $stmt = $this->connection()->prepare(
+            "SELECT 1 FROM coder_jobs WHERE state IN ('starting', 'running') LIMIT 1"
+        );
+        $stmt->execute();
+
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /** @return array{id:int, active_job_id:?int, created_at:int, updated_at:int, refusal_reason:?string, refused_at:?int}|null */
     public function worker(int $workerId): ?array
     {
         $stmt = $this->connection()->prepare('SELECT * FROM coder_workers WHERE id = :id');
@@ -402,7 +496,7 @@ final class Store
         return $row === false ? null : self::workerRow($row);
     }
 
-    /** @return list<array{id:int, active_job_id:?int, created_at:int, updated_at:int}> */
+    /** @return list<array{id:int, active_job_id:?int, created_at:int, updated_at:int, refusal_reason:?string, refused_at:?int}> */
     public function workers(): array
     {
         $rows = $this->query($this->connection(), 'SELECT * FROM coder_workers ORDER BY id')->fetchAll();
@@ -415,23 +509,52 @@ final class Store
      * active job. A supplied worker id restricts assignment to that worker; otherwise the lowest
      * free worker id is selected. No rows are changed when either side is unavailable.
      *
+     * The optional global and per-repository limits bound the number of concurrently running engine
+     * jobs. Only the resource-holding states count — `starting` and `running`, where a worker holds
+     * the slot and an engine is executing. `reconciling` (no worker), `waiting_ci_review` and
+     * `awaiting_action` (controller-owned, no worker and no engine) are deliberately excluded, so a
+     * PR waiting for review or a human decision never blocks dispatch. The limits are enforced inside
+     * the same immediate transaction, so simultaneous dispatches from independent workers can never
+     * oversubscribe either limit. A null limit means unlimited.
+     *
      * @return array{job_id:int, worker_id:int, lease_token:string, lease_generation:int, lease_expires_at:int}|null
      */
-    public function assign(?int $workerId = null, int $leaseSeconds = 300, ?int $now = null): ?array
+    public function assign(?int $workerId = null, int $leaseSeconds = 300, ?int $now = null, ?int $globalLimit = null, ?int $repositoryLimit = null): ?array
     {
         if ($leaseSeconds < 1) {
             throw new \InvalidArgumentException('A lease must have a positive duration.');
         }
+        if ($globalLimit !== null && $globalLimit < 1) {
+            throw new \InvalidArgumentException('The global concurrency limit must be positive.');
+        }
+        if ($repositoryLimit !== null && $repositoryLimit < 1) {
+            throw new \InvalidArgumentException('The per-repository concurrency limit must be positive.');
+        }
         $now ??= time();
-        $lease = $this->transaction(function (\PDO $pdo) use ($workerId, $leaseSeconds, $now): ?array {
+        $lease = $this->transaction(function (\PDO $pdo) use ($workerId, $leaseSeconds, $now, $globalLimit, $repositoryLimit): ?array {
             $worker = $this->freeWorker($pdo, $workerId);
             if ($worker === null) {
                 return null;
             }
-            $jobId = $this->query(
-                $pdo,
-                "SELECT id FROM coder_jobs WHERE state = 'queued' AND cancellation_requested = 0 ORDER BY id LIMIT 1"
-            )->fetchColumn();
+            $select = $pdo->prepare(
+                <<<'SQL'
+                SELECT j.id FROM coder_jobs j
+                 WHERE j.state = 'queued' AND j.cancellation_requested = 0
+                   AND (j.retry_after IS NULL OR j.retry_after <= :now)
+                   AND (:global_limit IS NULL OR (
+                       SELECT COUNT(*) FROM coder_jobs a
+                        WHERE a.state IN ('starting', 'running')
+                   ) < CAST(:global_limit AS INTEGER))
+                   AND (:repository_limit IS NULL OR (
+                       SELECT COUNT(*) FROM coder_jobs a
+                        WHERE a.repository = j.repository
+                          AND a.state IN ('starting', 'running')
+                   ) < CAST(:repository_limit AS INTEGER))
+                 ORDER BY j.id LIMIT 1
+                SQL
+            );
+            $select->execute(['now' => $now, 'global_limit' => $globalLimit, 'repository_limit' => $repositoryLimit]);
+            $jobId = $select->fetchColumn();
             if ($jobId === false) {
                 return null;
             }
@@ -444,7 +567,7 @@ final class Store
                    SET state = 'starting', worker_id = :worker, lease_token = :token,
                        lease_generation = lease_generation + 1, leased_at = :now,
                        heartbeat_at = :now, lease_expires_at = :expires, updated_at = :now,
-                       completed_at = NULL
+                       completed_at = NULL, retry_after = NULL
                  WHERE id = :job AND state = 'queued' AND worker_id IS NULL AND cancellation_requested = 0
                 SQL
             );
@@ -614,6 +737,38 @@ final class Store
 
         return $stmt->execute(['now' => $now, 'expires' => $now + $leaseSeconds, 'job' => $jobId, 'worker' => $workerId, 'token' => $leaseToken])
             && $stmt->rowCount() === 1;
+    }
+
+    /**
+     * Park a running (or starting) job back on the queue until `$parkUntil`, releasing the worker
+     * slot. Unlike `releaseLease()` it works from the engine-run `running` state and records the
+     * moment the job may next be assigned (`retry_after`), which `assign()` honours. A parked job
+     * never counts against the retry ceiling: the wait is a limit cooldown, not a fix attempt.
+     */
+    public function park(int $jobId, int $workerId, string $leaseToken, int $parkUntil, ?int $now = null): bool
+    {
+        $now ??= time();
+
+        return $this->transaction(function (\PDO $pdo) use ($jobId, $workerId, $leaseToken, $parkUntil, $now): bool {
+            $stmt = $pdo->prepare(
+                <<<'SQL'
+                UPDATE coder_jobs
+                   SET state = 'queued', worker_id = NULL, lease_token = NULL,
+                       leased_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL,
+                       retry_after = :park, updated_at = :now
+                 WHERE id = :job AND worker_id = :worker AND lease_token = :token
+                   AND state IN ('starting', 'running') AND lease_expires_at > :now AND cancellation_requested = 0
+                SQL
+            );
+            $stmt->execute(['park' => $parkUntil, 'now' => $now, 'job' => $jobId, 'worker' => $workerId, 'token' => $leaseToken]);
+            if ($stmt->rowCount() !== 1) {
+                return false;
+            }
+            $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE id = :worker AND active_job_id = :job')
+                ->execute(['now' => $now, 'worker' => $workerId, 'job' => $jobId]);
+
+            return true;
+        });
     }
 
     /** Return a freshly assigned job to the queue when its local run lock is temporarily busy. */
@@ -849,6 +1004,132 @@ final class Store
     }
 
     /**
+     * Controller-owned request of a merge-conflict fix run. It records the leasable fix-run flag and the
+     * per-head attempt counter in ONE transaction, so the per-job ceiling can never be bypassed by a crash
+     * between the two writes: either the fix run is requested and the attempt is counted, or neither happens.
+     * The attempt row is inserted directly as `confirmed` — there is no external side effect to reconcile,
+     * the row is only a durable counter.
+     *
+     * @param array<string, mixed> $evidence       immutable evidence ids (`kind`, `base_ref`, `head`, `base`)
+     * @param array<string, mixed> $diagnostics
+     * @param array<string, mixed> $attemptPayload
+     */
+    public function requestConflictResolveFixRun(
+        string $repository,
+        string $idempotencyKey,
+        int $jobId,
+        int $workerId,
+        string $controllerToken,
+        string $head,
+        array $evidence,
+        array $diagnostics,
+        array $attemptPayload,
+        ?string $lastError = null,
+        ?int $now = null,
+    ): bool {
+        if ($head === '') {
+            throw new \InvalidArgumentException('A conflict-resolve fix run needs the head it fixes.');
+        }
+        if ($idempotencyKey === '') {
+            throw new \InvalidArgumentException('A conflict-resolve fix run needs its idempotency key.');
+        }
+        $now ??= time();
+
+        return $this->transaction(function (\PDO $pdo) use ($repository, $idempotencyKey, $jobId, $workerId, $controllerToken, $head, $evidence, $diagnostics, $attemptPayload, $lastError, $now): bool {
+            $stmt = $pdo->prepare(
+                <<<'SQL'
+                UPDATE coder_jobs
+                   SET state = 'running', fix_run_requested = 1, fix_run_head = :head,
+                       fix_run_base_head = current_head,
+                       fix_run_base_generation = lease_generation,
+                       fix_run_evidence = :evidence, diagnostics = :diagnostics, last_error = :error, updated_at = :now
+                 WHERE id = :job AND state = 'waiting_ci_review'
+                   AND controller_worker_id = :worker AND controller_lease_token = :token
+                   AND cancellation_requested = 0
+                SQL
+            );
+            $stmt->execute([
+                'head' => strtolower($head),
+                'evidence' => json_encode($evidence, JSON_THROW_ON_ERROR),
+                'diagnostics' => json_encode($diagnostics, JSON_THROW_ON_ERROR),
+                'error' => $lastError,
+                'now' => $now,
+                'job' => $jobId,
+                'worker' => $workerId,
+                'token' => $controllerToken,
+            ]);
+            if ($stmt->rowCount() !== 1) {
+                return false;
+            }
+            $pdo->prepare(
+                "INSERT OR IGNORE INTO coder_publications (repository, idempotency_key, job_id, action, state, payload, created_at, updated_at)
+                 VALUES (:repository, :key, :job, 'conflict_resolve', 'confirmed', :payload, :now, :now)"
+            )->execute([
+                'repository' => $repository,
+                'key' => $idempotencyKey,
+                'job' => $jobId,
+                'payload' => json_encode($attemptPayload, JSON_THROW_ON_ERROR),
+                'now' => $now,
+            ]);
+
+            return true;
+        });
+    }
+
+    /**
+     * Escalate a running conflict-resolution fix run back to `awaiting_action` for a human decision —
+     * a conflict the engine cannot resolve without dropping a side, or a rebase. It releases the worker
+     * slot and establishes durable controller ownership exactly like a publication request does, so the
+     * controller can poll the already-open pull request toward `merged`/`closed` and worker recovery
+     * can never requeue the escalated job. The fresh controller token is never handed to the worker.
+     *
+     * @param array<string, mixed> $diagnostics
+     */
+    public function escalateFixRunToAwaitingAction(int $jobId, int $workerId, string $leaseToken, int $leaseGeneration, array $diagnostics, string $lastError, ?int $now = null): bool
+    {
+        $now ??= time();
+        // The fix run removed the original `local_result`; record a minimal one so the controller can
+        // rebuild a consistent publication request (the gate compares its lease_generation) and drive the
+        // already-open pull request to its terminal state, exactly like a publication request does.
+        $diagnostics['local_result'] = ['kind' => 'escalated', 'lease_generation' => $leaseGeneration];
+
+        return $this->transaction(function (\PDO $pdo) use ($jobId, $workerId, $leaseToken, $diagnostics, $lastError, $now): bool {
+            $controllerToken = bin2hex(random_bytes(16));
+            $controllerExpires = $now + 300;
+            $stmt = $pdo->prepare(
+                <<<'SQL'
+                UPDATE coder_jobs
+                   SET state = 'awaiting_action', diagnostics = :diagnostics, last_error = :error, updated_at = :now,
+                       controller_worker_id = :worker, controller_lease_token = :token, controller_lease_expires_at = :expires,
+                       worker_id = NULL, lease_token = NULL, leased_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL,
+                       fix_run_requested = 0, fix_run_head = NULL, fix_run_base_head = NULL, fix_run_base_generation = 0,
+                       fix_run_evidence = '{}'
+                 WHERE id = :job AND worker_id = :worker AND lease_token = :lease
+                   AND lease_expires_at > :now AND state IN ('starting', 'running')
+                   AND cancellation_requested = 0
+                SQL
+            );
+            $stmt->execute([
+                'diagnostics' => json_encode($diagnostics, JSON_THROW_ON_ERROR),
+                'error' => $lastError,
+                'now' => $now,
+                'worker' => $workerId,
+                'token' => $controllerToken,
+                'expires' => $controllerExpires,
+                'job' => $jobId,
+                'lease' => $leaseToken,
+            ]);
+            if ($stmt->rowCount() !== 1) {
+                return false;
+            }
+            $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE active_job_id = :job')
+                ->execute(['now' => $now, 'job' => $jobId]);
+
+            return true;
+        });
+    }
+
+    /**
      * The controller's own unguessable token and expiry, read directly from storage. The general
      * `job()`/`jobs()` read model never exposes this token, so the worker cannot see it.
      *
@@ -977,6 +1258,96 @@ final class Store
         $stmt->execute(['now' => $now, 'job' => $jobId]);
 
         return $stmt->rowCount() === 1;
+    }
+
+    /**
+     * Explicit maintainer override that returns a failed job to its resumable state in one
+     * transaction. A failed fix run (`fix_run_requested = 1`) resumes as `running` so
+     * `assignFixRun()` re-acquires it and continues the fix run on the same session and pull
+     * request; any other failed job resumes as `queued` so `assign()` re-acquires it as an in-place
+     * resume by `session_id`/`engine_complete` rather than a replay of the original prompt.
+     *
+     * The override clears every marker that would let a background pass act on the revived job: the
+     * worker lease and its timestamps, the worker's `active_job_id` when it still points at the job,
+     * and the cleanup markers. It deletes all of the job's notification rows (sent and unsent), not
+     * just the unsent ones: `coder_notifications` has a unique `(job_id, kind)` index and
+     * `recordNotification()` inserts with `INSERT OR IGNORE`, so a leftover already-sent row would
+     * make the next failure of the same kind silently invisible to the controller.
+     *
+     * It is fail-closed: nothing changes unless the job is currently `failed`, is not
+     * `cancellation_requested`, has no scheduled-but-incomplete cleanup (the janitor may still delete
+     * that worktree; once cleanup is complete the worker's `prepare()` rebuilds it), is the latest job
+     * for its issue with no other active job for the same issue (a `retryIntake()` successor must win),
+     * and — for a fix run — `fix_run_head` still equals `fix_run_base_head` (a stale head is defense
+     * in depth only; `assignFixRun()` already consumes a stale request before the job can fail).
+     */
+    public function resumeJob(int $jobId, ?int $now = null): bool
+    {
+        $now ??= time();
+
+        return $this->transaction(function (\PDO $pdo) use ($jobId, $now): bool {
+            $job = $this->job($jobId);
+            if ($job === null || $job['state'] !== self::FAILED || $job['cancellation_requested']) {
+                return false;
+            }
+            // Fail-closed: never revive a job whose worktree the janitor may still delete. The
+            // janitor removes a scheduled-but-incomplete cleanup; refusing here means the resume runs
+            // only once the cleanup is done (the worker then rebuilds the worktree) or was never
+            // scheduled.
+            if ($job['cleanup_scheduled_at'] !== null && $job['cleanup_completed_at'] === null) {
+                return false;
+            }
+            // Fail-closed: never revive a superseded job. A newer job for the same issue — an active
+            // `retryIntake()` successor, or one already delivered — must win; a stale resume would
+            // otherwise open a second job publishing a competing pull request for the same issue.
+            if ($job['issue_number'] !== null) {
+                $active = $pdo->prepare(
+                    "SELECT id FROM coder_jobs WHERE repository = :repository AND issue_number = :issue
+                       AND state IN ('queued', 'starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action')
+                      LIMIT 1"
+                );
+                $active->execute(['repository' => $job['repository'], 'issue' => $job['issue_number']]);
+                if ($active->fetchColumn() !== false) {
+                    return false;
+                }
+                $latest = $pdo->prepare('SELECT id FROM coder_jobs WHERE repository = :repository AND issue_number = :issue ORDER BY id DESC LIMIT 1');
+                $latest->execute(['repository' => $job['repository'], 'issue' => $job['issue_number']]);
+                $latestId = $latest->fetchColumn();
+                if ($latestId === false || (int) $latestId !== $jobId) {
+                    return false;
+                }
+            }
+            $target = self::QUEUED;
+            if ($job['fix_run_requested']) {
+                $fixHead = $job['fix_run_head'];
+                $baseHead = $job['fix_run_base_head'];
+                if ($fixHead !== null && $baseHead !== null && !hash_equals(strtolower($fixHead), strtolower($baseHead))) {
+                    return false;
+                }
+                $target = self::RUNNING;
+            }
+            $stmt = $pdo->prepare(
+                <<<'SQL'
+                UPDATE coder_jobs
+                   SET state = :state, worker_id = NULL, completed_at = NULL, last_error = NULL,
+                       lease_token = NULL, leased_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL,
+                       cleanup_scheduled_at = NULL, cleanup_path = NULL, cleanup_completed_at = NULL,
+                       cleanup_claimed_at = NULL,
+                       updated_at = :now
+                 WHERE id = :job AND state = 'failed' AND cancellation_requested = 0
+                SQL
+            );
+            $stmt->execute(['state' => $target, 'now' => $now, 'job' => $jobId]);
+            if ($stmt->rowCount() !== 1) {
+                return false;
+            }
+            $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE active_job_id = :job')
+                ->execute(['now' => $now, 'job' => $jobId]);
+            $pdo->prepare('DELETE FROM coder_notifications WHERE job_id = :job')
+                ->execute(['job' => $jobId]);
+
+            return true;
+        });
     }
 
     /** A failed reconciliation is terminal and retains the diagnostics needed for manual recovery. */
@@ -1287,6 +1658,153 @@ final class Store
     }
 
     /**
+     * Record a durable Telegram notification request, idempotently per (job, kind). The worker only
+     * records the request; the controller sends it and marks it sent after success.
+     */
+    public function recordNotification(int $jobId, string $kind, string $text, ?int $now = null): int
+    {
+        if (!in_array($kind, ['quota', 'window', 'long_limit', 'rate', 'environmental', 'code'], true)) {
+            throw new \InvalidArgumentException("Unknown coder notification kind '{$kind}'.");
+        }
+        $now ??= time();
+        $this->connection()->prepare(
+            'INSERT OR IGNORE INTO coder_notifications (job_id, kind, text, created_at) VALUES (:job, :kind, :text, :now)'
+        )->execute(['job' => $jobId, 'kind' => $kind, 'text' => $text, 'now' => $now]);
+        $stmt = $this->connection()->prepare('SELECT id FROM coder_notifications WHERE job_id = :job AND kind = :kind');
+        $stmt->execute(['job' => $jobId, 'kind' => $kind]);
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    /** @return list<array{id:int, job_id:int, kind:string, text:string, created_at:int, sent_at:?int}> */
+    public function unsentNotifications(): array
+    {
+        $rows = $this->query($this->connection(), 'SELECT * FROM coder_notifications WHERE sent_at IS NULL ORDER BY id')->fetchAll();
+        $notifications = [];
+        foreach ($rows as $row) {
+            $notifications[] = [
+                'id' => (int) $row['id'],
+                'job_id' => (int) $row['job_id'],
+                'kind' => (string) $row['kind'],
+                'text' => (string) $row['text'],
+                'created_at' => (int) $row['created_at'],
+                'sent_at' => $row['sent_at'] === null ? null : (int) $row['sent_at'],
+            ];
+        }
+
+        return $notifications;
+    }
+
+    /** Mark a notification sent only once; a repeated mark is a no-op. */
+    public function markNotificationSent(int $id, ?int $now = null): bool
+    {
+        $stmt = $this->connection()->prepare('UPDATE coder_notifications SET sent_at = :now WHERE id = :id AND sent_at IS NULL');
+        $stmt->execute(['now' => $now ?? time(), 'id' => $id]);
+
+        return $stmt->rowCount() === 1;
+    }
+
+    /** @return list<array{id:int, job_id:int, attempt:int, signature:string, class:string, reason:?string, created_at:int}> */
+    public function attempts(int $jobId): array
+    {
+        $stmt = $this->connection()->prepare('SELECT * FROM coder_job_attempts WHERE job_id = :job ORDER BY attempt');
+        $stmt->execute(['job' => $jobId]);
+
+        return array_values(array_map(self::attemptRow(...), $stmt->fetchAll()));
+    }
+
+    public function attemptCount(int $jobId): int
+    {
+        $stmt = $this->connection()->prepare('SELECT COUNT(*) FROM coder_job_attempts WHERE job_id = :job');
+        $stmt->execute(['job' => $jobId]);
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    /** @return array{id:int, job_id:int, attempt:int, signature:string, class:string, reason:?string, created_at:int}|null */
+    public function lastAttempt(int $jobId): ?array
+    {
+        $stmt = $this->connection()->prepare('SELECT * FROM coder_job_attempts WHERE job_id = :job ORDER BY attempt DESC LIMIT 1');
+        $stmt->execute(['job' => $jobId]);
+        $row = $stmt->fetch();
+
+        return $row === false ? null : self::attemptRow($row);
+    }
+
+    /** Record one diagnosis attempt without changing the job state (the terminal plateau/ceiling path). */
+    public function recordAttempt(int $jobId, int $attempt, string $signature, string $class, ?string $reason, ?int $now = null): int
+    {
+        if ($attempt < 1) {
+            throw new \InvalidArgumentException('A coder attempt number must be positive.');
+        }
+        $now ??= time();
+        $this->connection()->prepare(
+            'INSERT INTO coder_job_attempts (job_id, attempt, signature, class, reason, created_at) VALUES (:job, :attempt, :signature, :class, :reason, :now)'
+        )->execute([
+            'job' => $jobId, 'attempt' => $attempt, 'signature' => $signature, 'class' => $class, 'reason' => $reason, 'now' => $now,
+        ]);
+
+        return (int) $this->connection()->lastInsertId();
+    }
+
+    /**
+     * Record a diagnosis attempt and requeue the job for a bounded retry in one transaction. The retry
+     * continues the same `session_id` and worktree (never a new session or a transcript replay), and the
+     * attempt provenance is durable so the plateau/ceiling comparison survives a process restart. The
+     * worker slot and lease are released exactly like `park()`, but without a `retry_after` cooldown: the
+     * next assignment is immediate.
+     *
+     * @param array<string, mixed> $diagnostics
+     */
+    public function retryFailure(
+        int $jobId,
+        int $workerId,
+        string $leaseToken,
+        int $attempt,
+        string $signature,
+        string $class,
+        ?string $reason,
+        array $diagnostics,
+        ?int $now = null,
+        ?string $sessionId = null,
+    ): bool {
+        if ($attempt < 1) {
+            throw new \InvalidArgumentException('A coder attempt number must be positive.');
+        }
+        $now ??= time();
+
+        return $this->transaction(function (\PDO $pdo) use ($jobId, $workerId, $leaseToken, $attempt, $signature, $class, $reason, $diagnostics, $now, $sessionId): bool {
+            $stmt = $pdo->prepare(
+                <<<'SQL'
+                UPDATE coder_jobs
+                   SET state = 'queued', worker_id = NULL, lease_token = NULL,
+                       leased_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL,
+                       diagnostics = :diagnostics, session_id = COALESCE(:session, session_id), updated_at = :now
+                 WHERE id = :job AND worker_id = :worker AND lease_token = :token
+                   AND state IN ('starting', 'running') AND lease_expires_at > :now AND cancellation_requested = 0
+                SQL
+            );
+            $stmt->execute([
+                'diagnostics' => json_encode($diagnostics, JSON_THROW_ON_ERROR),
+                'session' => $sessionId,
+                'now' => $now, 'job' => $jobId, 'worker' => $workerId, 'token' => $leaseToken,
+            ]);
+            if ($stmt->rowCount() !== 1) {
+                return false;
+            }
+            $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE id = :worker AND active_job_id = :job')
+                ->execute(['now' => $now, 'worker' => $workerId, 'job' => $jobId]);
+            $pdo->prepare(
+                'INSERT INTO coder_job_attempts (job_id, attempt, signature, class, reason, created_at) VALUES (:job, :attempt, :signature, :class, :reason, :now)'
+            )->execute([
+                'job' => $jobId, 'attempt' => $attempt, 'signature' => $signature, 'class' => $class, 'reason' => $reason, 'now' => $now,
+            ]);
+
+            return true;
+        });
+    }
+
+    /**
      * Read a job only while the exact controller lease, head and publication state are still valid.
      * Terminal cleanup may observe a cancellation request; ordinary publication may not.
      *
@@ -1438,11 +1956,43 @@ final class Store
         ], $stmt->fetchAll()));
     }
 
+    /**
+     * Atomically claim a scheduled cleanup for removal. It succeeds only while the job is still
+     * terminal and its cleanup is still scheduled-but-incomplete, so a janitor that took its snapshot
+     * before a resume cannot claim — and therefore cannot delete — the worktree of a revived job.
+     */
+    public function claimCleanup(int $jobId, ?int $now = null): bool
+    {
+        $now ??= time();
+        $stmt = $this->connection()->prepare(
+            "UPDATE coder_jobs SET cleanup_claimed_at = :now, updated_at = :now
+              WHERE id = :job AND cleanup_scheduled_at IS NOT NULL AND cleanup_completed_at IS NULL
+                AND cleanup_claimed_at IS NULL
+                AND state IN ('cancelled', 'done', 'failed')"
+        );
+        $stmt->execute(['now' => $now, 'job' => $jobId]);
+
+        return $stmt->rowCount() === 1;
+    }
+
+    /** Release a cleanup claim so a rejected cleanup is retried on a later janitor run. */
+    public function releaseCleanupClaim(int $jobId, ?int $now = null): bool
+    {
+        $now ??= time();
+        $stmt = $this->connection()->prepare(
+            'UPDATE coder_jobs SET cleanup_claimed_at = NULL, updated_at = :now
+              WHERE id = :job AND cleanup_completed_at IS NULL'
+        );
+        $stmt->execute(['now' => $now, 'job' => $jobId]);
+
+        return $stmt->rowCount() === 1;
+    }
+
     /** Record a completed worktree cleanup without touching the terminal job or its diagnostics. */
     public function completeCleanup(int $jobId, ?int $now = null): bool
     {
         $stmt = $this->connection()->prepare(
-            'UPDATE coder_jobs SET cleanup_completed_at = :now, updated_at = :now
+            'UPDATE coder_jobs SET cleanup_completed_at = :now, cleanup_claimed_at = NULL, updated_at = :now
              WHERE id = :job AND cleanup_scheduled_at IS NOT NULL AND cleanup_completed_at IS NULL'
         );
         $stmt->execute(['now' => $now ?? time(), 'job' => $jobId]);
@@ -1965,7 +2515,7 @@ final class Store
      */
     private static function jobRow(array $row): array
     {
-        foreach (['id', 'issue_number', 'pull_request_number', 'worker_id', 'controller_worker_id', 'leased_at', 'heartbeat_at', 'lease_expires_at', 'controller_lease_expires_at', 'cancellation_requested_at', 'cancelled_at', 'completed_at', 'cursor_closed_at', 'cleanup_scheduled_at', 'cleanup_completed_at', 'do_it_label_resolved_at'] as $key) {
+        foreach (['id', 'issue_number', 'pull_request_number', 'worker_id', 'controller_worker_id', 'leased_at', 'heartbeat_at', 'lease_expires_at', 'controller_lease_expires_at', 'cancellation_requested_at', 'cancelled_at', 'completed_at', 'cursor_closed_at', 'cleanup_scheduled_at', 'cleanup_completed_at', 'cleanup_claimed_at', 'do_it_label_resolved_at', 'retry_after'] as $key) {
             $row[$key] = $row[$key] === null ? null : (int) $row[$key];
         }
         foreach (['lease_generation', 'retry_count', 'dispute_count', 'created_at', 'updated_at', 'fix_run_base_generation'] as $key) {
@@ -1985,7 +2535,7 @@ final class Store
     }
 
     /** @param array<string, mixed> $row
-     * @return array{id:int, active_job_id:?int, created_at:int, updated_at:int}
+     * @return array{id:int, active_job_id:?int, created_at:int, updated_at:int, refusal_reason:?string, refused_at:?int}
      */
     private static function workerRow(array $row): array
     {
@@ -1994,6 +2544,24 @@ final class Store
             'active_job_id' => $row['active_job_id'] === null ? null : (int) $row['active_job_id'],
             'created_at' => (int) $row['created_at'],
             'updated_at' => (int) $row['updated_at'],
+            'refusal_reason' => $row['refusal_reason'] === null ? null : (string) $row['refusal_reason'],
+            'refused_at' => $row['refused_at'] === null ? null : (int) $row['refused_at'],
+        ];
+    }
+
+    /** @param array<string, mixed> $row
+     * @return array{id:int, job_id:int, attempt:int, signature:string, class:string, reason:?string, created_at:int}
+     */
+    private static function attemptRow(array $row): array
+    {
+        return [
+            'id' => (int) $row['id'],
+            'job_id' => (int) $row['job_id'],
+            'attempt' => (int) $row['attempt'],
+            'signature' => (string) $row['signature'],
+            'class' => (string) $row['class'],
+            'reason' => $row['reason'] === null ? null : (string) $row['reason'],
+            'created_at' => (int) $row['created_at'],
         ];
     }
 }

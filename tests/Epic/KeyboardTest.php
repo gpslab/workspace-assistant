@@ -329,6 +329,19 @@ final class KeyboardTest extends TestCase
         self::assertSame('epic:cancel:7', $rows[4][0]['callback_data']);
     }
 
+    public function testRotatedJournalFileIsNotACandidate(): void
+    {
+        $this->writePlan('next');
+        // The reset tool's rotation (`<slug>.journal.md.round-<n>`) must never enter the candidates:
+        // it is outside the `*.md` glob, so a journal rotated by bin/epic-reset.php stays invisible.
+        file_put_contents($this->work.'/context/epics/next.journal.md.round-1', "rotated journal\n");
+
+        $this->press('epic:list:'.self::THREAD);
+
+        $slugs = array_map(static fn (array $r): string => $r[0]['text'], array_slice($this->rows($this->tg->edits[0]), 0, -1));
+        self::assertSame(['next'], $slugs);
+    }
+
     public function testCandidateListIsCappedAtTen(): void
     {
         for ($i = 0; $i < 13; ++$i) {

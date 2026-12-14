@@ -47,6 +47,82 @@ final class ConfigTest extends TestCase
         self::assertSame('claude', $this->config('')->engine);
     }
 
+    public function testMaxRetriesDefaultsToThree(): void
+    {
+        self::assertSame(3, $this->config('')->maxRetries);
+    }
+
+    public function testMaxRetriesIsReadFromTheCoderEnv(): void
+    {
+        self::assertSame(5, $this->config('CODER_MAX_RETRIES=5')->maxRetries);
+    }
+
+    public function testMaxRetriesIsClampedToAtLeastOne(): void
+    {
+        self::assertSame(1, $this->config('CODER_MAX_RETRIES=0')->maxRetries);
+    }
+
+    public function testBaseBranchDefaultsToMaster(): void
+    {
+        self::assertSame('master', $this->config('')->baseBranch);
+    }
+
+    public function testBaseBranchIsReadFromTheCoderEnv(): void
+    {
+        self::assertSame('main', $this->config('CODER_BASE_BRANCH=main')->baseBranch);
+    }
+
+    public function testWorkersDefaultsToOne(): void
+    {
+        self::assertSame(1, $this->config('')->workers);
+    }
+
+    public function testWorkersIsReadFromTheCoderEnvAndClampedToAtLeastOne(): void
+    {
+        self::assertSame(3, $this->config('CODER_WORKERS=3')->workers);
+        self::assertSame(1, $this->config('CODER_WORKERS=0')->workers);
+    }
+
+    public function testConcurrencyLimitsDefaultToUnlimited(): void
+    {
+        $config = $this->config('');
+
+        self::assertNull($config->maxConcurrentJobs);
+        self::assertNull($config->maxConcurrentJobsPerRepository);
+    }
+
+    public function testConcurrencyLimitsAreReadFromTheCoderEnv(): void
+    {
+        $config = $this->config("CODER_MAX_CONCURRENT_JOBS=3\nCODER_MAX_CONCURRENT_JOBS_PER_REPOSITORY=1");
+
+        self::assertSame(3, $config->maxConcurrentJobs);
+        self::assertSame(1, $config->maxConcurrentJobsPerRepository);
+    }
+
+    public function testEmptyConcurrencyLimitsAreUnlimited(): void
+    {
+        $config = $this->config("CODER_MAX_CONCURRENT_JOBS=\nCODER_MAX_CONCURRENT_JOBS_PER_REPOSITORY=");
+
+        self::assertNull($config->maxConcurrentJobs);
+        self::assertNull($config->maxConcurrentJobsPerRepository);
+    }
+
+    public function testNonNumericConcurrencyLimitIsRejected(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('CODER_MAX_CONCURRENT_JOBS must be a positive integer or empty.');
+
+        $this->config('CODER_MAX_CONCURRENT_JOBS=3x');
+    }
+
+    public function testNonPositivePerRepositoryConcurrencyLimitIsRejected(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('CODER_MAX_CONCURRENT_JOBS_PER_REPOSITORY must be a positive integer or empty.');
+
+        $this->config('CODER_MAX_CONCURRENT_JOBS_PER_REPOSITORY=0');
+    }
+
     public function testCoderEngineOverridesEngine(): void
     {
         self::assertSame('opencode', $this->config("ENGINE=claude\nCODER_ENGINE=opencode")->engine);
@@ -103,6 +179,54 @@ final class ConfigTest extends TestCase
         $config = $this->config("CODER_ENGINE=opencode\nKIMI_HOME=.kimi-code");
 
         self::assertSame('.kimi-code', $config->kimiHome);
+    }
+
+    public function testTmpRetentionAndPhpstanCapAreReadFromTheCoderEnv(): void
+    {
+        $config = $this->config("CODER_TMP_RETENTION_SECONDS=3600\nCODER_TMP_PHPSTAN_MAX_BYTES=1048576");
+
+        self::assertSame(3600, $config->tmpRetentionSeconds);
+        self::assertSame(1048576, $config->phpstanCacheMaxBytes);
+    }
+
+    public function testTmpRetentionAndPhpstanCapDefaultToOneDayAndHalfAGibibyte(): void
+    {
+        $config = $this->config('');
+
+        self::assertSame(86400, $config->tmpRetentionSeconds);
+        self::assertSame(536870912, $config->phpstanCacheMaxBytes);
+    }
+
+    public function testNonNumericTmpRetentionIsRejected(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('CODER_TMP_RETENTION_SECONDS must be a positive integer.');
+
+        $this->config('CODER_TMP_RETENTION_SECONDS=1d');
+    }
+
+    public function testNonPositiveTmpRetentionIsRejected(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('CODER_TMP_RETENTION_SECONDS must be a positive integer.');
+
+        $this->config('CODER_TMP_RETENTION_SECONDS=0');
+    }
+
+    public function testNonNumericPhpstanCapIsRejected(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('CODER_TMP_PHPSTAN_MAX_BYTES must be a positive integer.');
+
+        $this->config('CODER_TMP_PHPSTAN_MAX_BYTES=512M');
+    }
+
+    public function testNonPositivePhpstanCapIsRejected(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('CODER_TMP_PHPSTAN_MAX_BYTES must be a positive integer.');
+
+        $this->config('CODER_TMP_PHPSTAN_MAX_BYTES=0');
     }
 
     private function config(string $extra): Config

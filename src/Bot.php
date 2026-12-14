@@ -6,6 +6,7 @@ namespace GpsLab\WorkspaceAssistant;
 
 use GpsLab\WorkspaceAssistant\Callback\DirtyTreeDecision;
 use GpsLab\WorkspaceAssistant\Callback\EpicHandler;
+use GpsLab\WorkspaceAssistant\Callback\ForkHandler;
 use GpsLab\WorkspaceAssistant\Callback\Handler;
 use GpsLab\WorkspaceAssistant\Callback\LangHandler;
 use GpsLab\WorkspaceAssistant\Callback\ModeHandler;
@@ -16,6 +17,7 @@ use GpsLab\WorkspaceAssistant\Coder\IntakeController;
 use GpsLab\WorkspaceAssistant\Coder\RoutingGuard;
 use GpsLab\WorkspaceAssistant\Coder\Store as CoderStore;
 use GpsLab\WorkspaceAssistant\Command\CancelCommand;
+use GpsLab\WorkspaceAssistant\Command\CoderStatusCommand;
 use GpsLab\WorkspaceAssistant\Command\CompactCommand;
 use GpsLab\WorkspaceAssistant\Command\EpicCommand;
 use GpsLab\WorkspaceAssistant\Command\HelpCommand;
@@ -121,6 +123,7 @@ final class Bot implements LoopControl
         ?KimiGateGuard $kimiGate = null,
         ?IntakeController $coderIntake = null,
         ?ControllerDriver $coderController = null,
+        private readonly string $coderStateDir = '',
     ) {
         $routingGuard = new RoutingGuard($config->coderIntake->routing, $db, $config->forgeOwners);
         $routingGuard->assertRoutingAllowed();
@@ -149,11 +152,18 @@ final class Bot implements LoopControl
         $this->modeAndLang = new ModeAndLang($db, $tg, $this->locale, $this->jobRunner, $this->locales);
         $this->modelSwitcher = new ModelSwitcher($config, $db, $tg, $this->locale, $this->jobRunner);
         $this->dirtyTree = new DirtyTreeDecision($config, $db, $tg, $git, $this->delivery, $this->locale, $this->queueTexts, $this->runResult, $this->secretBlocker);
+        // The fork handler enqueues the tapped label through a closure bound to enqueueMessage: the
+        // queue scheduler is created after this list, so the handler cannot hold it directly. The
+        // item is keyed by the fork message's own message_id, so two taps of the same button in one
+        // batch dedupe in the queue (queueHasMessage) even before the keyboard is removed.
         $this->callbackHandlers = [
             new ModeHandler($this->modeAndLang),
             new ModelHandler($this->modelSwitcher),
             new LangHandler($this->modeAndLang),
             new EpicHandler($this->epicChat),
+            new ForkHandler($tg, function (int $chatId, int $threadId, int $messageId, int $userId, string $text): void {
+                $this->enqueueMessage($chatId, $threadId, $messageId, [['message_id' => $messageId, 'text' => $text, 'files' => []]], $userId);
+            }),
             $this->dirtyTree,
         ];
         $notifier = new EpicNotifier($db, $this->delivery, $this->epicCard, $this->locale);
@@ -200,6 +210,7 @@ final class Bot implements LoopControl
         $router->register(new CancelCommand($this->db, $this->tg, $this->delivery, $this->locale, $this->jobRunner, $this->queueTexts, $this->dirtyTree));
         $router->register(new QueueCommand($this->tg, $this->locale, $this->queueScheduler, $this->jobRunner, $this->queueTexts));
         $router->register(new StatsCommand($this->db, $this->tg, $this->locale, $this->queueScheduler, $this->jobRunner, new ModelChoice($this->config, $this->db)));
+        $router->register(new CoderStatusCommand($this->coderStateDir, $this->tg));
         $router->register(new VerboseCommand($this->db, $this->tg, $this->locale));
         $router->register(new ModeCommand($this->modeAndLang));
         $router->register(new ModelCommand($this->modelSwitcher));

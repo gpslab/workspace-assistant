@@ -13,6 +13,9 @@ final readonly class Config
     public const int BASH_DEFAULT_TIMEOUT_MS = 600000;
     public const int BASH_MAX_TIMEOUT_MS = 1200000;
 
+    /** Timeout of the single-shot failure diagnosis engine call. */
+    public const int DIAGNOSIS_TIMEOUT = 300;
+
     /** @param list<string> $claudeExtraArgs
      * @param array<string, string> $providerEnv
      * @param list<string>          $commitTrailers
@@ -32,6 +35,10 @@ final readonly class Config
         public array $providerEnv = [],
         public string $tmpDir = '',
         public int $retentionSeconds = 604800,
+        /** Age threshold for stale scratch in the coder tmpDir (`CODER_TMP_RETENTION_SECONDS`). */
+        public int $tmpRetentionSeconds = 86400,
+        /** Size cap for the PHPStan cache in the coder tmpDir (`CODER_TMP_PHPSTAN_MAX_BYTES`). */
+        public int $phpstanCacheMaxBytes = 536870912,
         public array $commitTrailers = [],
         /** Effective coder engine: `CODER_ENGINE` when non-empty, else `ENGINE` from the coder env, else claude. */
         public string $engine = BotConfig::DEFAULT_ENGINE_FINGERPRINT,
@@ -45,15 +52,40 @@ final readonly class Config
         public string $kimiHome = '',
         /** Model alias of a Kimi run (`KIMI_MODEL`); '' = the model the engine picks. */
         public string $kimiModel = '',
+        /** Ceiling on the bounded resume-retry of a diagnosed `code`/`unknown` failure (`CODER_MAX_RETRIES`). */
+        public int $maxRetries = 3,
+        /** Number of worker processes in the pool (`CODER_WORKERS`); default 1 (a single worker). */
+        public int $workers = 1,
+        /** Global concurrency limit on active jobs (`CODER_MAX_CONCURRENT_JOBS`); null = unlimited. */
+        public ?int $maxConcurrentJobs = null,
+        /** Per-repository concurrency limit on active jobs (`CODER_MAX_CONCURRENT_JOBS_PER_REPOSITORY`); null = unlimited. */
+        public ?int $maxConcurrentJobsPerRepository = null,
+        /** Base branch name (`CODER_BASE_BRANCH`), used to verify a fix run that merged the base; mirrors `Publication\Config::$baseBranch`. */
+        public string $baseBranch = 'master',
     ) {
         if ($runTimeout < 1 || $leaseSeconds < 1 || $checkTimeout < 1) {
             throw new \InvalidArgumentException('Coder timeouts and leases must be positive.');
         }
+        if ($baseBranch === '') {
+            throw new \InvalidArgumentException('Coder needs a base branch name.');
+        }
         if ($authorName === '' || $authorEmail === '') {
             throw new \InvalidArgumentException('CODER_GIT_USER_NAME and CODER_GIT_USER_EMAIL are required.');
         }
+        if ($workers < 1) {
+            throw new \InvalidArgumentException('The coder worker pool needs at least one worker.');
+        }
+        if ($maxConcurrentJobs !== null && $maxConcurrentJobs < 1) {
+            throw new \InvalidArgumentException('The coder global concurrency limit must be positive.');
+        }
+        if ($maxConcurrentJobsPerRepository !== null && $maxConcurrentJobsPerRepository < 1) {
+            throw new \InvalidArgumentException('The coder per-repository concurrency limit must be positive.');
+        }
         if ($retentionSeconds < 1) {
             throw new \InvalidArgumentException('The coder diagnostic retention must be positive.');
+        }
+        if ($tmpRetentionSeconds < 1 || $phpstanCacheMaxBytes < 1) {
+            throw new \InvalidArgumentException('The coder tmp retention and the PHPStan cache cap must be positive.');
         }
     }
 
@@ -95,6 +127,8 @@ final readonly class Config
             providerEnv: $env->providerEnv(),
             tmpDir: rtrim(BotConfig::resolvePath((string) $env->get('CODER_TMPDIR', dirname($repository).'/coder-tmp'), $baseDir), '/'),
             retentionSeconds: max(1, (int) $env->get('CODER_DIAGNOSTIC_RETENTION_SECONDS', '604800')),
+            tmpRetentionSeconds: self::positiveInt($env, 'CODER_TMP_RETENTION_SECONDS', 86400),
+            phpstanCacheMaxBytes: self::positiveInt($env, 'CODER_TMP_PHPSTAN_MAX_BYTES', 536870912),
             commitTrailers: array_values($env->list('CODER_COMMIT_TRAILERS')),
             engine: $effectiveEngine,
             opencodeBin: trim((string) $env->get('OPENCODE_BIN', 'opencode')) ?: 'opencode',
@@ -102,6 +136,11 @@ final readonly class Config
             kimiBin: trim((string) $env->get('KIMI_BIN', 'kimi')) ?: 'kimi',
             kimiHome: $kimiHome,
             kimiModel: trim((string) $env->get('KIMI_MODEL', '')),
+            maxRetries: max(1, (int) $env->get('CODER_MAX_RETRIES', '3')),
+            workers: max(1, (int) $env->get('CODER_WORKERS', '1')),
+            maxConcurrentJobs: self::optionalPositiveInt($env, 'CODER_MAX_CONCURRENT_JOBS'),
+            maxConcurrentJobsPerRepository: self::optionalPositiveInt($env, 'CODER_MAX_CONCURRENT_JOBS_PER_REPOSITORY'),
+            baseBranch: (string) $env->get('CODER_BASE_BRANCH', 'master'),
         );
     }
 
@@ -112,5 +151,37 @@ final readonly class Config
             'BASH_DEFAULT_TIMEOUT_MS' => (string) self::BASH_DEFAULT_TIMEOUT_MS,
             'BASH_MAX_TIMEOUT_MS' => (string) self::BASH_MAX_TIMEOUT_MS,
         ];
+    }
+
+    /**
+     * Read a positive-integer coder setting, failing fast on non-numeric input instead of silently
+     * casting a typo such as `1d` or `512M` to a wrong (and harmful) value.
+     */
+    private static function positiveInt(Env $env, string $key, int $default): int
+    {
+        $raw = (string) $env->get($key, (string) $default);
+        if (!ctype_digit($raw) || (int) $raw < 1) {
+            throw new \RuntimeException("{$key} must be a positive integer.");
+        }
+
+        return (int) $raw;
+    }
+
+    /**
+     * Read an optional positive-integer concurrency limit. An unset or empty value means unlimited
+     * (null); a non-empty value must be a positive integer, so a typo such as `3x` fails fast instead
+     * of silently reading as unlimited.
+     */
+    private static function optionalPositiveInt(Env $env, string $key): ?int
+    {
+        $raw = trim((string) $env->get($key, ''));
+        if ($raw === '') {
+            return null;
+        }
+        if (!ctype_digit($raw) || (int) $raw < 1) {
+            throw new \RuntimeException("{$key} must be a positive integer or empty.");
+        }
+
+        return (int) $raw;
     }
 }

@@ -319,6 +319,69 @@ final class WorkerRunnerTest extends TestCase
         $this->assertWorkerExited($restart, 0);
     }
 
+    public function testThreeWorkersRunThreeJobsUnderAnAdequateBudget(): void
+    {
+        // The budget is explicitly permissive (zero minimums, unbounded CPU), so three independent
+        // jobs are admitted and executed concurrently by three pool workers.
+        $this->writeEnv(self::PERMISSIVE_BUDGET + ['CODER_WORKERS' => '3']);
+        $ids = [$this->enqueue(), $this->enqueue(), $this->enqueue()];
+        $worker = $this->startWorker();
+
+        foreach ($ids as $id) {
+            $this->waitForJobState($id, Store::AWAITING_ACTION);
+        }
+
+        self::assertCount(3, $this->store->workers(), 'Three pool slots register three distinct worker identities.');
+        foreach ($ids as $id) {
+            self::assertFileExists($this->worktreeDir.'/job-'.$id.'/coder.txt', 'Each job must produce its own isolated local result.');
+            self::assertFileDoesNotExist($this->worktreeDir.'/job-'.$id.'/coder.txt.foreign', 'A job must never touch another job\'s worktree.');
+        }
+        $this->assertWorkerExited($worker, 0);
+    }
+
+    public function testMultiworkerGlobalLimitEnforcesALowerCeiling(): void
+    {
+        // A global concurrency limit of one bounds the three-worker pool: the first job is admitted
+        // and the other two stay queued even though free workers are polling.
+        $this->writeEnv(self::PERMISSIVE_BUDGET + ['CODER_WORKERS' => '3', 'CODER_MAX_CONCURRENT_JOBS' => '1']);
+        $ids = [$this->enqueue(), $this->enqueue(), $this->enqueue()];
+        $worker = $this->startWorker();
+
+        $this->waitForJobState($ids[0], Store::AWAITING_ACTION);
+        // Give the free workers time to (incorrectly) oversubscribe the limit.
+        usleep(1_500_000);
+
+        $active = 0;
+        $queued = 0;
+        foreach ($this->store->jobs() as $job) {
+            if (in_array($job['state'], [Store::STARTING, Store::RUNNING, Store::AWAITING_ACTION], true)) {
+                ++$active;
+            }
+            if ($job['state'] === Store::QUEUED) {
+                ++$queued;
+            }
+        }
+        self::assertSame(1, $active, 'The global limit admits exactly one active job across the pool.');
+        self::assertSame(2, $queued, 'The other two jobs stay queued under the lower ceiling.');
+        $this->assertWorkerExited($worker, 0);
+    }
+
+    public function testAKilledWorkerFailsThePoolFast(): void
+    {
+        $this->writeEnv(self::PERMISSIVE_BUDGET + ['CODER_WORKERS' => '2']);
+        $worker = $this->startWorker();
+
+        $children = $this->waitForChildPids($worker['pid'], 2);
+        self::assertCount(2, $children, 'The two-worker pool must fork two children.');
+
+        // SIGKILL one child: it cannot report a clean exit, so the parent must fail fast (non-zero)
+        // instead of silently degrading to the one surviving worker.
+        posix_kill($children[0], SIGKILL);
+
+        $exit = $this->waitForExit($worker, 20);
+        self::assertNotSame(0, $exit, 'The pool must exit non-zero when a child is killed.');
+    }
+
     // Positive controls: the process-level guards fail when the protection is removed.
 
     public function testPositiveControlLockRefusalIsARealExitCode(): void
@@ -398,6 +461,45 @@ final class WorkerRunnerTest extends TestCase
 
         self::assertSame(0, $runner->run(), 'A transient iteration error must not stop the worker.');
         self::assertSame(2, $resources->admitCalls, 'The loop must retry the iteration that threw.');
+    }
+
+    public function testJanitorBoundsTheCoderTmpDir(): void
+    {
+        $tmpDir = $this->root.'/coder-tmp';
+        mkdir($tmpDir, 0700, true);
+        $stale = $tmpDir.'/claude-run-stale';
+        file_put_contents($stale, 'x');
+        touch($stale, time() - 7200);
+        $phpstan = $tmpDir.'/phpstan';
+        mkdir($phpstan.'/cache/ab/cd', 0700, true);
+        file_put_contents($phpstan.'/resultCache.php', str_repeat('x', 1000));
+        file_put_contents($phpstan.'/cache/ab/cd/blob', str_repeat('x', 1000));
+
+        $config = new Config(
+            repository: $this->repository,
+            stateDir: $this->stateDir,
+            worktreeDir: $this->worktreeDir,
+            authorName: 'Coder Fixture',
+            authorEmail: 'coder@example.test',
+            claudeBin: $this->claude,
+            tmpDir: $tmpDir,
+            tmpRetentionSeconds: 3600,
+            phpstanCacheMaxBytes: 1500,
+        );
+        $calls = 0;
+        $runner = new WorkerRunner(
+            $config,
+            $this->store,
+            null,
+            stopFlag: static function () use (&$calls): bool {
+                return ++$calls > 1;
+            },
+            sleepSeconds: 0,
+        );
+
+        self::assertSame(0, $runner->run(), 'The janitor must bound the coder tmpDir without stopping the worker.');
+        self::assertFileDoesNotExist($stale, 'The janitor must remove stale tmpDir scratch.');
+        self::assertDirectoryDoesNotExist($phpstan, 'The janitor must remove an oversized PHPStan cache.');
     }
 
     private const string FAKE_CLAUDE = <<<'PHP'
@@ -657,6 +759,41 @@ final class WorkerRunnerTest extends TestCase
         $fields = $end === false ? [] : (preg_split('/\s+/', trim(substr($stat, $end + 1))) ?: []);
 
         return ($fields[0] ?? '') !== 'Z';
+    }
+
+    /** @return list<int> the children of $parentPid once at least $count have been forked */
+    private function waitForChildPids(int $parentPid, int $count): array
+    {
+        $deadline = microtime(true) + 15;
+        while (microtime(true) < $deadline) {
+            $children = $this->childPids($parentPid);
+            if (count($children) >= $count) {
+                return $children;
+            }
+            usleep(50_000);
+        }
+
+        return $this->childPids($parentPid);
+    }
+
+    /** @return list<int> */
+    private function childPids(int $parentPid): array
+    {
+        $children = [];
+        foreach (glob('/proc/[0-9]*') ?: [] as $path) {
+            $pid = (int) basename($path);
+            $stat = @file_get_contents($path.'/stat');
+            if (!is_string($stat)) {
+                continue;
+            }
+            $end = strrpos($stat, ')');
+            $fields = $end === false ? [] : (preg_split('/\s+/', trim(substr($stat, $end + 1))) ?: []);
+            if (($fields[1] ?? '') === (string) $parentPid) {
+                $children[] = $pid;
+            }
+        }
+
+        return $children;
     }
 
     private function groupAlive(int $pgid): bool

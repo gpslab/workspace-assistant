@@ -69,4 +69,30 @@ final class WorkerIdentityTest extends TestCase
 
         self::assertCount(1, $this->store->workers(), 'A second load must reuse the persisted row, not register another worker.');
     }
+
+    public function testDistinctSlotsRegisterDistinctWorkerIdentities(): void
+    {
+        $slotOne = new WorkerIdentity($this->stateDir, 1);
+        $slotTwo = new WorkerIdentity($this->stateDir, 2);
+
+        $first = $slotOne->load($this->store);
+        $second = $slotTwo->load($this->store);
+
+        self::assertNotSame($first, $second, 'Each pool slot must have its own worker id.');
+        self::assertSame([$first, $second], array_column($this->store->workers(), 'id'));
+        self::assertSame((string) $first, (string) file_get_contents(WorkerIdentity::path($this->stateDir, 1)));
+        self::assertSame((string) $second, (string) file_get_contents(WorkerIdentity::path($this->stateDir, 2)));
+    }
+
+    public function testSlotOneKeepsTheHistoricalIdentityPath(): void
+    {
+        self::assertSame($this->stateDir.'/coder-worker.id', WorkerIdentity::path($this->stateDir, 1));
+        self::assertSame($this->stateDir.'/coder-worker-2.id', WorkerIdentity::path($this->stateDir, 2));
+    }
+
+    public function testANonPositiveSlotIsRejected(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        new WorkerIdentity($this->stateDir, 0);
+    }
 }

@@ -19,6 +19,7 @@ final readonly class Config
     public const int MAX_TOTAL_RERUNS = 3;
     public const int MAX_RERUN_BACKOFF_SECONDS = 3600;
     public const int MAX_PENDING_WAIT_SECONDS = 7200;
+    public const int MAX_CONFLICT_RESOLVE_ATTEMPTS = 5;
 
     /**
      * @param list<int> $rerunBackoffSeconds backoff before each rerun, measured from the failed check's `completed_at`
@@ -29,12 +30,14 @@ final readonly class Config
         public int $totalReruns = 3,
         public array $rerunBackoffSeconds = [300, 900],
         public int $pendingWaitSeconds = 7200,
+        public int $conflictResolveAttempts = 3,
     ) {
         foreach ([
             'infrastructureReruns' => $infrastructureReruns,
             'flakyReruns' => $flakyReruns,
             'totalReruns' => $totalReruns,
             'pendingWaitSeconds' => $pendingWaitSeconds,
+            'conflictResolveAttempts' => $conflictResolveAttempts,
         ] as $name => $value) {
             if ($value < 0) {
                 throw new \InvalidArgumentException("Coder CI {$name} cannot be negative.");
@@ -60,6 +63,7 @@ final readonly class Config
             min(self::MAX_TOTAL_RERUNS, max(0, (int) $env->get('CODER_CI_TOTAL_RERUNS', '3'))),
             $backoff === [] ? [300, 900] : $backoff,
             min(self::MAX_PENDING_WAIT_SECONDS, max(0, (int) $env->get('CODER_CI_PENDING_WAIT_SECONDS', '7200'))),
+            min(self::MAX_CONFLICT_RESOLVE_ATTEMPTS, max(0, (int) $env->get('CODER_CI_CONFLICT_RESOLVE_ATTEMPTS', '3'))),
         );
     }
 }

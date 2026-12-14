@@ -188,8 +188,8 @@ final class EndToEndTest extends TestCase
             new CleanupScheduler($this->store, $this->repository, $this->worktreeDir), $clock,
         );
         $ci = new CiController($this->store, $this->clients, $publication, new CheckClassifier(), new CiConfig(), $clock);
-        $review = new ReviewController($this->store, $this->clients, $publication, new ReviewTrust('human', 'reviewer', 'coder'), new ReviewConfig(), $clock);
-        $mentions = new MentionReactor($this->store, $this->clients, new ReviewTrust('human', 'reviewer', 'coder'), $clock);
+        $review = new ReviewController($this->store, $this->clients, $publication, new ReviewTrust('human', $this->clients), new ReviewConfig(), $clock);
+        $mentions = new MentionReactor($this->store, $this->clients, new ReviewTrust('human', $this->clients), $clock);
         $labels = new LabelReconciler($this->store, $this->clients, new Routing([self::REPOSITORY => 'coder']), $clock);
 
         return new ControllerDriver(
@@ -202,7 +202,8 @@ final class EndToEndTest extends TestCase
             $review,
             $mentions,
             $labels,
-            $clock,
+            notifications: null,
+            clock: $clock,
         );
     }
 

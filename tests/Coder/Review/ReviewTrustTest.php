@@ -4,9 +4,14 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Tests\Coder\Review;
 
+use GpsLab\WorkspaceAssistant\Coder\Github\GithubPermanentException;
+use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
+use GpsLab\WorkspaceAssistant\Coder\Github\NamedGithubClient;
+use GpsLab\WorkspaceAssistant\Coder\Github\StaticCredentialProvider;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 use GpsLab\WorkspaceAssistant\Coder\Review\ReviewMarker;
 use GpsLab\WorkspaceAssistant\Coder\Review\ReviewTrust;
+use GpsLab\WorkspaceAssistant\Tests\Coder\Publication\FakeGithubTransport;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
 
@@ -16,28 +21,35 @@ final class ReviewTrustTest extends TestCase
     private const string SHA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 
     /** @param list<string> $trustedHumans */
-    private function trust(array $trustedHumans = []): ReviewTrust
+    private function trust(string $human = 'human', string $reviewer = 'reviewer', string $coder = 'coder', array $trustedHumans = [], string $cold = ReviewTrust::COLD_REVIEWER): ReviewTrust
     {
-        return new ReviewTrust('human', 'reviewer', 'coder', $trustedHumans);
+        $transport = new FakeGithubTransport();
+        $transport->actors = ['reviewer-token' => $reviewer, 'coder-token' => $coder];
+        $clients = new IdentityRouter(
+            new NamedGithubClient($transport, new StaticCredentialProvider($reviewer, 'reviewer-token', '/reviewer-config')),
+            new NamedGithubClient($transport, new StaticCredentialProvider($coder, 'coder-token', '/coder-config')),
+        );
+
+        return new ReviewTrust($human, $clients, $trustedHumans, $cold);
     }
 
     public function testRejectsReviewerEqualToCoder(): void
     {
-        $this->expectException(\InvalidArgumentException::class);
+        $this->expectException(GithubPermanentException::class);
         $this->expectExceptionMessage('different actors');
-        new ReviewTrust('human', 'coder', 'coder');
+        $this->trust('human', 'coder', 'coder')->reviewerLogin();
     }
 
     public function testAllowsHumanToCoincideWithTheReviewer(): void
     {
-        $trust = new ReviewTrust('alice', 'Alice', 'coder');
+        $trust = $this->trust('alice', 'Alice', 'coder');
 
         self::assertTrue($trust->isHumanAuthor('Alice'));
     }
 
     public function testAllowsHumanToCoincideWithTheCoder(): void
     {
-        $trust = new ReviewTrust('alice', 'reviewer', 'Alice');
+        $trust = $this->trust('alice', 'reviewer', 'Alice');
 
         self::assertTrue($trust->isHumanAuthor('Alice'));
     }
@@ -55,7 +67,7 @@ final class ReviewTrustTest extends TestCase
     {
         $this->expectException(\InvalidArgumentException::class);
         $this->expectExceptionMessage('required');
-        new ReviewTrust('', 'reviewer', 'coder');
+        $this->trust('');
     }
 
     public function testReviewerMarkerIsValidatedAgainstTheReviewerLogin(): void
@@ -106,7 +118,7 @@ final class ReviewTrustTest extends TestCase
     {
         // A distinctive service login proves the message names the service user, not just the word
         // "reviewer" already present in "cold reviewer".
-        $trust = new ReviewTrust('human', 'svc-review', 'coder');
+        $trust = $this->trust('human', 'svc-review', 'coder');
 
         $error = (string) $trust->machineFindingError('human');
 
@@ -117,7 +129,7 @@ final class ReviewTrustTest extends TestCase
 
     public function testMachineFindingAcceptsACustomColdReviewerLogin(): void
     {
-        $trust = new ReviewTrust('human', 'reviewer', 'coder', [], 'cold-bot');
+        $trust = $this->trust('human', 'reviewer', 'coder', [], 'cold-bot');
 
         self::assertNull($trust->machineFindingError('cold-bot'));
         self::assertNotNull($trust->machineFindingError(ReviewTrust::COLD_REVIEWER));
@@ -127,7 +139,7 @@ final class ReviewTrustTest extends TestCase
     {
         $this->expectException(\InvalidArgumentException::class);
         $this->expectExceptionMessage('required');
-        new ReviewTrust('human', 'reviewer', 'coder', [], '');
+        $this->trust('human', 'reviewer', 'coder', [], '');
     }
 
     public function testCoderCommentsRequireTheCoderLoginAndCompatibilityMarker(): void
@@ -151,7 +163,7 @@ final class ReviewTrustTest extends TestCase
 
     public function testTrustedHumansAreExplicitlyAllowlistedAndArbitraryHumansAreNot(): void
     {
-        $trust = $this->trust(['alice']);
+        $trust = $this->trust('human', 'reviewer', 'coder', ['alice']);
 
         self::assertTrue($trust->isTrustedHuman('Alice'));
         self::assertFalse($trust->isTrustedHuman('bob'));
@@ -160,21 +172,21 @@ final class ReviewTrustTest extends TestCase
 
     public function testTrustedHumanCannotBeAReviewerServiceUser(): void
     {
-        $this->expectException(\InvalidArgumentException::class);
+        $this->expectException(GithubPermanentException::class);
         $this->expectExceptionMessage('service user');
-        new ReviewTrust('human', 'reviewer', 'coder', ['reviewer']);
+        $this->trust('human', 'reviewer', 'coder', ['reviewer'])->reviewerLogin();
     }
 
     public function testTrustedHumanCannotBeTheCoderServiceUser(): void
     {
-        $this->expectException(\InvalidArgumentException::class);
+        $this->expectException(GithubPermanentException::class);
         $this->expectExceptionMessage('service user');
-        new ReviewTrust('human', 'reviewer', 'coder', ['coder']);
+        $this->trust('human', 'reviewer', 'coder', ['coder'])->reviewerLogin();
     }
 
     public function testTrustedCommenterIsTheHumanAuthorOrAnAllowlistedHumanOnly(): void
     {
-        $trust = $this->trust(['alice']);
+        $trust = $this->trust('human', 'reviewer', 'coder', ['alice']);
 
         self::assertTrue($trust->isTrustedCommenter('human'), 'The human author is a trusted commenter.');
         self::assertTrue($trust->isTrustedCommenter('Alice'), 'An allowlisted trusted human is a trusted commenter (case-insensitive).');

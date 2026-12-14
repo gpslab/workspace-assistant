@@ -20,9 +20,10 @@ final class RunAnswer
         /** The text is the last assistant message, taken instead of the missing result. */
         public readonly bool $recovered = false,
         /**
-         * Limit classification reported by the engine's own parser (`rate` or `quota`), null when the
-         * engine reported none. {@see JobRunner} prefers it over the text classification, which only
-         * matches the wording of a foreign Anthropic-compatible provider.
+         * Limit classification reported by the engine's own parser (`rate`, `quota` or `window`),
+         * null when the engine reported none. {@see JobRunner} prefers it over the text
+         * classification, which only matches the wording of a foreign Anthropic-compatible
+         * provider.
          */
         public readonly ?string $limitClass = null,
         /**

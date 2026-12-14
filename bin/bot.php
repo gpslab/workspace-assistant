@@ -57,10 +57,12 @@ try {
             $config->stateDir,
             $coderStateDir,
             Config::resolvePath((string) $env->get('CODER_WORKTREE_DIR', dirname($config->repoPath).'/coder-worktrees'), dirname(__DIR__)),
+            $tg,
+            $config->allowedUserIds[0] ?? 0,
         )
         : null;
 
-    $bot = new Bot($config, $db, $tg, $git, $sessionFiles, $github, $locale, coderIntake: $coderIntake, coderController: $coderController);
+    $bot = new Bot($config, $db, $tg, $git, $sessionFiles, $github, $locale, coderIntake: $coderIntake, coderController: $coderController, coderStateDir: $coderStateDir);
     $bot->run();
 } catch (\Throwable $e) {
     Log::line('fatal error: '.$e->getMessage());

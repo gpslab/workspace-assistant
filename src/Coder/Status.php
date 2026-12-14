@@ -49,7 +49,7 @@ final class Status
     }
 
     /**
-     * @param list<array{id:int, active_job_id:?int, created_at:int, updated_at:int}> $workers
+     * @param list<array{id:int, active_job_id:?int, created_at:int, updated_at:int, refusal_reason:?string, refused_at:?int}> $workers
      */
     private function workersSection(array $workers): string
     {
@@ -61,9 +61,11 @@ final class Status
         }
         foreach ($workers as $worker) {
             if ($worker['active_job_id'] !== null) {
-                $lines[] = '  worker '.$worker['id'].': job '.$worker['active_job_id'];
+                $lines[] = '  worker '.$worker['id'].': active (job '.$worker['active_job_id'].')';
+            } elseif ($worker['refusal_reason'] !== null) {
+                $lines[] = '  worker '.$worker['id'].': refused ('.self::refusalReason($worker['refusal_reason']).')';
             } else {
-                $lines[] = '  worker '.$worker['id'].': idle (liveness unknown; check `systemctl status workspace-assistant-coder.service`)';
+                $lines[] = '  worker '.$worker['id'].': free (liveness unknown; check `systemctl status workspace-assistant-coder.service`)';
             }
         }
 
@@ -113,6 +115,10 @@ final class Status
         }
         $lines[] = '  #'.$job['id'].' '.$job['repository'].$refs.' ('.$job['state'].')';
 
+        $wait = $this->waitReason($job);
+        if ($wait !== null) {
+            $lines[] = '    wait: '.$wait;
+        }
         if ($job['progress'] !== null && $job['progress'] !== '') {
             $lines[] = '    progress: '.$job['progress'];
         }
@@ -139,6 +145,44 @@ final class Status
         $lines[] = '    lease: '.$this->liveness($job);
 
         return $lines;
+    }
+
+    /**
+     * The wait/reconciliation reason of a non-terminal job, or null when the state is actively
+     * executing. `reconciling` and the two waiting states are the only lease-holder states that wait;
+     * `starting`/`running` are active and `queued` has its own "waiting for a free worker" lease line.
+     *
+     * @param array<string, mixed> $job
+     */
+    private function waitReason(array $job): ?string
+    {
+        return match ($job['state']) {
+            Store::RECONCILING => 'reconciliation required',
+            Store::WAITING_CI_REVIEW => 'waiting for CI/review',
+            Store::AWAITING_ACTION => $this->awaitingReason($job),
+            default => null,
+        };
+    }
+
+    /** @param array<string, mixed> $job */
+    private function awaitingReason(array $job): string
+    {
+        $kind = $job['diagnostics']['local_result']['kind'] ?? null;
+
+        return match ($kind) {
+            'publication_request' => 'awaiting controller publication',
+            'escalated' => 'awaiting human decision (unresolvable merge conflict)',
+            default => 'awaiting human decision',
+        };
+    }
+
+    private static function refusalReason(string $reason): string
+    {
+        // ResourceAdmission prefixes every refusal with the same "Coder admission refused:" clause;
+        // drop it so the per-worker line stays short and the operator-visible reason reads cleanly.
+        return str_starts_with($reason, 'Coder admission refused: ')
+            ? trim(substr($reason, strlen('Coder admission refused: ')))
+            : $reason;
     }
 
     /**

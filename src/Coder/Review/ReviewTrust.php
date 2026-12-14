@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Coder\Review;
 
+use GpsLab\WorkspaceAssistant\Coder\Github\GithubPermanentException;
+use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 
 /**
@@ -17,8 +19,12 @@ use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
  * must carry the compatibility `openronin:bot` marker; a global list of Openronin-compatible logins is
  * not sufficient for standalone routing. Arbitrary humans are never trusted, and a reviewer/coder
  * identity cannot substitute for the other.
+ *
+ * The reviewer and coder logins are resolved lazily from the clients on first use, so composing the
+ * trust object performs no network call: the actor-distinctness and trusted-human checks run only once
+ * the network has answered.
  */
-final readonly class ReviewTrust
+final class ReviewTrust
 {
     /**
      * The cold reviewer login, the single public source of truth for the machine-finding identity. The
@@ -28,35 +34,68 @@ final readonly class ReviewTrust
      */
     public const string COLD_REVIEWER = 'claude[bot]';
 
+    private ?string $reviewerLogin = null;
+    private ?string $coderLogin = null;
+
     /** @param list<string> $trustedHumans explicitly allowlisted human logins (empty by default) */
     public function __construct(
-        public string $humanLogin,
-        public string $reviewerLogin,
-        public string $coderLogin,
-        public array $trustedHumans = [],
-        public string $coldReviewerLogin = self::COLD_REVIEWER,
+        public readonly string $humanLogin,
+        private readonly IdentityRouter $clients,
+        public readonly array $trustedHumans = [],
+        public readonly string $coldReviewerLogin = self::COLD_REVIEWER,
     ) {
-        if (trim($humanLogin) === '' || trim($reviewerLogin) === '' || trim($coderLogin) === '' || trim($coldReviewerLogin) === '') {
+        if (trim($humanLogin) === '' || trim($coldReviewerLogin) === '') {
             throw new \InvalidArgumentException('The human, reviewer, coder and cold-reviewer logins are required.');
-        }
-        if (strcasecmp($reviewerLogin, $coderLogin) === 0) {
-            throw new \InvalidArgumentException('The reviewer and coder GitHub logins must be different actors: an account cannot request changes on its own pull request.');
         }
         foreach ($trustedHumans as $login) {
             if (trim($login) === '') {
                 throw new \InvalidArgumentException('A trusted human login cannot be empty.');
             }
-            if (strcasecmp($login, $reviewerLogin) === 0 || strcasecmp($login, $coderLogin) === 0) {
-                throw new \InvalidArgumentException('A trusted human must not be the reviewer or coder service user.');
+        }
+    }
+
+    /** The reviewer service-user login, resolved from the reviewer client on first use. */
+    public function reviewerLogin(): string
+    {
+        $this->resolveLogins();
+
+        return $this->reviewerLogin ?? throw new \LogicException('The reviewer login was not resolved.');
+    }
+
+    /** The coder service-user login, resolved from the coder client on first use. */
+    public function coderLogin(): string
+    {
+        $this->resolveLogins();
+
+        return $this->coderLogin ?? throw new \LogicException('The coder login was not resolved.');
+    }
+
+    /** Resolve and cache both service-user logins, then enforce actor distinctness and the human checks. */
+    private function resolveLogins(): void
+    {
+        if ($this->reviewerLogin !== null) {
+            return;
+        }
+        $reviewer = $this->clients->reviewer->selfLogin();
+        $coder = $this->clients->coder->selfLogin();
+        if (strcasecmp($reviewer, $coder) === 0) {
+            throw new GithubPermanentException('The reviewer and coder GitHub logins must be different actors: an account cannot request changes on its own pull request.');
+        }
+        foreach ($this->trustedHumans as $login) {
+            if (strcasecmp($login, $reviewer) === 0 || strcasecmp($login, $coder) === 0) {
+                throw new GithubPermanentException('A trusted human must not be the reviewer or coder service user.');
             }
         }
+        $this->reviewerLogin = $reviewer;
+        $this->coderLogin = $coder;
     }
 
     /** Validate a manual Assistant review published by `$author`: marker must match run and SHA. */
     public function reviewerMarkerError(string $author, string $body, string $runId, string $sha): ?string
     {
-        if (strcasecmp(trim($author), $this->reviewerLogin) !== 0) {
-            return "a review finding is not accepted from '{$author}': only the reviewer service user '{$this->reviewerLogin}' publishes manual Assistant review";
+        $reviewer = $this->reviewerLogin();
+        if (strcasecmp(trim($author), $reviewer) !== 0) {
+            return "a review finding is not accepted from '{$author}': only the reviewer service user '{$reviewer}' publishes manual Assistant review";
         }
 
         return ReviewMarker::validate($body, $runId, $sha);
@@ -68,8 +107,9 @@ final readonly class ReviewTrust
      */
     public function machineFindingError(string $author): ?string
     {
-        if (strcasecmp(trim($author), $this->coldReviewerLogin) !== 0 && strcasecmp(trim($author), $this->reviewerLogin) !== 0) {
-            return "a machine finding is not accepted from '{$author}': only the cold reviewer '{$this->coldReviewerLogin}' or the reviewer service user '{$this->reviewerLogin}' may publish it";
+        $reviewer = $this->reviewerLogin();
+        if (strcasecmp(trim($author), $this->coldReviewerLogin) !== 0 && strcasecmp(trim($author), $reviewer) !== 0) {
+            return "a machine finding is not accepted from '{$author}': only the cold reviewer '{$this->coldReviewerLogin}' or the reviewer service user '{$reviewer}' may publish it";
         }
 
         return null;
@@ -81,7 +121,7 @@ final readonly class ReviewTrust
      */
     public function coderCommentError(string $author, string $body): ?string
     {
-        return PublicationController::coderCommentError($this->coderLogin, $author, $body);
+        return PublicationController::coderCommentError($this->coderLogin(), $author, $body);
     }
 
     /** A trusted human is explicitly allowlisted; every other human is untrusted. */

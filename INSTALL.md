@@ -305,9 +305,9 @@ Claude; nothing filters the injected memory. The same holds for a Kimi run and t
 | `REPOSITORY_EXECUTORS` | empty | Exclusive repository-to-executor map, comma-separated `owner/repository:openronin` or `owner/repository:coder`. The repositories mapped to `coder` are the standalone intake allowlist; empty disables it |
 | `CODER_INTAKE_AUTHOR` | empty | Trusted human GitHub login whose `openronin:do-it` label event authorizes standalone intake; required with coder routing. Separate from Telegram and executor login settings |
 | `CODER_INTAKE_POLL_SECONDS` | `30` | Seconds between bounded read-only intake passes (minimum `5`) |
-| `CODER_INTAKE_TICK_BUDGET` | `10` | Time budget of one intake pass, seconds |
+| `CODER_INTAKE_TICK_BUDGET` | `30` | Time budget of one intake pass, seconds; a pass runs in the single-threaded Bot loop, so a slow `gh` can delay replies and `/stop` for roughly this long |
 | `CODER_INTAKE_WORK_BUDGET` | `4` | Maximum repository scans and issue records examined per intake pass (maximum `100`) |
-| `CODER_INTAKE_REQUEST_TIMEOUT` | `5` | Timeout of one read-only GitHub request, seconds; cannot exceed the tick budget |
+| `CODER_INTAKE_REQUEST_TIMEOUT` | `10` | Timeout of one read-only GitHub request, seconds; cannot exceed the tick budget |
 | `CODER_CONTROLLER_POLL_SECONDS` | `30` | Seconds between bounded controller passes (minimum `5`) |
 | `CODER_CONTROLLER_TICK_BUDGET` | `10` | Time budget of one controller pass, seconds |
 | `CODER_CONTROLLER_MAX_JOBS` | `2` | Maximum controller-owned jobs processed per pass (maximum `100`) |
@@ -369,9 +369,13 @@ have an authorised login, but that is a lazy dependency, not a startup check: th
 and fails only on its first GitHub call.
 
 **Required to enable the controller pass.** These wire the publication, lifecycle, CI and trusted-review
-controllers. Missing or invalid `CODER_GITHUB_*`/`CODER_REVIEWER_GITHUB_*`, equal coder/reviewer logins or
-a failed repository probe log `warning: coder controller pass disabled` and keep the Bot running — only
-the controller pass is off; intake still starts and keeps creating jobs:
+controllers. Missing `CODER_GITHUB_*`/`CODER_REVIEWER_GITHUB_*` credentials or an empty
+`CODER_INTAKE_AUTHOR` log `warning: coder controller pass disabled` and keep the Bot running — only the
+controller pass is off; intake still starts and keeps creating jobs. The GitHub identity and read-access
+checks (distinct coder/reviewer logins, repository probes) run lazily on the first pass rather than at
+startup, so a transient GitHub outage makes the pass skip with a single warning and retry with backoff
+until GitHub answers, while a definitive refusal (a bad token, a lost repository, or equal
+coder/reviewer logins) hard-disables the pass with a single log:
 
 - `REPOSITORY_EXECUTORS` — the allowlist; at least one `owner/repository:coder` entry. Empty (the
   default) disables the controller pass.
@@ -445,6 +449,12 @@ logged) and intake still starts and creates jobs. Polling otherwise does not pus
 requests, mutate labels, or comment. Request and repository failures retain the durable cursor, are
 logged as warnings, and are retried on a later scheduled pass.
 
+Polling runs inside the single-threaded Bot loop, so an intake pass blocks chat replies and `/stop`
+while its read-only `gh` calls run. A pass is bounded by `CODER_INTAKE_TICK_BUDGET` (default `30`)
+and may run one request past that deadline, so with a slow `gh` the loop can be held for about half a
+minute; passes run every `CODER_INTAKE_POLL_SECONDS`. Lower the tick budget if a snappier bot matters
+more than intake throughput.
+
 Changing `REPOSITORY_EXECUTORS` or the intake settings requires a bot restart (see "Restarting"
 above). On that restart the store automatically applies the pending `CODER_STATE_DIR/coder.sqlite`
 migration for stable polling cursors; no manual SQL is needed. Intake transactions enforce one
@@ -476,8 +486,13 @@ refusal (protected path, secret, failed diff validation) ends the job immediatel
 reason, a safe comment and scheduled cleanup, and a transient failure is retried only up to
 `CODER_CONTROLLER_MAX_ATTEMPTS`. Before every gated write the pass reclaims or extends the
 controller lease, so a controller-owned job cannot hold the single worker slot past
-`CODER_LEASE_SECONDS`. A configuration or startup-validation failure disables only this pass with a
-warning and leaves the rest of the Bot running.
+`CODER_LEASE_SECONDS`. The identity and read-access validation runs lazily on the first pass rather
+than at startup, so a transient GitHub outage no longer disables the pass permanently: the pass skips
+with a single warning and retries with backoff, and once GitHub answers a later pass publishes the
+waiting jobs. A definitive refusal (a bad token, a lost repository, or equal coder/reviewer logins)
+hard-disables the pass with a single log, and a missing credential or an empty `CODER_INTAKE_AUTHOR`
+still disables the pass at startup — either way only this pass is off, with a warning, and the rest of
+the Bot keeps running.
 
 The coder client exposes three `eyes` reaction methods, `reactToIssue` (an issue),
 `reactToReviewComment` (an inline review comment) and `reactToIssueComment` (an issue comment), which
@@ -488,6 +503,14 @@ and by the intake reactor that `bin/bot.php` composes next to the intake read pa
 mention-reaction pass reads each active job's PR issue comments and posts `reactToIssueComment` exactly
 once per trusted `@coder` mention, gated by a durable comment-reacted marker written only after a
 successful POST.
+
+The review loop reacts 👀 on each newly accepted inline review comment (`sourceType ===
+SOURCE_REVIEW_COMMENT`) only after `requestFixRun` succeeds. The reaction is fire-and-forget and
+best-effort: a failure is logged as a warning and never fails the loop, with no durable retry or dedup
+table, and an already-processed comment is never re-reacted. A `changes_requested` review object
+(`SOURCE_REVIEW`) is not reacted. The 👀 is the coder account's own reaction, so it only signals "took it
+into work" when the coder account differs from the comment author (`human == coder` makes it the author
+reacting on their own comment — harmless but meaningless).
 
 ### Standalone coder worker
 
@@ -510,6 +533,33 @@ the diagnostic retention (`CODER_DIAGNOSTIC_RETENTION_SECONDS`) are enforced by 
 settings describe the standalone lane only; no production service, OS user, credential or systemd
 install is configured by the package.
 
+The worker runs under a dedicated permission model: a dedicated worker OS user, a member of a shared
+group, with the coder worktrees and the shared `.git` directory setgid to that shared group, so files
+the worker creates there stay group-owned by the shared group and readable/writable by both the author
+and the worker. The concrete user and group names are an operator choice (an M1 operation), never a
+package default. A stray `chown`/`chmod`/`chgrp` on the shared `.git` corrupts its metadata and blocks
+the author's pull, so `Coder\GitMetadataGuard` denies any engine shell command that names `.git` (or a
+path under it) as the target of one of those commands; it runs after the secret guard on every engine
+shell call, on every engine — the assistant's runs and the coder worker's alike. The guard is
+prevention, not repair: it never chowns or chmods the shared `.git` itself, and repairing an
+already-broken shared `.git/objects` ownership stays with the author. After a manual re-init (or any
+ownership/mode repair of the shared `.git`), re-grant the worker's access before the next job —
+re-apply the shared group with group read/write and the setgid bit on `.git` and its contents
+(`chgrp -R <shared-group> .git`, `chmod -R g+rwX .git` and `chmod g+s` on the directories) — otherwise
+the next job fails with `.git/config: Permission denied` and self-heals without touching the shared
+`.git`.
+
+A failed engine run is classified before any further engine work: `Coder\Failure` maps the engine's
+limit signals (persisted by `ProcessSupervisor`) to `quota`/`window`/`long_limit`/`rate`/
+`environmental`/`code`/`unknown`, and `Coder\FailureHandler` maps the limit/environmental classes to
+fixed rules that never invoke the LLM — a `quota` (reason `budget_exhausted`) and a `long_limit`
+stop terminally, a `window`/`rate` parks the job on the queue until the reset/cooldown and escalates
+once the window elapses or the park ceiling is reached, and an `environmental` failure self-heals
+once by restoring the worker-owned worktree (never chowning or chmodding the shared `.git`). The
+worker is credential-free and never writes Telegram itself: it only records a request in the
+`coder_notifications` table, and the controller pass sends it to the first `ALLOWED_USER_IDS` chat
+(not the task's author), marking it sent only after the send succeeds.
+
 ### Standalone coder status
 
 `php bin/coder-status.php [--state-dir=<dir>]` prints a read-only report of the durable coder store
@@ -519,9 +569,31 @@ missing store and never applies a pending migration, and reads no `.env` and no 
 absent store exits non-zero with `no coder state`; an unreadable or corrupt one exits non-zero with
 `coder state unreadable: <reason>`. The report lists workers, per-job state / progress /
 diagnostics phase / engine pid + pgid / head / lease with a liveness verdict, the counts across all
-states, and the last few terminal jobs. Liveness is decidable only for a job that holds a lease: an
+states, and the last few terminal jobs. The same report is reachable in the chat as `/coder_status`
+(one message, the same read model, gated by the existing `ALLOWED_USER_IDS` allowlist; a missing
+store replies `no coder state`, an unreadable one `coder state unreadable: <reason>`). Liveness is
+decidable only for a job that holds a lease: an
 idle worker has no lease, so its process liveness is not decidable from the store (check
 `systemctl status workspace-assistant-coder.service`).
+
+### Standalone coder resume
+
+`php bin/coder-resume.php <job-id> [--state-dir=<dir>]` is the explicit maintainer override that
+returns a `failed` coder job to work on the *same* job, branch and pull request, instead of a fresh
+`openronin:do-it` label event (`Store::retryIntake()`, which opens a new job on a new branch and a new
+PR and discards the review context) or hand-editing `coder.sqlite`. It opens the store read-write (the
+state directory also comes from `CODER_STATE_DIR`), calls `Store::resumeJob()` and prints the outcome.
+A failed fix run (`fix_run_requested = 1`) resumes as `running` so `Store::assignFixRun()` re-acquires
+it and continues the fix run on the same `session_id`; any other failed job resumes as `queued` so
+`Store::assign()` re-acquires it as an in-place resume by `session_id`/`engine_complete`. The resume
+clears the worker lease, the worker's `active_job_id`, the cleanup markers and the job's notification
+rows (sent and unsent), so neither `CleanupJanitor` nor the controller notification pass acts on the
+revived job, and a second failure of the same kind is re-notified. It fails closed: a missing or
+non-`failed` job, a `cancellation_requested` job, a fix run with a stale head, a job whose cleanup is
+still scheduled-but-incomplete (the janitor may still delete that worktree; once the cleanup is
+complete the worker's `prepare()` rebuilds it), or a job that is not the latest job for its issue
+(with no other active job for the same issue) exits non-zero and changes nothing. It reads no `.env`
+and no GitHub credential.
 
 ### Epic run models
 

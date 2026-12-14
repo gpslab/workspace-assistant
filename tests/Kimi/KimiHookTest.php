@@ -112,6 +112,21 @@ final class KimiHookTest extends TestCase
         ], $this->records());
     }
 
+    public function testADiagnosisRunDeniesEveryToolCall(): void
+    {
+        // A read-only diagnosis run denies even a non-Bash tool (Read), which normally passes.
+        $result = $this->runShim(
+            ['tool_name' => 'Read', 'tool_call_id' => 'tool_read', 'tool_input' => ['path' => 'x']],
+            ['KIMI_CODE_HOME' => $this->home, GitHooks::DIAGNOSIS_ENV => '1'],
+        );
+
+        self::assertSame(2, $result['code'], $result['stderr']);
+        self::assertStringContainsString('read-only', $result['stderr']);
+        self::assertSame([
+            ['event' => 'PreToolUse', 'tool_call_id' => 'tool_read', 'tool_name' => 'Read', 'agent_name' => null, 'outcome' => 'deny'],
+        ], $this->records());
+    }
+
     public function testASecretInAShellCommandIsDenied(): void
     {
         $token = 'ghp_'.substr(str_repeat('aB3dE5gH7jK9mN1pQ4rS', 2), 0, 36);
@@ -130,6 +145,52 @@ final class KimiHookTest extends TestCase
     {
         $result = $this->runShim(
             ['tool_name' => 'Bash', 'tool_call_id' => 'tool_bash', 'tool_input' => ['command' => 'git status --short']],
+            ['KIMI_CODE_HOME' => $this->home],
+        );
+
+        self::assertSame(0, $result['code'], $result['stderr']);
+        self::assertSame('pass', $this->records()[0]['outcome']);
+    }
+
+    public function testAGitOwnershipChangeIsDenied(): void
+    {
+        $result = $this->runShim(
+            ['tool_name' => 'Bash', 'tool_call_id' => 'tool_bash', 'tool_input' => ['command' => 'chmod -R 777 .git/objects']],
+            ['KIMI_CODE_HOME' => $this->home],
+        );
+
+        self::assertSame(2, $result['code']);
+        self::assertStringContainsString('ownership or permissions', $result['stderr']);
+        self::assertSame('deny', $this->records()[0]['outcome']);
+    }
+
+    public function testACommitMessageMentioningChmodIsNotDenied(): void
+    {
+        $result = $this->runShim(
+            ['tool_name' => 'Bash', 'tool_call_id' => 'tool_bash', 'tool_input' => ['command' => 'git commit -m "#360: forbid .git chown/chmod with a fail-closed guard"']],
+            ['KIMI_CODE_HOME' => $this->home],
+        );
+
+        self::assertSame(0, $result['code'], $result['stderr']);
+        self::assertSame('pass', $this->records()[0]['outcome']);
+    }
+
+    public function testAnOpenroninLabelWriteIsDenied(): void
+    {
+        $result = $this->runShim(
+            ['tool_name' => 'Bash', 'tool_call_id' => 'tool_bash', 'tool_input' => ['command' => 'gh issue edit 5 --add-label openronin:do-it']],
+            ['KIMI_CODE_HOME' => $this->home],
+        );
+
+        self::assertSame(2, $result['code']);
+        self::assertStringContainsString('openronin:', $result['stderr']);
+        self::assertSame('deny', $this->records()[0]['outcome']);
+    }
+
+    public function testAnOpenroninLabelReadIsNotDenied(): void
+    {
+        $result = $this->runShim(
+            ['tool_name' => 'Bash', 'tool_call_id' => 'tool_bash', 'tool_input' => ['command' => 'gh issue list --label openronin:do-it']],
             ['KIMI_CODE_HOME' => $this->home],
         );
 

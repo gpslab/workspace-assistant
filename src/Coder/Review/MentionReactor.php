@@ -49,7 +49,7 @@ final readonly class MentionReactor
         if (!is_int($number)) {
             return;
         }
-        $coderLogin = $this->trust->coderLogin;
+        $coderLogin = $this->trust->coderLogin();
         foreach ($this->clients->polling()->comments($repository, $number) as $comment) {
             $commentId = self::commentId($comment['id'] ?? null);
             $author = self::login($comment['user']['login'] ?? null);

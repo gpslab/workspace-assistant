@@ -12,6 +12,7 @@ use GpsLab\WorkspaceAssistant\Epic\Run;
 use GpsLab\WorkspaceAssistant\Kimi\DeferredRunHome;
 use GpsLab\WorkspaceAssistant\Kimi\KimiErrorClass;
 use GpsLab\WorkspaceAssistant\Kimi\KimiGateSelfTest;
+use GpsLab\WorkspaceAssistant\Kimi\KimiLimit;
 use GpsLab\WorkspaceAssistant\Kimi\KimiRunAudit;
 use GpsLab\WorkspaceAssistant\Memory\MemorySync;
 use GpsLab\WorkspaceAssistant\Queue\QueueTexts;
@@ -31,6 +32,9 @@ final class JobRunner implements JobLauncher, RunControl
 
     /** Pause on a Claude limit when the reset time could not be parsed from the error text. */
     private const int LIMIT_PAUSE_FALLBACK_SEC = 3600;
+
+    /** Grace margin on top of the Kimi window length, so the reset is not undercut. */
+    private const int KIMI_WINDOW_GRACE_SEC = 60;
 
     private readonly ClaudeErrorText $claudeErrorText;
 
@@ -612,6 +616,25 @@ final class JobRunner implements JobLauncher, RunControl
                     $compactOld, $promptHash, $localeCode, $epicSlug, $epicRun, $prompt, $mode, $promptWarnings,
                 );
             }
+            if ($limitClass === 'window' && $queueId > 0) {
+                // A Kimi subscription window pauses the WHOLE queue until the window resets, exactly
+                // like the Claude limit: the item returns as the head and the queue auto-starts at
+                // the pause horizon, so there is no cascade of head-first runs into the same wall.
+                // The real window message is the engine error (`errorText`); `text` is the model's
+                // partial prose when the limit hit mid-turn and may name a different hour count.
+                $limitText = $claude->errorText ?? $claude->text;
+                $until = $this->kimiWindowPauseUntil($limitText);
+                $this->db->setLimitPauseUntil($until);
+                $this->db->queueRelease($queueId);
+
+                return new RunOutcome(
+                    $kind, $chatId, $threadId, $queueId,
+                    $claude, true, 'Kimi window limit: '.$limitText,
+                    $this->t('limit.kimi_window', ['until' => date('H:i d.m', $until)])
+                        ."\n".$this->t('run.queue_paused_until', ['until' => date('H:i d.m', $until)]),
+                    $compactOld, $promptHash, $localeCode, $epicSlug, $epicRun, $prompt, $mode, $promptWarnings,
+                );
+            }
             if ($limitClass === 'quota') {
                 $this->delivery->deliver($chatId, $threadId, $this->t('error.provider_quota', ['text' => $claude->text]));
 
@@ -648,6 +671,12 @@ final class JobRunner implements JobLauncher, RunControl
                 null,
                 $compactOld, $promptHash, $localeCode, $epicSlug, $epicRun, $prompt, $mode, $promptWarnings,
             );
+        }
+
+        // A Kimi run ended without error: the window is open again, so the first-seen marker of the
+        // window pause is dropped. A failed run keeps it (the wall is still up).
+        if ($this->config->isKimi()) {
+            $this->db->clearKimiWindowFirstSeen();
         }
 
         return new RunOutcome(
@@ -988,6 +1017,32 @@ final class JobRunner implements JobLauncher, RunControl
                 $this->delivery->deliver($chatId, $threadId, '⚠️ '.$warning);
             }
         }
+    }
+
+    /**
+     * The pause horizon of a Kimi rolling-window limit: the first-seen moment plus the window
+     * length, plus a grace margin, capped at {@see LIMIT_PAUSE_MAX_SEC}. On the first hit the
+     * marker is unset, so it anchors at now (the pause is `now + length`); a repeat hit inside the
+     * same window keeps the marker, so the horizon does not slide forward as retries would
+     * otherwise push it out. Once the previous window has passed the marker re-arms (a new wall).
+     * When the message carries no text at all (no length to parse), the pause is the short
+     * fallback, like an unparsable Claude reset.
+     */
+    private function kimiWindowPauseUntil(string $text): int
+    {
+        $now = time();
+        $windowSec = KimiLimit::windowSeconds($text);
+        if ($windowSec === null) {
+            return min($now + self::LIMIT_PAUSE_FALLBACK_SEC, $now + self::LIMIT_PAUSE_MAX_SEC);
+        }
+
+        $marker = $this->db->getKimiWindowFirstSeen();
+        if ($marker <= 0 || $marker + $windowSec <= $now) {
+            $marker = $now;
+            $this->db->setKimiWindowFirstSeen($marker);
+        }
+
+        return min($marker + $windowSec + self::KIMI_WINDOW_GRACE_SEC, $now + self::LIMIT_PAUSE_MAX_SEC);
     }
 
     private function finishJobState(int $chatId, int $threadId): void

@@ -9,6 +9,10 @@ use GpsLab\WorkspaceAssistant\Coder\Ci\CiController;
 use GpsLab\WorkspaceAssistant\Coder\Ci\Config as CiConfig;
 use GpsLab\WorkspaceAssistant\Coder\ControllerConfig;
 use GpsLab\WorkspaceAssistant\Coder\ControllerDriver;
+use GpsLab\WorkspaceAssistant\Coder\Github\GithubPermanentException;
+use GpsLab\WorkspaceAssistant\Coder\Github\GithubTransientException;
+use GpsLab\WorkspaceAssistant\Coder\Github\StartupValidation;
+use GpsLab\WorkspaceAssistant\Coder\NotificationDispatcher;
 use GpsLab\WorkspaceAssistant\Coder\Publication\CleanupScheduler;
 use GpsLab\WorkspaceAssistant\Coder\Publication\LabelReconciler;
 use GpsLab\WorkspaceAssistant\Coder\Publication\LifecycleController;
@@ -21,14 +25,17 @@ use GpsLab\WorkspaceAssistant\Coder\Review\ReviewTrust;
 use GpsLab\WorkspaceAssistant\Coder\Routing;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Env;
+use GpsLab\WorkspaceAssistant\Exception\TelegramApiException;
 use GpsLab\WorkspaceAssistant\Tests\Coder\Publication\PublicationTestCase;
+use GpsLab\WorkspaceAssistant\Tests\FakeTelegram;
 use PHPUnit\Framework\Attributes\CoversClass;
 
 #[CoversClass(ControllerDriver::class)]
 #[CoversClass(ControllerConfig::class)]
+#[CoversClass(NotificationDispatcher::class)]
 final class ControllerDriverTest extends PublicationTestCase
 {
-    private function driver(?Routing $routing = null, int $maxJobs = 10, int $maxAttempts = 3, int $tickBudget = 100): ControllerDriver
+    private function driver(?Routing $routing = null, int $maxJobs = 10, int $maxAttempts = 3, int $tickBudget = 100, ?NotificationDispatcher $notifications = null, ?StartupValidation $validation = null, ?\Closure $logger = null): ControllerDriver
     {
         $routing ??= new Routing(['acme/repo' => 'coder']);
         $publication = $this->controller();
@@ -40,10 +47,13 @@ final class ControllerDriverTest extends PublicationTestCase
             $publication,
             new LifecycleController($this->store, $this->clients, $publication, new CleanupScheduler($this->store, $this->root.'/managed', $this->worktreeRoot), fn (): int => $this->now),
             new CiController($this->store, $this->clients, $publication, new CheckClassifier(), new CiConfig(), fn (): int => $this->now),
-            new ReviewController($this->store, $this->clients, $publication, new ReviewTrust('human', 'reviewer', 'coder'), new ReviewConfig(), fn (): int => $this->now),
-            new MentionReactor($this->store, $this->clients, new ReviewTrust('human', 'reviewer', 'coder'), fn (): int => $this->now),
+            new ReviewController($this->store, $this->clients, $publication, new ReviewTrust('human', $this->clients), new ReviewConfig(), fn (): int => $this->now),
+            new MentionReactor($this->store, $this->clients, new ReviewTrust('human', $this->clients), fn (): int => $this->now),
             new LabelReconciler($this->store, $this->clients, $routing, fn (): int => $this->now),
-            fn (): int => $this->now,
+            notifications: $notifications,
+            validation: $validation,
+            clock: fn (): int => $this->now,
+            logger: $logger,
         );
     }
 
@@ -208,6 +218,28 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertSame(1, $this->driver(maxJobs: 1)->poll());
     }
 
+    public function testPollProcessesControllerJobsRoundRobinNotStarvingTheNewest(): void
+    {
+        // Three controller-owned jobs with maxJobs=2. An `id ASC` order reprocesses the two lowest
+        // ids on every pass and the newest (highest id) job is never reached: its PR is never
+        // published and its lease expires unrenewed. Least-recently-renewed ordering must instead
+        // give the newest job a turn on the second pass.
+        $this->minimalOwnedJob(11, 2);
+        $this->minimalOwnedJob(12, 3);
+        $newest = $this->minimalOwnedJob(13, 4);
+        $driver = $this->driver(maxJobs: 2, maxAttempts: 10);
+
+        self::assertSame(2, $driver->poll(), 'The first pass renews and processes the two oldest jobs.');
+
+        $this->now += 10;
+        self::assertSame(2, $driver->poll(), 'The second pass must reach the newest job.');
+
+        $job = $this->store->job($newest);
+        self::assertNotNull($job);
+        self::assertSame(1, $job['retry_count'], 'The newest job must be processed at least once, not starved.');
+        self::assertSame($this->now + 300, $job['controller_lease_expires_at'], 'The newest job lease is renewed when it is processed.');
+    }
+
     public function testOneFailingJobDoesNotBlockAnother(): void
     {
         // The failing job has the lower id, so it is processed first and must not stop the valid one.
@@ -353,6 +385,52 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertSame(Store::DONE, $job['state'], 'An escalated job must observe a merged PR and reach done.');
     }
 
+    public function testEscalatedUnresolvableMergeConflictPostsCommentAndReachesDone(): void
+    {
+        $request = $this->job();
+        $driver = $this->driver();
+        $driver->poll(); // publish -> waiting_ci_review with an associated pull request
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        $number = $job['pull_request_number'];
+        self::assertIsInt($number);
+
+        // Drive the job through the real fix-run escalation: request the merge-conflict fix run, re-acquire
+        // the worker slot, then escalate it as unresolvable (the worker's path), so the diagnostics lose
+        // the original publication `local_result`.
+        $token = $this->store->controllerLease($request->jobId, $request->workerId)['token'] ?? null;
+        self::assertNotNull($token);
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['ci'] = ['classification' => 'merge_conflict', 'head' => $request->head];
+        self::assertTrue($this->store->requestFixRun(
+            $request->jobId, $request->workerId, $token, $request->head,
+            ['kind' => 'merge_conflict', 'base' => 'base-sha', 'base_ref' => 'master'],
+            $diagnostics, null, $this->now,
+        ));
+        $lease = $this->store->assignFixRun($request->workerId, 300, $this->now);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->escalateFixRunToAwaitingAction(
+            $request->jobId, $request->workerId, $lease['lease_token'], $lease['lease_generation'],
+            ['ci' => ['classification' => 'merge_conflict_unresolvable']],
+            'Coder CI: merge_conflict_unresolvable', $this->now,
+        ));
+
+        $this->now = 110; // advance past the driver's poll throttle
+        $driver->poll(); // posts the author comment and polls lifecycle (PR still open)
+
+        $comments = $this->transport->comments['acme/repo#'.$number] ?? [];
+        self::assertCount(1, $comments, 'The unresolvable escalation posts one author-visible comment.');
+        self::assertStringContainsString('could not resolve this pull request\'s merge conflict without dropping a side', $comments[0]['body'] ?? '');
+
+        // The PR is merged: the escalated job must still reach its terminal state.
+        $this->transport->pullRequests['acme/repo#'.$number]['merged'] = true;
+        $this->now = 120;
+        $driver->poll();
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::DONE, $job['state'], 'The escalated job reaches done after the PR is merged.');
+    }
+
     public function testPollsCiForAWaitingCiReviewJob(): void
     {
         $request = $this->job();
@@ -482,6 +560,124 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertSame('coder', $this->transport->writes('react_issue_comment')[0]['actor']);
     }
 
+    public function testFromEnvDisablesPassOnEmptyIntakeAuthor(): void
+    {
+        $dir = sys_get_temp_dir().'/coder-controller-fromenv-'.uniqid('', true);
+        mkdir($dir.'/state', 0775, true);
+        mkdir($dir.'/repo', 0775, true);
+        $envPath = $dir.'/coder.env';
+        file_put_contents($envPath, "REPOSITORY_EXECUTORS=acme/repo:coder\nCODER_INTAKE_AUTHOR=\nCODER_REVIEWER_GITHUB_LOGIN=reviewer\nCODER_REVIEWER_GITHUB_TOKEN=reviewer-token\nCODER_GITHUB_LOGIN=coder\nCODER_GITHUB_TOKEN=coder-token\n");
+        try {
+            // An empty intake author is a config error checkable without network: it still disables the
+            // pass at startup, before the first poll, even though the credentials are present.
+            self::assertNull(ControllerDriver::fromEnv(Env::load($envPath, true), $dir.'/repo', $dir.'/state', $dir.'/coder-state', $dir.'/worktrees'));
+        } finally {
+            exec('rm -rf '.escapeshellarg($dir));
+        }
+    }
+
+    public function testTransientStartupFailureSkipsThenPublishesAfterRecovery(): void
+    {
+        // A transient self/probe failure must not disable the pass: it warns once, skips, and retries
+        // after the backoff interval, so once GitHub answers a later poll publishes the waiting job.
+        $request = $this->job();
+        $this->transport->selfProbeErrors = [
+            'self' => new GithubTransientException('GitHub self failed: connection reset by peer'),
+            'probe' => new GithubTransientException('GitHub probe failed: connection reset by peer'),
+        ];
+        $logs = [];
+        $driver = $this->driver(validation: new StartupValidation($this->clients, 'human', ['acme/repo']), logger: static function (string $message) use (&$logs): void {
+            $logs[] = $message;
+        });
+
+        self::assertSame(0, $driver->poll(), 'A transient startup failure skips the pass.');
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state']);
+        self::assertSame(1, count($logs), 'The transient failure is warned about once.');
+        $loggedDuringOutage = $logs;
+        $selfCalls = fn (): int => count(array_filter($this->transport->calls, static fn (array $call): bool => $call['action'] === 'self'));
+
+        // The backoff has not elapsed: another poll must skip without re-attempting the network.
+        $this->now += 10;
+        $callsBefore = count($this->transport->calls);
+        self::assertSame(0, $driver->poll());
+        self::assertSame($loggedDuringOutage, $logs, 'The warning is not repeated while the outage persists.');
+        self::assertSame($callsBefore, count($this->transport->calls), 'No self/probe re-attempt within the backoff window.');
+
+        // After the backoff interval and once GitHub answers, the next poll re-attempts self and publishes.
+        $selfCallsBefore = $selfCalls();
+        unset($this->transport->selfProbeErrors['self'], $this->transport->selfProbeErrors['probe']);
+        $this->now += 180;
+        self::assertSame(2, $driver->poll());
+        self::assertGreaterThan($selfCallsBefore, $selfCalls(), 'The retry re-attempts the self call once the backoff elapses.');
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state']);
+    }
+
+    public function testPermanentStartupFailureHardDisablesThePass(): void
+    {
+        // A definitive refusal (a bad token / lost access) disables the pass stickily after the network
+        // has answered: a single log, then poll() returns 0 forever, even after the failure clears.
+        $request = $this->job();
+        $this->transport->selfProbeErrors = [
+            'self' => new GithubPermanentException('GitHub self failed with HTTP 401.'),
+        ];
+        $logs = [];
+        $driver = $this->driver(validation: new StartupValidation($this->clients, 'human', ['acme/repo']), logger: static function (string $message) use (&$logs): void {
+            $logs[] = $message;
+        });
+
+        self::assertSame(0, $driver->poll());
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state'], 'A permanent failure must not publish.');
+        self::assertSame(1, count($logs));
+        self::assertStringContainsString('disabled', $logs[0]);
+        $loggedAtDisable = $logs;
+
+        // The disable is sticky: clearing the failure and waiting must not resume the pass.
+        $this->transport->selfProbeErrors = [];
+        $this->now += 1000;
+        self::assertNull($driver->pollDueAt(), 'A disabled pass is never scheduled again.');
+        self::assertSame(0, $driver->poll());
+        self::assertSame($loggedAtDisable, $logs, 'The permanent failure is logged exactly once.');
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state']);
+    }
+
+    public function testTrustedHumanAliasedToAServiceUserDisablesThePassOnce(): void
+    {
+        // A trusted human must not be the reviewer or coder service user. The check runs in the lazy
+        // startup validation, so the alias disables the whole pass (sticky) with a single log — it must
+        // not leak into a per-job "job N failed" warning on every poll.
+        $request = $this->job();
+        $logs = [];
+        $driver = $this->driver(
+            validation: new StartupValidation($this->clients, 'human', ['acme/repo'], ['reviewer']),
+            logger: static function (string $message) use (&$logs): void {
+                $logs[] = $message;
+            },
+        );
+
+        self::assertSame(0, $driver->poll());
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state']);
+        self::assertSame(1, count($logs), 'The alias disables the pass with a single log.');
+        self::assertStringContainsString('disabled', $logs[0]);
+        self::assertStringContainsString('service user', $logs[0]);
+        $loggedAtDisable = $logs;
+
+        // The disable is sticky: a later poll stays disabled with no further log.
+        $this->now += 1000;
+        self::assertNull($driver->pollDueAt(), 'A disabled pass is never scheduled again.');
+        self::assertSame(0, $driver->poll());
+        self::assertSame($loggedAtDisable, $logs, 'The alias failure is logged exactly once.');
+    }
+
     public function testTerminalJobWithoutPrHasItsDoItLabelRemovedOnTheNextPass(): void
     {
         // A worker-terminal `failed` job without a PR: the controller's next pass must remove the
@@ -515,6 +711,57 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertNotNull($job);
         self::assertNotNull($job['do_it_label_resolved_at'], 'The newer job is reconciled once the stuck job resolves.');
         self::assertSame([], $this->transport->issues['acme/repo#12']['labels'], 'The newer job loses its stale do-it label.');
+    }
+
+    public function testNotificationPassSendsUnsentRequestsAndMarksSentOnlyAfterSuccess(): void
+    {
+        $telegram = new FakeTelegram();
+        $dispatcher = new NotificationDispatcher($this->store, $telegram, 100, fn (): int => $this->now);
+        $driver = $this->driver(notifications: $dispatcher);
+        $this->store->enqueue('acme/repo', 'coder/issue-7', 7, diagnostics: ['prompt' => 'Implement fixture'], now: 100);
+        $this->store->recordNotification(1, 'quota', 'Top up the balance.', 100);
+
+        self::assertSame(1, $driver->poll());
+
+        self::assertSame([], $this->store->unsentNotifications(), 'A successful send marks the request sent.');
+        self::assertSame(['Top up the balance.'], $telegram->textsTo(100, 0));
+    }
+
+    public function testNotificationSendFailureLeavesTheRequestUnsentForTheNextPass(): void
+    {
+        $telegram = new FakeTelegram();
+        $telegram->sendFailures[] = new TelegramApiException('sendMessage', 'boom');
+        $dispatcher = new NotificationDispatcher($this->store, $telegram, 100, fn (): int => $this->now);
+        $driver = $this->driver(notifications: $dispatcher);
+        $this->store->enqueue('acme/repo', 'coder/issue-7', 7, diagnostics: ['prompt' => 'Implement fixture'], now: 100);
+        $this->store->recordNotification(1, 'quota', 'Top up the balance.', 100);
+
+        $driver->poll();
+
+        self::assertCount(1, $this->store->unsentNotifications(), 'A failed send is never marked sent.');
+
+        // A later, successful pass retries and marks it sent exactly once.
+        $this->now += 10;
+        $driver->poll();
+        self::assertSame([], $this->store->unsentNotifications());
+        self::assertSame(['Top up the balance.'], $telegram->textsTo(100, 0));
+    }
+
+    public function testNotificationsAreNotStarvedByAControllerJobBacklog(): void
+    {
+        $telegram = new FakeTelegram();
+        $dispatcher = new NotificationDispatcher($this->store, $telegram, 100, fn (): int => $this->now);
+        $driver = $this->driver(maxJobs: 1, notifications: $dispatcher);
+        // A backlog of controller-owned jobs that would exhaust `maxJobs` on its own.
+        $this->minimalOwnedJob(11, 2);
+        $this->minimalOwnedJob(12, 3);
+        $id = $this->store->enqueue('acme/repo', 'coder/issue-7', 7, diagnostics: ['prompt' => 'Implement fixture'], now: 100);
+        $this->store->recordNotification($id, 'quota', 'Top up the balance.', 100);
+
+        $driver->poll();
+
+        self::assertSame([], $this->store->unsentNotifications(), 'The notification is dispatched before the job loop.');
+        self::assertSame(['Top up the balance.'], $telegram->textsTo(100, 0));
     }
 
     private function terminalJob(int $issue, string $labelEventId): int

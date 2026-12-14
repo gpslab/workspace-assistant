@@ -475,42 +475,112 @@ final class CiControllerTest extends PublicationTestCase
         self::assertSame('pending_timeout', $this->store->job($request->jobId)['diagnostics']['ci']['classification'] ?? null);
     }
 
-    public function testConflictedDraftPullRequestEscalatesImmediately(): void
+    public function testConflictedDraftPullRequestRequestsMergeConflictFixRun(): void
     {
         $request = $this->publishedJob();
         // The coder opens the PR as a draft; a conflicted PR never gets CI, so it stays a draft. The
-        // conflict check must fire during the draft phase, reading the REST mergeable fields.
+        // conflict check must fire during the draft phase, reading the REST mergeable fields, and
+        // request a merge-conflict fix run instead of escalating to awaiting_action.
         $this->transport->pullRequests['acme/repo#70']['mergeable'] = false;
         $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'dirty';
 
-        self::assertSame(Store::AWAITING_ACTION, $this->ci()->poll($request));
+        self::assertSame(Store::RUNNING, $this->ci()->poll($request));
         $job = $this->store->job($request->jobId);
         self::assertNotNull($job);
-        self::assertSame(Store::AWAITING_ACTION, $job['state']);
+        self::assertSame(Store::RUNNING, $job['state']);
         $ci = $job['diagnostics']['ci'] ?? [];
         self::assertSame('merge_conflict', $ci['classification'] ?? null);
         self::assertSame(false, $ci['mergeable'] ?? null);
         self::assertSame('dirty', $ci['mergeable_state'] ?? null);
         self::assertSame($request->head, $ci['head'] ?? null);
         self::assertSame($this->baseSha(), $ci['base'] ?? null);
-        // A never-green conflicted PR stays a draft and is never marked ready.
+        self::assertTrue($job['fix_run_requested']);
+        self::assertSame($request->head, $job['fix_run_head']);
+        self::assertSame('merge_conflict', $job['fix_run_evidence']['kind'] ?? null);
+        self::assertSame('master', $job['fix_run_evidence']['base_ref'] ?? null);
+        self::assertSame($request->head, $job['fix_run_evidence']['head'] ?? null);
+        self::assertSame($this->baseSha(), $job['fix_run_evidence']['base'] ?? null);
+        // A never-green conflicted PR stays a draft and is never marked ready; the coder resolves it
+        // itself, so no author-visible "does not resolve merge conflicts" comment is posted.
         self::assertTrue($this->transport->pullRequests['acme/repo#70']['draft']);
         self::assertSame([], $this->transport->writes('ready'));
-        // An author-visible comment is posted on the pull request (not the issue).
-        self::assertCount(1, $this->transport->comments['acme/repo#70']);
-        self::assertStringContainsString('merge conflict', $this->transport->comments['acme/repo#70'][0]['body']);
-        self::assertStringContainsString('does not resolve merge conflicts', $this->transport->comments['acme/repo#70'][0]['body']);
+        self::assertSame([], $this->transport->comments['acme/repo#70'] ?? []);
     }
 
-    public function testDirtyMergeableStateAloneEscalatesImmediately(): void
+    public function testMergeConflictPreFetchesTheBaseOverHttps(): void
+    {
+        $request = $this->publishedJob();
+        $this->transport->pullRequests['acme/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'dirty';
+
+        self::assertSame(Store::RUNNING, $this->ci()->poll($request));
+
+        // The fake transport enforces the repository-scoped HTTPS credential for `fetch` (the same check
+        // as `push`), so a base fetch attempted over SSH (or without the coder token) would throw here.
+        $fetches = array_values(array_filter(
+            $this->transport->calls,
+            static fn (array $call): bool => $call['action'] === 'fetch',
+        ));
+        self::assertCount(1, $fetches, 'The controller pre-fetches the base before requesting the fix run.');
+        self::assertSame('master', $fetches[0]['parameters']['base_ref'] ?? null);
+        self::assertSame($request->worktree, $fetches[0]['parameters']['worktree'] ?? null);
+        self::assertTrue($this->store->job($request->jobId)['fix_run_requested'] ?? false, 'The fix-run request follows the successful fetch.');
+    }
+
+    public function testMergeConflictFetchFailureIsBoundedAndEscalates(): void
+    {
+        $request = $this->publishedJob();
+        $this->transport->pullRequests['acme/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'dirty';
+        // A persistently throwing fetch: the controller must not loop forever below the ceiling.
+        $this->transport->httpErrors['fetch'] = 500;
+        $config = new CiConfig(conflictResolveAttempts: 2);
+
+        // Below the ceiling the failed fetch consumes a durable attempt and no fix run is requested
+        // (the fetch runs before the request, so a failed fetch must never request a fix run).
+        self::assertNull($this->ci($config)->poll($request));
+        self::assertFalse($this->store->job($request->jobId)['fix_run_requested'] ?? true, 'A failed fetch must not request a fix run.');
+
+        self::assertNull($this->ci($config)->poll($request));
+
+        // At the ceiling the failed fetch escalates instead of throwing again.
+        self::assertSame(Store::AWAITING_ACTION, $this->ci($config)->poll($request));
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state']);
+        self::assertSame('merge_conflict_fetch_failed', $job['diagnostics']['ci']['classification'] ?? null);
+        self::assertFalse($job['fix_run_requested']);
+        self::assertCount(1, $this->transport->comments['acme/repo#70'] ?? [], 'The escalation posts one author-visible comment.');
+    }
+
+    public function testRegressionPreFetchesTheBase(): void
+    {
+        $request = $this->publishedJob();
+        $this->setChecks('acme/repo', $request->head, [self::checkRun(100, 'failure')], [self::workflowRun(10, 500, 'failure')]);
+
+        self::assertSame(Store::RUNNING, $this->ci()->poll($request));
+
+        $fetches = array_values(array_filter(
+            $this->transport->calls,
+            static fn (array $call): bool => $call['action'] === 'fetch',
+        ));
+        self::assertCount(1, $fetches, 'A CI fix run pre-fetches the base so an optional base merge verifies against a fresh ref.');
+        self::assertSame('master', $fetches[0]['parameters']['base_ref'] ?? null);
+        self::assertTrue($this->store->job($request->jobId)['fix_run_requested'] ?? false);
+    }
+
+    public function testDirtyMergeableStateAloneRequestsMergeConflictFixRun(): void
     {
         // The `mergeable_state === 'dirty'` branch must trigger even when `mergeable` is not yet false.
         $request = $this->publishedJob();
         $this->transport->pullRequests['acme/repo#70']['mergeable'] = null;
         $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'dirty';
 
-        self::assertSame(Store::AWAITING_ACTION, $this->ci()->poll($request));
+        self::assertSame(Store::RUNNING, $this->ci()->poll($request));
         self::assertSame('merge_conflict', $this->store->job($request->jobId)['diagnostics']['ci']['classification'] ?? null);
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertTrue($job['fix_run_requested']);
     }
 
     public function testCleanPullRequestKeepsWaiting(): void
@@ -546,60 +616,56 @@ final class CiControllerTest extends PublicationTestCase
         self::assertArrayNotHasKey('ci', $this->store->job($request->jobId)['diagnostics'] ?? []);
     }
 
-    public function testMergeConflictEscalationIsNotReposted(): void
+    public function testMergeConflictFixRunIsNotDuplicated(): void
     {
         $request = $this->publishedJob();
         $this->transport->pullRequests['acme/repo#70']['mergeable'] = false;
         $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'dirty';
 
-        self::assertSame(Store::AWAITING_ACTION, $this->ci()->poll($request));
-        // The escalation is sticky: a later poll sees awaiting_action and does not re-enter the CI path.
+        self::assertSame(Store::RUNNING, $this->ci()->poll($request));
+        // The fix-run request moves the job to running, so a later poll does not re-enter the CI path
+        // and records no duplicate attempt.
         self::assertNull($this->ci()->poll($request));
-        self::assertCount(1, $this->transport->comments['acme/repo#70']);
-    }
-
-    public function testMergeConflictCommentFailureIsRetriedAndEscalates(): void
-    {
-        // The comment is posted before the sticky transition, so a comment-write failure leaves the job
-        // waiting and the next poll posts the comment and escalates (the author is never left unnotified).
-        $request = $this->publishedJob();
-        $this->transport->pullRequests['acme/repo#70']['mergeable'] = false;
-        $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'dirty';
-        $this->transport->crashBefore = 'comment';
-        try {
-            $this->ci()->poll($request);
-            self::fail('The injected comment crash must surface as an uncertain outcome.');
-        } catch (\RuntimeException $e) {
-            self::assertStringContainsString('reconciliation', $e->getMessage());
-        }
+        self::assertSame(1, $this->store->publicationCount('acme/repo', 'ci-conflict-resolve:'.$request->jobId.':'));
         self::assertSame([], $this->transport->comments['acme/repo#70'] ?? []);
-        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($request->jobId)['state'] ?? null);
-
-        self::assertSame(Store::AWAITING_ACTION, $this->ci()->poll($request));
-        self::assertSame('merge_conflict', $this->store->job($request->jobId)['diagnostics']['ci']['classification'] ?? null);
-        self::assertCount(1, $this->transport->comments['acme/repo#70']);
     }
 
-    public function testMergeConflictCommentReconciliationDoesNotDuplicate(): void
+    public function testMergeConflictCeilingFallsBackToAwaitingAction(): void
     {
-        // The comment lands but the process crashes before the transition; the next poll reaches the
-        // comment path again on the same head and must reconcile the marker rather than re-post.
         $request = $this->publishedJob();
         $this->transport->pullRequests['acme/repo#70']['mergeable'] = false;
         $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'dirty';
-        $this->transport->crashAfter = 'comment';
-        try {
-            $this->ci()->poll($request);
-            self::fail('The injected comment crash must surface as an uncertain outcome.');
-        } catch (\RuntimeException $e) {
-            self::assertStringContainsString('reconciliation', $e->getMessage());
-        }
-        self::assertCount(1, $this->transport->comments['acme/repo#70']);
-        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($request->jobId)['state'] ?? null);
+        $config = new CiConfig(conflictResolveAttempts: 0);
 
-        self::assertSame(Store::AWAITING_ACTION, $this->ci()->poll($request));
-        self::assertSame('merge_conflict', $this->store->job($request->jobId)['diagnostics']['ci']['classification'] ?? null);
-        self::assertCount(1, $this->transport->comments['acme/repo#70']);
+        self::assertSame(Store::AWAITING_ACTION, $this->ci($config)->poll($request));
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state']);
+        self::assertSame('merge_conflict_ceiling', $job['diagnostics']['ci']['classification'] ?? null);
+        self::assertFalse($job['fix_run_requested']);
+        $comments = $this->transport->comments['acme/repo#70'] ?? [];
+        self::assertCount(1, $comments, 'The ceiling fallback posts one author-visible comment.');
+        self::assertStringContainsString('could not resolve this pull request\'s merge conflict within its attempt limit', $comments[0]['body'] ?? '');
+    }
+
+    public function testMergeConflictCeilingCountsAttemptsPerJobAcrossHeads(): void
+    {
+        $request = $this->publishedJob();
+        $this->transport->pullRequests['acme/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'dirty';
+        $config = new CiConfig(conflictResolveAttempts: 1);
+
+        // A prior conflict-resolution attempt was already recorded for this job on an earlier head
+        // (each attempt produces a new head, so the counter must be per job, not per head).
+        $prior = str_repeat('a', 40);
+        $this->store->beginPublication('acme/repo', 'ci-conflict-resolve:'.$request->jobId.':'.$prior, $request->jobId, 'conflict_resolve', ['head' => $prior], $this->now);
+        $this->store->confirmPublication('acme/repo', 'ci-conflict-resolve:'.$request->jobId.':'.$prior, ['head' => $prior], $this->now);
+
+        self::assertSame(Store::AWAITING_ACTION, $this->ci($config)->poll($request));
+        self::assertSame('merge_conflict_ceiling', $this->store->job($request->jobId)['diagnostics']['ci']['classification'] ?? null);
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertFalse($job['fix_run_requested']);
     }
 
     public function testMarkReadyRechecksMergeabilityAgainstBaseMove(): void

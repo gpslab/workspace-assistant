@@ -9,9 +9,10 @@
  * one is covered by phpunit. This plugin therefore holds no such logic: it starts the PHP hooks with the
  * engine-neutral input and turns their deny into `effect: "deny"` with the reason the hook produced.
  *
- * Every run starts the secret guard: `guard(event)` runs `bin/secret-guard-hook.php` with the command
- * alone, denies a call that carries a secret and lets every ordinary command pass. The rule itself is
- * `src/SecretGuard.php`; this file only starts the hook and translates its deny.
+ * Every run starts the guard: `guard(event)` runs `bin/secret-guard-hook.php` with the command
+ * alone, denies a call that carries a secret or that would chown/chmod/chgrp the shared `.git`
+ * (`src/Coder/GitMetadataGuard.php`, after `src/SecretGuard.php`), and lets every ordinary command
+ * pass. This file only starts the hook and translates its deny.
  *
  * Gate mode — the run carries a gate kind (the `pm` and `review` modes, and the epic runs, which are
  * those two modes with the gate kind of the run kind): after the guard it dumps the session history and
@@ -56,6 +57,9 @@ const RUN_ENV = "WORKSPACE_ASSISTANT_GATE_RUN_ID";
 const PHP_ENV = "WORKSPACE_ASSISTANT_GATE_PHP";
 const REVIEW_ENV = "WORKSPACE_ASSISTANT_REVIEW_COMMIT_GATE";
 const GIT_PHP_ENV = "WORKSPACE_ASSISTANT_PHP";
+
+/** Read-only diagnosis runs: set to "1" they deny every tool call (see GitHooks::DIAGNOSIS_ENV). */
+const DIAGNOSIS_ENV = "WORKSPACE_ASSISTANT_DIAGNOSIS";
 
 /** What the model sees when the shim or a hook fails without a reason of its own. */
 const FAILURE_REASON = "The command was blocked: the gate failed.";
@@ -161,8 +165,9 @@ function runHook(script, args, input, failure = FAILURE_REASON) {
 }
 
 /**
- * The secret guard of every run, with or without a gate kind: the hook denies a command that carries a
- * secret and allows every ordinary one. No session history is read: the guard needs none.
+ * The guard of every run, with or without a gate kind: the hook denies a command that carries a
+ * secret or that would chown/chmod/chgrp the shared `.git`, and allows every ordinary one. No session
+ * history is read: the guard needs none.
  *
  * @param {any} event
  * @returns {Decision}
@@ -331,7 +336,16 @@ export default {
      */
     setup(ctx) {
         ctx.permission.hook("evaluate", (event) => {
-            if (event === null || typeof event !== "object" || event.action !== "shell") {
+            if (event === null || typeof event !== "object") {
+                return undefined;
+            }
+            // A read-only diagnosis run denies every tool call, shell or not, before any other check:
+            // its prompt carries untrusted failure text and it must not change files or run commands.
+            if (env(DIAGNOSIS_ENV) === "1") {
+                apply(event, {deny: true, reason: "The command was blocked: the diagnosis run is read-only."});
+                return undefined;
+            }
+            if (event.action !== "shell") {
                 return undefined;
             }
             return evaluate(ctx, event);

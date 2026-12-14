@@ -230,7 +230,7 @@ final class BotLocaleTest extends TestCase
     private static function expectedCommands(array $texts, array $english): array
     {
         $expected = [];
-        $emoji = ['new' => '🆕', 'compact' => '🗜️', 'cancel' => '⛔', 'queue' => '📋', 'stats' => '📊', 'verbose' => '🔍',
+        $emoji = ['new' => '🆕', 'compact' => '🗜️', 'cancel' => '⛔', 'queue' => '📋', 'stats' => '📊', 'coder_status' => '🩺', 'verbose' => '🔍',
             'role' => '🎭', 'model' => '🤖', 'lang' => '🌐', 'epic' => '🗺️', 'restart' => '🔄', 'help' => '❓'];
         foreach ($emoji as $command => $icon) {
             $expected[] = ['command' => $command, 'description' => $icon.' '.($texts["command.{$command}"] ?? $english["command.{$command}"])];
@@ -286,6 +286,15 @@ final class BotLocaleTest extends TestCase
         self::assertNotSame([], $commands);
         foreach ($commands as $command) {
             self::assertNotSame('', trim($command->emoji()), $command->name());
+        }
+    }
+
+    public function testEveryCommandNameFitsTelegramBotCommandFormat(): void
+    {
+        $commands = $this->router($this->makeBot(new FakeTelegram()))->commands();
+        self::assertNotSame([], $commands);
+        foreach ($commands as $command) {
+            self::assertMatchesRegularExpression('/^[a-z0-9_]{1,32}$/', $command->name(), $command->name());
         }
     }
 

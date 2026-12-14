@@ -12,7 +12,7 @@ Who calls the service, the threat model and the deliberate design decisions. Run
 ## Who calls it and why
 
 - **A small trusted group, usually one person.** A user writes to the bot in Telegram; the message goes
-  to `claude -p` in the context of the **managed repository** (`REPO_PATH`), the result is committed and
+  to the engine CLI in the context of the **managed repository** (`REPO_PATH`), the result is committed and
   pushed (unless `AUTO_COMMIT=0`), and the reply carries a commit link. The point is to edit a knowledge base or drive
   development from a phone.
 - It is a **tool around a repository**, not a component of the repository it manages. On Telegram

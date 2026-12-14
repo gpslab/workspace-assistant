@@ -9,6 +9,7 @@ use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 use GpsLab\WorkspaceAssistant\Coder\PublicationRequest;
 use GpsLab\WorkspaceAssistant\Coder\Store;
+use GpsLab\WorkspaceAssistant\Log;
 
 /**
  * Trusted review feedback for one standalone coder pull request.
@@ -21,16 +22,22 @@ use GpsLab\WorkspaceAssistant\Coder\Store;
  *
  * The polling pass collects trusted findings from a ready pull request, skips non-blocking findings
  * (those whose body opens with a non-blocking severity label) at collection, and drives a bounded,
- * idempotent coder fix run for the remaining blocking findings, mirroring the CI pass. A rebuttal
- * requires engine judgement and stays on the engine-mediated path (`respond()` / `dispute()`), never an
- * autonomous controller verdict.
+ * idempotent coder fix run for the remaining blocking findings, mirroring the CI pass. A trusted
+ * top-level `changes_requested` review that landed on an already-outdated commit is additionally
+ * flagged with one idempotent coder comment on the pull request, so the stale-review state is never
+ * invisible to a human. A rebuttal requires engine judgement and stays on the engine-mediated path
+ * (`respond()` / `dispute()`), never an autonomous controller verdict.
  */
 final readonly class ReviewController
 {
     /** @var \Closure():int */
     private \Closure $clock;
 
-    /** @param \Closure():int|null $clock */
+    /** @var \Closure(string):void */
+    private \Closure $logger;
+
+    /** @param \Closure():int|null $clock
+     *  @param \Closure(string):void|null $logger */
     public function __construct(
         private Store $store,
         private IdentityRouter $clients,
@@ -38,8 +45,12 @@ final readonly class ReviewController
         private ReviewTrust $trust,
         private Config $config,
         ?\Closure $clock = null,
+        ?\Closure $logger = null,
     ) {
         $this->clock = $clock ?? time(...);
+        $this->logger = $logger ?? static function (string $message): void {
+            Log::line($message);
+        };
     }
 
     /**
@@ -59,7 +70,7 @@ final readonly class ReviewController
             $this->assertFindingTrusted($finding);
         }
         if ($reviewBody !== null) {
-            $error = $this->trust->reviewerMarkerError($this->trust->reviewerLogin, $reviewBody, $runId ?? '', $collectedHead);
+            $error = $this->trust->reviewerMarkerError($this->trust->reviewerLogin(), $reviewBody, $runId ?? '', $collectedHead);
             if ($error !== null) {
                 throw new \InvalidArgumentException($error);
             }
@@ -116,24 +127,45 @@ final readonly class ReviewController
             throw new \RuntimeException('The coder pull request has no resolvable head SHA.');
         }
 
-        $findings = $this->collectFindings($repository, $number, $head);
-        if ($findings !== []) {
-            $this->collect($request->jobId, $head, $findings);
+        $collected = $this->collectFindings($request->jobId, $repository, $number, $head);
+        if ($collected['findings'] !== []) {
+            $this->collect($request->jobId, $head, $collected['findings']);
+        }
+        // Start the fix run for the active blocking findings first, so a failure to flag a stale
+        // review (a supplementary coder comment) can never prevent the fix run from starting.
+        $state = $this->requestFixes($request, $repository, $head);
+        foreach ($collected['stale_reviews'] as $stale) {
+            $this->publication->respondToStaleReview($request, $stale['review_id'], $stale['old_sha'], $head);
         }
 
-        return $this->requestFixes($request, $repository, $head);
+        return $state;
     }
 
     /**
-     * @return list<Finding> trusted findings of the ready pull request, in source order
+     * Collect the trusted findings of the ready pull request in source order, plus the trusted
+     * top-level `changes_requested` reviews whose `commit_id` no longer equals the current head and
+     * that were never acted on.
+     *
+     * @return array{findings: list<Finding>, stale_reviews: list<array{review_id:string, old_sha:string}>}
      */
-    private function collectFindings(string $repository, int $number, string $head): array
+    private function collectFindings(int $jobId, string $repository, int $number, string $head): array
     {
+        $processed = array_fill_keys($this->store->processedEventKeys($jobId), true);
         $findings = [];
+        $staleReviews = [];
         foreach ($this->clients->polling()->reviews($repository, $number) as $review) {
             $finding = $this->findingFromReview($review, $head);
             if ($finding !== null && !self::isNonBlocking($finding->body)) {
                 $findings[] = $finding;
+            }
+            // A trusted top-level `changes_requested` review bound to a non-head commit is stale: its
+            // finding is still collected as outdated below, but the PR must also carry one coder comment
+            // so the stale-review state is not invisible to a human. A review that already drove a fix
+            // run against its own commit is deliberately skipped — the coder has acted on it, so it is
+            // not the "landed after the head moved" race #375 describes.
+            if ($finding !== null && $finding->outdated
+                && !isset($processed['review:finding:'.$jobId.':'.$finding->commitId.':'.$finding->id])) {
+                $staleReviews[] = ['review_id' => $finding->sourceId, 'old_sha' => $finding->commitId];
             }
         }
         foreach ($this->clients->polling()->reviewComments($repository, $number) as $comment) {
@@ -143,7 +175,7 @@ final readonly class ReviewController
             }
         }
 
-        return $findings;
+        return ['findings' => $findings, 'stale_reviews' => $staleReviews];
     }
 
     /** @param array<string, mixed> $review */
@@ -221,14 +253,22 @@ final readonly class ReviewController
     private function requestFixes(PublicationRequest $request, string $repository, string $head): ?string
     {
         $processed = array_fill_keys($this->store->processedEventKeys($request->jobId), true);
-        $ids = [];
+        $findings = [];
         foreach ($this->store->activeFindings($request->jobId, $head) as $finding) {
             if (!isset($processed[self::eventKey($request, $head, $finding->id)])) {
-                $ids[] = $finding->id;
+                $findings[] = $finding;
             }
         }
-        if ($ids === []) {
+        if ($findings === []) {
             return null;
+        }
+        $ids = array_map(static fn (Finding $finding): string => $finding->id, $findings);
+        // Pre-fetch the base over HTTPS so a fix run that merges it verifies against a fresh ref (the
+        // merge is optional, so a failed pre-fetch is tolerated here — unlike the merge-conflict path).
+        try {
+            $this->clients->forAction(IdentityRouter::FETCH)->fetch($repository, $this->publication->baseBranch(), $request->worktree);
+        } catch (\Throwable $e) {
+            ($this->logger)("warning: coder review fix-run base pre-fetch failed for {$repository}: ".$e->getMessage());
         }
         // Request first: when the row does not change (lease mismatch or cancellation) the findings
         // must not be consumed, so a later poll on this head can still start the fix run.
@@ -247,8 +287,24 @@ final readonly class ReviewController
         foreach ($ids as $id) {
             $this->store->recordProcessedEvent($repository, self::eventKey($request, $head, $id), $request->jobId, ($this->clock)());
         }
+        // Acknowledge each accepted inline review comment only after the fix run really started.
+        foreach ($findings as $finding) {
+            if ($finding->sourceType === Finding::SOURCE_REVIEW_COMMENT) {
+                $this->reactToFinding($repository, $finding);
+            }
+        }
 
         return Store::RUNNING;
+    }
+
+    /** Best-effort 👀 on one accepted inline review comment; a failure is logged, never thrown. */
+    private function reactToFinding(string $repository, Finding $finding): void
+    {
+        try {
+            $this->clients->forAction(IdentityRouter::REACT)->reactToReviewComment($repository, (int) $finding->sourceId);
+        } catch (\Throwable $e) {
+            ($this->logger)("warning: coder review could not react 👀 on the inline review comment '{$finding->id}': ".$e->getMessage());
+        }
     }
 
     /** The controller's own lease token, read directly from storage; the worker never receives it. */

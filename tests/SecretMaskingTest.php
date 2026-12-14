@@ -109,6 +109,19 @@ final class SecretMaskingTest extends TestCase
         self::assertStringNotContainsString('snake', $caption);
     }
 
+    public function testReplyMarkupStringsAreMasked(): void
+    {
+        $tg = new TransportRecordingTelegram();
+
+        $tg->sendText(1, 'pick one', ['inline_keyboard' => [[
+            ['text' => self::SECRET, 'callback_data' => 'fork:7:'.self::SECRET],
+        ]]]);
+
+        $markup = $tg->requests[0]['params']['reply_markup'];
+        self::assertSame('[REDACTED]', $markup['inline_keyboard'][0][0]['text']);
+        self::assertSame('fork:7:[REDACTED]', $markup['inline_keyboard'][0][0]['callback_data']);
+    }
+
     public function testCallMasksTextOfEditMessageTextBeforeTheTransport(): void
     {
         $tg = new TransportRecordingTelegram();

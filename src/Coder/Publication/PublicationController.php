@@ -32,6 +32,12 @@ final class PublicationController
         $this->clock = $clock ?? time(...);
     }
 
+    /** The configured base branch (``CODER_BASE_BRANCH``), the ref the controller pre-fetches for fix runs. */
+    public function baseBranch(): string
+    {
+        return $this->config->baseBranch;
+    }
+
     /** @return array{pull_request:array<string, mixed>, response:array<string, mixed>} */
     public function publish(PublicationRequest $request, string $title, string $body): array
     {
@@ -258,6 +264,50 @@ final class PublicationController
                 return null;
             },
             fn (): array => $this->github(IdentityRouter::COMMENT)->comment($this->repository($request), $issue, $body),
+        );
+    }
+
+    /**
+     * Publish one idempotent, coder-authored comment on the associated pull request (where the review
+     * lives) flagging a trusted top-level `changes_requested` review that landed on an already-outdated
+     * commit. The idempotency key and marker carry the review id only — not the head and not a message
+     * hash — so a later head shift never produces a second comment for the same review, and a re-poll or
+     * crash reconciles the already-posted comment. The marker is author-checked: a forged marker from any
+     * other author is ignored, never treated as our publication.
+     *
+     * @return array<string, mixed>
+     */
+    public function respondToStaleReview(PublicationRequest $request, string $reviewId, string $oldSha, string $newSha): array
+    {
+        if (preg_match('/^\d+$/', $reviewId) !== 1) {
+            throw new \InvalidArgumentException("A stale-review comment needs a numeric review id, not '{$reviewId}'.");
+        }
+        if (preg_match('/^[0-9a-f]{40}$/', $oldSha) !== 1 || preg_match('/^[0-9a-f]{40}$/', $newSha) !== 1) {
+            throw new \InvalidArgumentException('A stale-review comment needs two well-formed 40-hex SHAs.');
+        }
+        $number = $this->associatedPr($request);
+        $key = "coder-publication:{$request->jobId}:stale-review:{$reviewId}";
+        $marker = '<!-- openronin:stale-review:'.$request->jobId.':'.$reviewId.' -->';
+        $body = self::BOT_MARKER."\n".$marker."\n".
+            "This review was left against an outdated commit {$oldSha}; the current head is {$newSha}. Re-review the current head.";
+        $coderLogin = $this->clients->coder->selfLogin();
+
+        return $this->operation($request, IdentityRouter::COMMENT, $key, ['pull_request' => $number, 'review' => $reviewId, 'marker' => $marker],
+            function () use ($request, $number, $marker, $coderLogin): ?array {
+                foreach ($this->github(IdentityRouter::PR_FIND)->comments($this->repository($request), $number) as $comment) {
+                    if (!str_contains((string) ($comment['body'] ?? ''), $marker)) {
+                        continue;
+                    }
+                    // Reconcile only a comment authored by the coder with the compatibility marker; a
+                    // forged marker from any other author is ignored, never treated as our publication.
+                    if (self::coderCommentError($coderLogin, (string) ($comment['user']['login'] ?? ''), (string) ($comment['body'] ?? '')) === null) {
+                        return $comment;
+                    }
+                }
+
+                return null;
+            },
+            fn (): array => $this->github(IdentityRouter::COMMENT)->comment($this->repository($request), $number, $body),
         );
     }
 

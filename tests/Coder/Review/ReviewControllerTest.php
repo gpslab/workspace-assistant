@@ -21,7 +21,7 @@ final class ReviewControllerTest extends PublicationTestCase
     private const string A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
     private const string B = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
-    private function reviewController(int $maxDisputes = 3, ?ReviewTrust $trust = null): ReviewController
+    private function reviewController(int $maxDisputes = 3, ?ReviewTrust $trust = null, ?\Closure $logger = null): ReviewController
     {
         return new ReviewController(
             $this->store,
@@ -30,9 +30,10 @@ final class ReviewControllerTest extends PublicationTestCase
                 $this->store, $this->clients, new \GpsLab\WorkspaceAssistant\Coder\Publication\DiffGuard([]),
                 new \GpsLab\WorkspaceAssistant\Coder\Publication\Config('master'), fn (): int => $this->now,
             ),
-            $trust ?? new ReviewTrust('human', 'reviewer', 'coder'),
+            $trust ?? new ReviewTrust('human', $this->clients),
             new Config($maxDisputes),
             fn (): int => $this->now,
+            $logger,
         );
     }
 
@@ -394,6 +395,22 @@ final class ReviewControllerTest extends PublicationTestCase
         ));
     }
 
+    public function testPollPreFetchesTheBaseBeforeRequestingAFixRun(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviews['acme/repo#70'] = [self::review(42, 'reviewer', $request->head, 'Fix this review.')];
+
+        self::assertSame(Store::RUNNING, $this->reviewController()->poll($request));
+
+        $fetches = array_values(array_filter(
+            $this->transport->calls,
+            static fn (array $call): bool => $call['action'] === 'fetch',
+        ));
+        self::assertCount(1, $fetches, 'A finding fix run pre-fetches the base so an optional base merge verifies against a fresh ref.');
+        self::assertSame('master', $fetches[0]['parameters']['base_ref'] ?? null);
+        self::assertTrue($this->store->job($request->jobId)['fix_run_requested'] ?? false);
+    }
+
     public function testPollSkipsUntrustedAuthors(): void
     {
         $request = $this->publishedReadyJob();
@@ -462,6 +479,167 @@ final class ReviewControllerTest extends PublicationTestCase
         self::assertTrue($findings[0]->outdated, 'A comment on an older SHA with no original_commit_id must be marked outdated.');
     }
 
+    public function testPollFlagsAStaleTopLevelReviewOnThePullRequest(): void
+    {
+        $request = $this->publishedReadyJob();
+        $old = self::B;
+        $this->transport->reviews['acme/repo#70'] = [self::review(42, 'reviewer', $old, 'Fix this review.')];
+
+        self::assertNull($this->reviewController()->poll($request));
+
+        // Exactly one coder comment lands on the PR (where the review lives), never on the issue.
+        $prComments = $this->transport->comments['acme/repo#70'] ?? [];
+        self::assertCount(1, $prComments);
+        self::assertSame('coder', $prComments[0]['user']['login']);
+        // The body is fixed: two SHAs only, so no raw review body reaches the PR.
+        self::assertSame(
+            PublicationController::BOT_MARKER."\n<!-- openronin:stale-review:{$request->jobId}:42 -->\n".
+                "This review was left against an outdated commit {$old}; the current head is {$request->head}. Re-review the current head.",
+            $prComments[0]['body'],
+        );
+        // The comment goes on the PR, never the issue: the issue keeps only its own publish notification.
+        foreach ($this->transport->comments['acme/repo#7'] ?? [] as $issueComment) {
+            self::assertStringNotContainsString('stale-review', (string) ($issueComment['body'] ?? ''));
+        }
+    }
+
+    public function testPollFlagsOnlyTheStaleReviewNotEachInlineComment(): void
+    {
+        $request = $this->publishedReadyJob();
+        $old = self::B;
+        $this->transport->reviews['acme/repo#70'] = [self::review(42, 'reviewer', $old, 'Fix this review.')];
+        $this->transport->reviewComments['acme/repo#70'] = [
+            self::reviewComment(51, 'reviewer', $old, 'Line one.'),
+            self::reviewComment(52, 'reviewer', $old, 'Line two.'),
+            self::reviewComment(53, 'reviewer', $old, 'Line three.'),
+        ];
+
+        self::assertNull($this->reviewController()->poll($request));
+
+        // Only the review-level comment; a stale review with inline comments must not produce N+1 comments.
+        self::assertCount(1, $this->transport->comments['acme/repo#70'] ?? []);
+    }
+
+    public function testStaleReviewCommentIsIdempotentAcrossRepolls(): void
+    {
+        $request = $this->publishedReadyJob();
+        $old = self::B;
+        $this->transport->reviews['acme/repo#70'] = [self::review(42, 'reviewer', $old, 'Fix this review.')];
+        $controller = $this->reviewController();
+
+        self::assertNull($controller->poll($request));
+        self::assertNull($controller->poll($request));
+
+        self::assertCount(1, $this->transport->comments['acme/repo#70'] ?? []);
+        self::assertSame(1, $this->store->publicationCount('acme/repo', 'coder-publication:'.$request->jobId.':stale-review:'));
+    }
+
+    public function testStaleReviewCommentRecoversFromACrashWithoutDuplication(): void
+    {
+        $request = $this->publishedReadyJob();
+        $old = self::B;
+        $this->transport->reviews['acme/repo#70'] = [self::review(42, 'reviewer', $old, 'Fix this review.')];
+        $this->transport->crashAfter = 'comment';
+        $controller = $this->reviewController();
+
+        try {
+            $controller->poll($request);
+            self::fail('The injected crash must surface as an uncertain outcome.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('uncertain', $e->getMessage());
+        }
+
+        self::assertNull($controller->poll($request));
+
+        self::assertCount(1, $this->transport->comments['acme/repo#70'] ?? []);
+        self::assertSame(1, $this->store->publicationCount('acme/repo', 'coder-publication:'.$request->jobId.':stale-review:'));
+    }
+
+    public function testStaleReviewCommentIsKeyedByReviewIdNotHead(): void
+    {
+        $request = $this->publishedReadyJob();
+        $old = self::B;
+        $this->transport->reviews['acme/repo#70'] = [self::review(42, 'reviewer', $old, 'Fix this review.')];
+
+        $this->reviewController()->poll($request);
+
+        // The idempotency key and durable marker carry the review id only — never the head — so a later
+        // head shift still reconciles to this single comment instead of posting another.
+        $key = 'coder-publication:'.$request->jobId.':stale-review:42';
+        $publication = $this->store->publication('acme/repo', $key);
+        self::assertNotNull($publication);
+        self::assertSame('confirmed', $publication['state']);
+        self::assertStringNotContainsString($request->head, $key);
+        self::assertStringContainsString('<!-- openronin:stale-review:'.$request->jobId.':42 -->', $this->transport->comments['acme/repo#70'][0]['body']);
+    }
+
+    public function testStaleReviewCommentIgnoresAForgedMarkerFromAnotherAuthor(): void
+    {
+        $request = $this->publishedReadyJob();
+        $old = self::B;
+        $this->transport->reviews['acme/repo#70'] = [self::review(42, 'reviewer', $old, 'Fix this review.')];
+        // An attacker pre-posts the predictable marker; it must not suppress the coder's real comment.
+        /** @var list<array<string, mixed>> $forged */
+        $forged = [
+            ['id' => 999, 'body' => "forged\n<!-- openronin:stale-review:{$request->jobId}:42 -->", 'user' => ['login' => 'attacker']],
+        ];
+        $this->transport->comments['acme/repo#70'] = $forged;
+
+        $this->reviewController()->poll($request);
+
+        $comments = $this->transport->comments['acme/repo#70'] ?? [];
+        self::assertCount(2, $comments);
+        self::assertSame('coder', $comments[1]['user']['login']);
+        self::assertStringContainsString('Re-review the current head.', $comments[1]['body']);
+    }
+
+    public function testPollDoesNotFlagAStaleReviewThatAlreadyDroveAFixRun(): void
+    {
+        $request = $this->publishedReadyJob();
+        $old = self::B; // the commit the review was left against, now outdated
+        $this->transport->reviews['acme/repo#70'] = [self::review(42, 'reviewer', $old, 'Fix this review.')];
+        // The review already drove a fix run against its own commit, so it is not the "landed after the
+        // head moved" race: its processed event for $old must suppress the stale-review comment.
+        $this->store->recordProcessedEvent(
+            'acme/repo', 'review:finding:'.$request->jobId.':'.$old.':review:42', $request->jobId, $this->now,
+        );
+
+        self::assertNull($this->reviewController()->poll($request));
+
+        // No stale-review comment is posted for a review the coder already acted on.
+        self::assertSame([], $this->transport->comments['acme/repo#70'] ?? []);
+        // Head-protection semantics are unchanged: the finding is still collected as outdated.
+        $findings = $this->store->findings($request->jobId);
+        self::assertCount(1, $findings);
+        self::assertTrue($findings[0]->outdated);
+    }
+
+    public function testPollStartsAFixRunBeforeFlaggingAStaleReview(): void
+    {
+        $request = $this->publishedReadyJob();
+        $old = self::B;
+        // A stale top-level review (against $old) plus a fresh blocking review (against the current head).
+        $this->transport->reviews['acme/repo#70'] = [
+            self::review(42, 'reviewer', $old, 'Stale review.'),
+            self::review(43, 'reviewer', $request->head, 'Fresh review.'),
+        ];
+        // The stale-review comment write crashes; the fix run for the fresh finding must still start.
+        $this->transport->crashAfter = 'comment';
+
+        try {
+            $this->reviewController()->poll($request);
+            self::fail('The injected crash must surface as an uncertain outcome.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('uncertain', $e->getMessage());
+        }
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::RUNNING, $job['state']);
+        self::assertTrue($job['fix_run_requested']);
+        self::assertSame(['review:43'], $job['fix_run_evidence']['finding_ids'] ?? null);
+    }
+
     public function testPollSkipsUntrustedInlineComments(): void
     {
         $request = $this->publishedReadyJob();
@@ -486,7 +664,7 @@ final class ReviewControllerTest extends PublicationTestCase
     public function testPollAcceptsAnAllowlistedHumanButSkipsAnUnlistedHuman(): void
     {
         $request = $this->publishedReadyJob();
-        $controller = $this->reviewController(3, new ReviewTrust('human', 'reviewer', 'coder', ['trusted-human']));
+        $controller = $this->reviewController(3, new ReviewTrust('human', $this->clients, ['trusted-human']));
         $this->transport->reviews['acme/repo#70'] = [
             self::review(40, 'human', $request->head, 'Author review.'),
             self::review(41, 'trusted-human', $request->head, 'Allowlisted human review.'),
@@ -723,5 +901,87 @@ final class ReviewControllerTest extends PublicationTestCase
         // The job has moved to running; a further poll does not request another fix run.
         self::assertNull($this->reviewController()->poll($request));
         self::assertCount(1, $this->store->processedEventKeys($request->jobId));
+    }
+
+    public function testPollReactsOnEachAcceptedInlineReviewComment(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviewComments['acme/repo#70'] = [
+            self::reviewComment(43, 'reviewer', $request->head, 'Fix this comment.'),
+            self::reviewComment(44, 'reviewer', $request->head, 'And this one.'),
+        ];
+
+        self::assertSame(Store::RUNNING, $this->reviewController()->poll($request));
+
+        $reactions = $this->transport->writes('react_review_comment');
+        self::assertCount(2, $reactions);
+        self::assertSame(['43', '44'], array_map(
+            static fn (array $write): string => (string) $write['parameters']['id'],
+            $reactions,
+        ));
+        foreach ($reactions as $reaction) {
+            self::assertSame('coder', $reaction['actor']);
+        }
+    }
+
+    public function testPollDoesNotReactOnAReviewBodyFinding(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviews['acme/repo#70'] = [self::review(42, 'reviewer', $request->head, 'Fix this review.')];
+
+        self::assertSame(Store::RUNNING, $this->reviewController()->poll($request));
+
+        self::assertSame([], $this->transport->writes('react_review_comment'));
+        self::assertSame([], $this->transport->writes('react_issue'));
+    }
+
+    public function testPollDoesNotReReactAnAlreadyProcessedComment(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviewComments['acme/repo#70'] = [self::reviewComment(43, 'reviewer', $request->head, 'Fix this comment.')];
+        $this->store->recordProcessedEvent(
+            'acme/repo', 'review:finding:'.$request->jobId.':'.$request->head.':review_comment:43', $request->jobId, $this->now,
+        );
+
+        self::assertNull($this->reviewController()->poll($request));
+
+        self::assertSame([], $this->transport->writes('react_review_comment'));
+    }
+
+    public function testPollDoesNotReactWhenTheFixRunFailsToStart(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviewComments['acme/repo#70'] = [self::reviewComment(43, 'reviewer', $request->head, 'Fix this comment.')];
+        $token = $this->store->controllerLease($request->jobId, $request->workerId)['token']
+            ?? throw new \RuntimeException('The coder job is not owned by the controller.');
+        self::assertTrue($this->store->requestCancellation($request->jobId, $request->workerId, $token, 'cancelled', $this->now));
+
+        self::assertNull($this->reviewController()->poll($request));
+
+        self::assertSame([], $this->transport->writes('react_review_comment'));
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertFalse($job['fix_run_requested']);
+    }
+
+    public function testAReactionFailureIsLoggedAndDoesNotFailThePoll(): void
+    {
+        $request = $this->publishedReadyJob();
+        $this->transport->reviewComments['acme/repo#70'] = [self::reviewComment(43, 'reviewer', $request->head, 'Fix this comment.')];
+        $this->transport->httpErrors['react_review_comment'] = 500;
+        $logs = [];
+        $controller = $this->reviewController(3, null, static function (string $message) use (&$logs): void {
+            $logs[] = $message;
+        });
+
+        self::assertSame(Store::RUNNING, $controller->poll($request));
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::RUNNING, $job['state']);
+        self::assertTrue($job['fix_run_requested']);
+        self::assertCount(1, $logs);
+        self::assertStringContainsString('react', $logs[0]);
+        self::assertStringContainsString('review_comment:43', $logs[0]);
     }
 }

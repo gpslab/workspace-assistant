@@ -29,6 +29,10 @@ namespace GpsLab\WorkspaceAssistant\Coder;
  */
 final class GitNeutralizer
 {
+    /** Filename prefix of the empty git hooks directory, shared with the cleanup janitor so it never
+     *  evicts a live directory of any worker (not just this process). */
+    public const string EMPTY_HOOKS_DIR_PREFIX = 'workspace-assistant-empty-hooks-';
+
     /** Command-executing / network-redirecting keys and their safe value for the used subcommands. */
     private const array NEUTRALIZED = [
         // Hooks run for commit, push, checkout and worktree operations. Pointing core.hooksPath at a
@@ -117,7 +121,7 @@ final class GitNeutralizer
     {
         $pairs = [];
         foreach (self::NEUTRALIZED as $key => $value) {
-            $pairs[] = [$key, $value ?? self::emptyHooksDirectory()];
+            $pairs[] = [$key, $value ?? self::ensureEmptyHooksDirectory()];
         }
         $pairs[] = ['safe.directory', self::canonical($directory)];
 
@@ -212,13 +216,24 @@ final class GitNeutralizer
         return $names;
     }
 
+    /**
+     * The guaranteed-empty git hooks directory cached for this process, or null before it is created.
+     *
+     * The worker points `core.hooksPath` at this directory for its whole lifetime, so the cleanup
+     * janitor must never delete it.
+     */
+    public static function emptyHooksDirectory(): ?string
+    {
+        return self::$emptyHooks;
+    }
+
     /** A guaranteed-empty directory used to disable repository-local hooks. */
-    private static function emptyHooksDirectory(): string
+    private static function ensureEmptyHooksDirectory(): string
     {
         if (self::$emptyHooks !== null) {
             return self::$emptyHooks;
         }
-        $directory = sys_get_temp_dir().'/workspace-assistant-empty-hooks-'.bin2hex(random_bytes(16));
+        $directory = sys_get_temp_dir().'/'.self::EMPTY_HOOKS_DIR_PREFIX.bin2hex(random_bytes(16));
         if (!mkdir($directory, 0700, true) && !is_dir($directory)) {
             throw new \RuntimeException('Unable to create the empty git hooks directory.');
         }

@@ -16,6 +16,7 @@ The facts these files demonstrate are in `.claude-docs/internals.md`, section "O
 | `resume-1-instructions-alpha.ndjson`        | First run of a session with an instructions file                                              | 0         |
 | `resume-2-instructions-beta.ndjson`         | Same session via `--session`, instructions file changed between the runs                      | 0         |
 | `permission-denied-explicit-config.ndjson`  | `deny` rule in the explicit config file with `OPENCODE_DISABLE_PROJECT_CONFIG=1`              | 0         |
+| `web-tools-disabled.ndjson`                 | `websearch: false` + a top-level `permissions` deny for `webfetch`: the model has no `websearch`/`webfetch` tool, a `fetch` attempt returns `Permission denied: webfetch` | 0         |
 | `project-config-overrides-explicit.ndjson`  | Same deny, but without `OPENCODE_DISABLE_PROJECT_CONFIG`: the project `allow` wins            | 0         |
 | `plugin-deny.ndjson`                        | A plugin `permission` `evaluate` hook sets `effect: "deny"` with a message                    | 0         |
 | `plugin-throws.ndjson`                      | The same hook throws: the tool call fails                                                     | 0         |

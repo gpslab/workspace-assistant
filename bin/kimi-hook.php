@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant;
 
+use GpsLab\WorkspaceAssistant\Coder\GitMetadataGuard;
+use GpsLab\WorkspaceAssistant\Coder\OpenroninLabelGuard;
 use GpsLab\WorkspaceAssistant\Kimi\KimiHook;
 
 /*
@@ -176,6 +178,12 @@ try {
         exit(2);
     };
 
+    // A read-only diagnosis run denies every tool call, not only Bash: its prompt carries untrusted
+    // failure text and it must not change files or run commands.
+    if (getenv(GitHooks::DIAGNOSIS_ENV) === '1') {
+        $deny('The command was blocked: the diagnosis run is read-only.');
+    }
+
     // Only a shell command is gated; every other tool passes.
     if ($toolName !== 'Bash') {
         $appendRecord($record(KimiHook::OUTCOME_PASS));
@@ -187,9 +195,16 @@ try {
         throw new \RuntimeException('the Bash call carries no command');
     }
 
-    // The secret guard runs first, on every shell call: a guard deny is final and no PM gate skip is
-    // recorded for it.
+    // The guards run first, on every shell call: a guard deny is final and no PM gate skip is recorded
+    // for it. The secret guard runs, then the coder's `.git` ownership/permission guard, then the
+    // coder's `openronin:` label guard.
     $guardReason = SecretGuard::decide($command, SecretScanner::shared());
+    if ($guardReason === null) {
+        $guardReason = GitMetadataGuard::decide($command);
+    }
+    if ($guardReason === null) {
+        $guardReason = OpenroninLabelGuard::decide($command);
+    }
     if ($guardReason !== null) {
         $deny($guardReason);
     }

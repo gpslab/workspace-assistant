@@ -21,9 +21,13 @@ constructor throws when a coder route has no author, so the Bot exits with `fata
 CODER_INTAKE_AUTHOR is required when a repository is routed to coder.`
 
 **Required to enable the controller pass.** These wire the publication, lifecycle, CI and trusted-review
-controllers. Missing or invalid `CODER_GITHUB_*`/`CODER_REVIEWER_GITHUB_*`, equal coder/reviewer logins or
-a failed repository probe log `warning: coder controller pass disabled` and keep the Bot running — only
-the controller pass is off; intake still starts and keeps creating jobs:
+controllers. Missing `CODER_GITHUB_*`/`CODER_REVIEWER_GITHUB_*` credentials or an empty
+`CODER_INTAKE_AUTHOR` log `warning: coder controller pass disabled` and keep the Bot running — only the
+controller pass is off; intake still starts and keeps creating jobs. The GitHub identity and read-access
+checks (distinct coder/reviewer logins, repository probes) run lazily on the first pass rather than at
+startup, so a transient GitHub outage makes the pass skip with a single warning and retry with backoff
+until GitHub answers, while a definitive refusal (a bad token, a lost repository, or equal
+coder/reviewer logins) hard-disables the pass with a single log:
 
 - `REPOSITORY_EXECUTORS` — at least one `owner/repository:coder` entry; empty (the default) disables
   the controller pass (`Coder\ControllerDriver::fromEnv()` returns `null`).
@@ -119,7 +123,10 @@ stable integer ids. Job rows retain repository, issue and pull-request numbers, 
 session id, current head, diagnostics, progress, errors, retry/dispute counters, cancellation and
 lease history. The generic `job()`/`jobs()` read model omits worker and controller lease tokens; only
 `assign()` returns a newly issued worker token to its owner. Processed intake keys are unique per
-repository; retry and dispute records are separate rows and never implicitly change job state.
+repository; retry and dispute records are separate rows and never implicitly change job state. A
+`retry_after` column records the moment a limit-parked job may next be assigned; `assign()` skips it
+until then. Durable Telegram notification requests live in the separate `coder_notifications` table
+(never a `coder_job_events` kind, whose CHECK stays `('retry','dispute')`).
 
 ## Lifecycle and leases
 
@@ -159,12 +166,52 @@ Publication, pull-request
 binding, the final `waiting_ci_review` transition, readiness, response and label operations are
 authorized by the controller lease; terminal label cleanup, branch deletion, author cancellation and
 terminal release accept the same controller identity. A job with neither a publication request nor a
-PR keeps the original crash reconciliation and requeue. Terminal states never return to assignment.
+PR keeps the original crash reconciliation and requeue. Terminal states never return to assignment,
+except via the `resumeJob()` maintainer override (`Store::resumeJob()`, invoked by `bin/coder-resume.php`).
 
 A worker's local commit is not `done`. The worker persists a `PublicationRequest`, moves to
 `awaiting_action` and returns the worker id, lease generation and lease token only in the in-memory
 hand-off. The token is excluded from the diagnostic array. `done` is reserved for a merged pull
 request; local execution alone never reaches it.
+
+## Worker pool and concurrency limits
+
+The standalone worker command (`bin/coder-worker.php`) is a configurable pool. `CODER_WORKERS`
+(default `1`) is the number of worker processes the command forks; each worker owns a distinct,
+slot-scoped instance lock and persisted identity (slot 1 keeps the historical `coder-worker.lock` /
+`coder-worker.id` files; further slots use `coder-worker-<slot>` files) and runs its own
+`WorkerRunner` loop against the shared durable store. Each worker keeps the one-active-job and
+one-active-PR invariants: the unique indexes on `coder_jobs(worker_id)` and
+`coder_jobs(worker_id, pull_request_number)` still hold, so no worker ever runs two engines or two
+pull requests at once. After forking, every child reconnects its own PDO connection (a fork inherits
+the parent's connection, which must never be shared); the parent only forwards `SIGTERM`/`SIGINT` to
+its children and aggregates their exit codes. Only slot 1 runs the cleanup janitor, keeping the
+tmpDir age/size sweeps single-threaded while sibling workers may hold live engine processes.
+
+`Store::assign()` enforces two optional, transactional concurrency limits inside the same immediate
+transaction that leases the job, so simultaneous dispatch from independent workers can never
+oversubscribe either limit. `CODER_MAX_CONCURRENT_JOBS` caps the number of concurrently running
+engine jobs — only the resource-holding `starting` and `running` states, where a worker holds the
+slot and an engine is executing — across all repositories; `CODER_MAX_CONCURRENT_JOBS_PER_REPOSITORY`
+caps them per repository. `reconciling` (no worker), `waiting_ci_review` and `awaiting_action`
+(controller-owned, no worker and no engine) are deliberately excluded, so a PR waiting for review or
+a human decision never blocks dispatch. Both limits are empty (unlimited) by default — with one
+worker the per-worker capacity is the effective limit — and a non-empty value must be a positive
+integer (a typo fails fast, never reads as unlimited). Fix runs re-lease already-active jobs, so they
+never change the active count and are not gated by these limits. The limits are a capacity bound,
+never a substitute for the resource admission budgets: a worker slot can be free while the global or
+per-repository limit still blocks the next assignment.
+
+Waiting CI/review, `awaiting_action`, reconciliation, or a stuck pull request consumes only its own
+slot: the publication-request boundary releases the worker slot (`worker_id` cleared, the worker's
+`active_job_id` dropped), so a controller-owned job never blocks sibling workers from dispatching.
+The per-run worktree, branch, session, cursor, PID/PGID, lease, diagnostics and credential scope stay
+job-local; parallel jobs use the named reviewer/coder clients and their independent `selfLogin`
+caches, never mutable global `GH_TOKEN`/`GH_CONFIG_DIR` (see "Controller-only GitHub publication").
+
+The repository default remains one worker, an empty intake allowlist, and no worker auto-start.
+Production enablement up to three workers belongs only to M3 (a maintainer operation), and this PR
+claims no measured production limits.
 
 ## Worker check gates
 
@@ -183,6 +230,24 @@ exit logs a warning, but it does not fail the job. The classification is keyed o
 (the full set's test record), never on a global `composer test` argv predicate, so a targeted
 `composer test` stays blocking. The full CI run on the published PR is the authoritative test gate, and
 a red CI already drives a fix run via `CiController` (`regression`).
+
+## Coder engine and web tools
+
+The standalone coder picks its engine from `CODER_ENGINE`, else `ENGINE` in the coder env file, else
+claude (see `Coder\Config`). When it runs `ENGINE=opencode`, the coder run disables the two built-in
+web tools — `websearch` and `webfetch` — so a headless `--standalone` run can never trigger OpenCode's
+interactive "select a web search provider" prompt (which a `--standalone` run cancels as a run-level
+`error` and lands the job in `failed` despite the work being done) and so the model cannot call
+`webfetch`/`fetch` directly. `disableWebTools` is set only on the opencode params the coder builds
+(`Coder\Worker::runner()`), so this is **opencode-only** — the assistant's (bot) chat path keeps
+`websearch`/`webfetch`, and a Kimi or Claude coder run is unaffected (their web-search tools are not
+disabled). The flag is threaded `EngineRunnerParams` → `EngineRunnerFactory` → `OpencodeRunner` →
+`OpencodeConfigRenderer`, and only touches `explicit.json`: it adds `websearch: false` plus a top-level
+`permissions` deny `{"action":"webfetch","resource":"*","effect":"deny"}`; `opencode.json` still renders
+only `instructions`. Both keys are accepted by OpenCode 2.3.0, and the deny turns a `webfetch`/`fetch`
+attempt into a tool-level `Permission denied: webfetch` that does not drop the run (verified in
+`tests/fixtures/opencode/run/web-tools-disabled.ndjson`, see internals.md "OpenCode (verified facts)").
+The `shell` tool stays available, so this disables the web *tools*, not all outbound network access.
 
 ## Controller-only GitHub publication
 
@@ -204,17 +269,23 @@ Each `NamedGithubClient` has its own expected login, credential provider and `se
 identity selection calls `putenv()` or mutates process-global authorization. The coder token's rerun
 capability is read from the token itself, never declared in `.env`:
 `NamedGithubClient::selfScopes()` calls the `self_scopes` action (`gh api user -i`) and parses the
-`x-oauth-scopes` header. `ControllerFactory::fromEnv()` performs startup validation:
-the reviewer and coder logins must be distinct (an account cannot request changes on its own pull
-request); the human may coincide with either, so full role separation is opt-in, and a warning names
-the coinciding pair. Both clients must complete non-mutating repository
-probes. These probes establish current read access only; they do not claim
-to prove every future write permission. Read-only polling explicitly selects the coder client. A
-non-fatal startup probe (outside the fail-fast validation) then reads `selfScopes()` and caches a
-three-state rerun capability — `can` (the header carries `workflow`), `cannot` (the header is present
-without `workflow`) or `unknown` (the header is absent, i.e. a fine-grained PAT, or the probe errored,
-which is only logged); a failure never disables the lane. The capability is read once, at startup, so
-a change to the coder token's scopes is picked up only after a bot restart.
+`x-oauth-scopes` header. `ControllerFactory::fromEnv()` composes the clients and controllers without
+performing the identity and read-access validation: the reviewer and coder logins must be distinct (an
+account cannot request changes on its own pull request), the human may coincide with either (full role
+separation is opt-in, and a warning names the coinciding pair), and both clients must complete
+non-mutating repository probes. These checks live in a lazy `StartupValidation` that `ControllerDriver`
+runs on the first pass, so composing the lane never touches the network; only an empty
+`CODER_INTAKE_AUTHOR` still fails fast at composition. On the first pass a transient self/probe failure
+skips the pass with a single warning and retries with backoff (`GithubTransientException`), while a
+definitive refusal — a 4xx status or equal reviewer/coder logins — hard-disables the pass with a single
+log (`GithubPermanentException`). The probes establish current read access only; they do not claim to
+prove every future write permission. Read-only polling explicitly selects the coder client. A
+non-fatal probe, resolved lazily by `CiController::rerunCapability()` on first use (after the startup
+validation has answered), reads `selfScopes()` and caches a three-state rerun capability — `can` (the
+header carries `workflow`), `cannot` (the header is present without `workflow`) or `unknown` (the header
+is absent, i.e. a fine-grained PAT, or the probe errored, which is only logged); a failure never disables
+the lane. The capability is read once on first use and cached for the process, so a change to the coder
+token's scopes is picked up only after a bot restart.
 
 `Coder\Github\IdentityRouter` also names a `REACT` action that, like every other coder write, always
 selects the coder client and can never select the reviewer. It backs three coder-only reaction methods on
@@ -227,7 +298,16 @@ the coder client: `reactToIssue`, which POSTs `content=eyes` to
 when it creates a job, fire-and-forget (a failure is logged, never thrown, and intake proceeds). A
 lease-free mention-reaction pass (`Coder\Review\MentionReactor`, next to the `LabelReconciler` pass)
 reads each active job's PR issue comments and posts `reactToIssueComment` exactly once per trusted
-`@coder` mention, gated by a durable comment-reacted marker written only after the POST succeeds.
+`@coder` mention, gated by a durable comment-reacted marker written only after the POST succeeds. The
+trusted review loop calls `reactToReviewComment`: after `requestFixRun` succeeds for freshly accepted
+findings, `ReviewController` reacts 👀 on each new inline review comment
+(`sourceType === SOURCE_REVIEW_COMMENT`). The reaction is fire-and-forget and best-effort — a failure is
+logged as a warning and never fails the loop — with no durable retry or dedup table, so a comment whose
+reaction failed is not retried later. A `changes_requested` review object (`SOURCE_REVIEW`) is never
+reacted, and an already-processed comment is never re-reacted. The 👀 is the coder account's own
+reaction, so it is a meaningful "took it into work" signal only when the coder account differs from the
+comment's author; `human == coder` makes it the author reacting on their own comment, harmless but
+meaningless.
 
 Immediately before every push, pull-request operation, readiness change, label operation and coder
 comment, the controller rechecks the exact controller lease token and worker, cancellation state, stored and
@@ -317,9 +397,12 @@ must start with `#<N>:` for the job's issue number, and a missing prefix or a wr
 with no amend, rebase or filter-branch. A job created before this grammar shipped carries the worker's
 legacy `Coder job <jobId>` subject on its branch, and a fix run or recovery keeps that commit in
 `baseHead..HEAD`, so `reconcile()` also accepts the exact legacy `Coder job <jobId>` subject (author
-still gated); new commits always use the `#<N>: <description>` grammar. Only the issue-number prefix is
-gated; description quality is instructed through the prompt and never checked, and the worker never
-generates a description from the diff.
+still gated); new commits always use the `#<N>: <description>` grammar. A merge commit (more than one
+parent, read from `%P`) is exempt from the subject gate — the engine's `git merge` carries the default
+"Merge …" subject — but its author and `Co-authored-by` trailers are still gated; the foreign base
+commits the merge brought in are excluded by the base-head advancement, never by this check. Only the
+issue-number prefix is gated; description quality is instructed through the prompt and never checked, and
+the worker never generates a description from the diff.
 
 Commit co-authorship is configured the same worktree-scoped way. `Coder\Config` reads the
 comma-separated `CODER_COMMIT_TRAILERS` list of `Name <email>` entries (default empty, disabled) and
@@ -349,6 +432,51 @@ feature was enabled stops appending trailers once the operator turns it off.
 These measures reduce but do not replace OS-user separation and file-permission boundaries, which M1
 verifies.
 
+## `.git` ownership guard and the worker permission model
+
+The coder worker runs under a dedicated OS permission model, never the author's account: a dedicated
+worker OS user, a member of a shared group, with the coder worktrees and the shared `.git` directory
+the linked worktrees point into setgid to that shared group. Every file and directory the worker
+creates inside them is group-owned by the shared group and stays readable and writable by both the
+author and the worker. The author owns the repository working tree; the shared group is what grants the
+worker read/write access to the shared `.git` metadata without making the worker the repository's
+owner. The concrete user and group names are an operator choice (an M1 deployment operation), never a
+package default.
+
+A stray `chown`, `chmod` or `chgrp` on the shared `.git` (or any path under it) corrupts that metadata
+and blocks the author's own pull, and a manual `git init` re-run then "fixes" it by dropping the
+worker's group access again, repeating the cycle. `Coder\GitMetadataGuard` prevents the command instead
+of repairing its damage: it runs after the secret guard on every engine shell call, on every engine —
+the OpenCode plugin and the Claude PreToolUse hook both start `bin/secret-guard-hook.php`, the Kimi
+shim starts `bin/kimi-hook.php` — so it applies to the assistant's own runs and the coder worker's runs
+alike, not only to coder jobs. It denies a command that names `.git` (or a path under it) as the target
+of `chown`, `chmod` or `chgrp`, and only when the forbidden word is in command position with `.git` in
+that command's arguments, so a commit message, a grep pattern or a chmod/chown/chgrp whose target lies
+outside `.git` (restore mode, `composer install`) is never blocked. It is a text inspection, exactly
+like the secret guard: a command the guard can read is denied fail-closed, and a command that hides its
+`.git` target through a file, an indirection or an unspelled `-R .` walk is the accepted cost. Only the
+literal `.git` path component is matched, so a chmod of a directory named `fixture.git` or of a
+`.gitignore` file is allowed.
+
+The sibling `Coder\OpenroninLabelGuard` runs at the same two hook points, after the secret guard and
+the `.git` guard, and denies a `gh`/`glab` command (in command position) that writes the `openronin:`
+label from the engine's shell — the `--add-label`/`--add-labels`/`--remove-label`/`--remove-labels`
+flags, a `label create`, or a `gh api`/`glab api` POST/DELETE on a `…/labels` endpoint. The label starts
+coding work and may be set only by the human and the epic orchestrator, so the PM/chat mode must not set
+it with a shell command. Read forms (`gh issue list --label openronin:do-it`, a `labels=` query) are
+never blocked; like the `.git` guard it is a fail-closed text inspection. As with `GitMetadataGuard`,
+this wiring does not cover the default `ENGINE=claude` run, which has no PreToolUse guard hook at all —
+a pre-existing, broader gap tracked separately.
+
+The guard is prevention, not repair, and it never chowns or chmods the shared `.git` itself (the worker
+has no sudo). Repairing an already-broken shared `.git/objects` ownership stays with the author: after
+a manual re-init or any ownership/mode repair of the shared `.git`, re-grant the worker's access before
+the next job — re-apply the shared group with group read/write and the setgid bit on `.git` and its
+contents (for example `chgrp -R <shared-group> .git`, `chmod -R g+rwX .git` and `chmod g+s` on the
+directories) — otherwise the next job fails with `.git/config: Permission denied` and self-heals
+without touching the shared `.git`. The guard and the permission model are OS-user boundaries the same
+M1 deployment operation verifies.
+
 ## Current-head CI readiness and classification
 
 `Coder\Ci\CiController` owns the `waiting_ci_review` job and decides when the standalone coder PR may
@@ -363,17 +491,43 @@ cold reviewer receives `ready_for_review`.
 
 Before it reads any checks the controller reads the PR's REST `mergeable`/`mergeable_state` from the
 already-fetched PR object and, when the PR is *definitively* conflicted (`mergeable === false` or
-`mergeable_state === 'dirty'`), escalates to `awaiting_action` with a `merge_conflict` classification
-immediately — a conflicting head never gets check runs, so the pending ceiling would otherwise be
-waited out in full. `mergeable === null` / `mergeable_state === 'unknown'` (not computed yet) and
-`blocked`/`unstable` are not conflicts, so a fresh push or a PR waiting on required checks keeps
-waiting. The conflict check fires during the draft phase (a never-green conflicted PR stays a draft),
-records `mergeable`, `mergeable_state`, head and base in `diagnostics.ci`, and posts an author-visible,
-idempotent `merge conflict` comment on the pull request (`PublicationController::respondToPullRequest`,
-not the author's issue). The same re-check runs immediately before the ready write, so a base move
-between the first fetch and the ready publication cannot mark a now-conflicted PR ready. The coder
-never rebases or auto-resolves: the author merges the latest base and pushes, and `lifecycle->poll()`
-reaches `merged`/`closed` from the sticky `awaiting_action`.
+`mergeable_state === 'dirty'`), requests a coder fix run of the "resolve merge conflict" kind instead
+of parking the job in `awaiting_action` — a conflicting head never gets check runs, so the pending
+ceiling would otherwise be waited out in full. `mergeable === null` / `mergeable_state === 'unknown'`
+(not computed yet) and `blocked`/`unstable` are not conflicts, so a fresh push or a PR waiting on
+required checks keeps waiting. The conflict check fires during the draft phase (a never-green
+conflicted PR stays a draft) and records `mergeable`, `mergeable_state`, head, base and `base_ref` in
+`diagnostics.ci`. The same re-check runs immediately before the ready write, so a base move between
+the first fetch and the ready publication cannot mark a now-conflicted PR ready.
+
+The conflict-resolution fix run reuses the existing fix-run slot and idempotency
+(`fix_run_requested` / `fix_run_head` / `fix_run_base_head` / `fix_run_base_generation` /
+`fix_run_evidence`), so a crash mid-merge resumes without a duplicate. In the job's worktree the run
+merges the already-fetched base (the controller pre-fetched `origin/<base_ref>` over HTTPS with the
+coder token before requesting the fix run; the sanitized worker has no SSH key), using `git merge`,
+never rebase — rebasing violates the coder's
+no-rebase hygiene), discovers the conflicting files itself via a merge dry-run (`git merge
+--no-commit` / `git merge-tree`; the REST PR object carries no conflicting-files list), resolves each
+conflict by reading both the job's own change and the conflicting base change, and commits the merge
+(preferring the explicit `#<N>: resolve merge conflict with <base>` subject; the default "Merge branch …"
+subject is also accepted — a merge commit is exempt from the subject gate). The run advances the stored
+`base_head` to the merged base head before the next `reconcile()`, so the author/subject gate and the
+`changedFiles()` / `DiffGuard` diff scope apply to the coder's own commits plus the merge commit, never
+the foreign base commits the merge brought in. The same base-head advancement and topology guard apply
+to any fix run whose engine merged the base (a finding or CI fix run that merges `origin/master` to
+reference a tool or resolve a conflict): the controller pre-fetches `origin/<base>` before those fix runs
+too (best-effort, since the merge is optional), the merge is found by a first-parent walk over
+`base_head..HEAD`, its second parent is verified against the fetched base lineage
+(`CODER_BASE_BRANCH`, default `master`),
+and the stored base head must remain an ancestor of it (the merge did not go backwards). A deterministic
+topology guard runs after the merge: the head the fix run started from (`fix_run_head`) and the merged
+base must both remain ancestors of the merge commit (`git merge-base --is-ancestor`), so neither the
+coder's side nor the base side can be silently dropped (for a merge-conflict fix run the same role is
+played by the recorded conflicted head); semantic preservation is then verified by the full test suite.
+The attempt is counted per job (each attempt produces a new head) through a durable publication row and
+bounded by `CODER_CI_CONFLICT_RESOLVE_ATTEMPTS` (default 3); after the ceiling — or when the topology
+guard fails, or the full suite stays red after a resolution — the job falls back to `awaiting_action`
+with a `merge_conflict_ceiling` classification, and only there does a human decide.
 
 `Coder\Ci\CheckClassifier` is a pure, I/O-free classifier with fixed constant tables. Green means
 `success`, `neutral` or `skipped`. Each non-green check of the current head is classified first-match:
@@ -420,12 +574,12 @@ Red default-branch CI remains outside the standalone worker.
 
 ## Follow-up fix runs
 
-A controller-requested fix run (a red CI classification from `CiController`, or an accepted finding)
-is executable by the worker. `Store::requestFixRun()` records the request in one transaction: the
-durable `fix_run_requested` flag (no new job state), the target head (`fix_run_head`), the head the job
-had when the run was requested (`fix_run_base_head`), the lease generation the job had then
-(`fix_run_base_generation`) and the immutable evidence ids (the CI event key or the finding ids), and
-moves the job to `running`. The job's worker slot was released when it became controller-owned
+A controller-requested fix run (a red CI classification from `CiController`, a merge conflict, or an
+accepted finding) is executable by the worker. `Store::requestFixRun()` records the request in one
+transaction: the durable `fix_run_requested` flag (no new job state), the target head (`fix_run_head`),
+the head the job had when the run was requested (`fix_run_base_head`), the lease generation the job had
+then (`fix_run_base_generation`) and the immutable evidence ids (the CI event key, the finding ids, or
+the merge-conflict `kind`/`base_ref`/`base`), and moves the job to `running`. The job's worker slot was released when it became controller-owned
 (`worker_id IS NULL`), so a free worker re-acquires it through `Store::assignFixRun()`, which calls
 `freeWorker()`, captures the worker slot itself, issues a fresh lease generation and moves it to
 `starting`; after a crash the lease expires and any free worker takes the run over, moving the worker
@@ -569,6 +723,81 @@ the next pass retries. A permanent HTTP refusal (403/404/410 — a deleted or tr
 repository access) resolves the job instead of retrying forever, and a repository no longer routed to the
 coder is skipped entirely, so a stuck job can never starve newer terminal jobs across passes.
 
+## Engine failure classification and Telegram notifications
+
+A failed engine run is classified before any further engine (LLM) work. `Coder\Failure` maps the
+engine's structured limit signals — `limit_class`/`error_class`/`error_text`, persisted by
+`ProcessSupervisor` from `RunAnswer` — into a closed class set: `quota`, `window`, `long_limit`,
+`rate`, `environmental`, `code` and `unknown`. The classifier is engine-aware: opencode reads
+`limit_class` (rate/quota) plus the error text; claude is text-only through `ClaudeErrorText`
+(`parseLimit`/`foreignLimit`); kimi reads `limit_class` + `error_class` + `error_text`. The window-phrase
+check runs strictly before the quota-word check, because the verbatim Kimi window message carries both
+"window ends" and the word "quota".
+
+`Coder\FailureHandler` is the rule layer, which never invokes an LLM for the limit/environmental
+classes:
+
+- `quota` → terminal `failed` with reason `budget_exhausted`, no retry, no LLM, and a Telegram
+  request "top up the balance".
+- `long_limit` (Claude weekly, Kimi monthly) → terminal stop, no wait, no retry, and a Telegram
+  request ("no point waiting for the reset").
+- `window` (Claude session limit, Kimi "N-hour usage limit … window ends") → park the job back on the
+  queue: Claude until the reset moment from the error text, Kimi for 30 minutes. A Kimi window that
+  persists past `window_sec` (5 hours, parsed from "N-hour") is not a transient rolling window, so it
+  escalates to a terminal stop.
+- `rate` (429) → park for the surfaced `Retry-After` (or a cooldown) and resume; after 3 consecutive
+  `rate` results a Telegram request is recorded, and after the park ceiling (10 consecutive results)
+  the job escalates to a terminal stop. Rate waits never count against the retry ceiling.
+- `environmental` (`.git/config: Permission denied`) → self-heal once by restoring the worker-owned
+  worktree and re-installing dependencies; the shared `.git` is never chowned or chmodded. A failed
+  self-heal is fail-closed: terminal plus a Telegram request.
+- `code`/`unknown` → a single-shot LLM diagnosis (`Coder\FailureDiagnosis`) over the persisted
+  `last_error` + `diagnostics`, producing a one-line reason, a `retryable`/`not_retryable` verdict and
+  a fix hint, then a bounded resume-retry (`Coder\FailureRetry`). The prompt pins the verdict
+  semantics (`retryable` = a concrete code change can fix it; `not_retryable` = no code change can
+  fix it) and the rule "if you name a concrete code change in `Fix`, the verdict must be
+  `retryable`". `FailureDiagnosis::parse()` enforces that rule as a deterministic safety net: a
+  `not_retryable` verdict whose `Fix` is non-empty and not a refusal is re-classified to `retryable`,
+  and the raw LLM verdict is preserved in `Diagnosis::$originalVerdict` (persisted into
+  `diagnostics.failure.diagnosis.original_verdict`) so the repaired contradiction stays visible. A
+  refusal is a `Fix` that equals — or starts with — a "no code change" token (`none`, `n/a`, `not
+  applicable`, `not needed`, `not possible`, `no code change`, `no change`, `no fix`) or a human/upstream
+  handoff (`escalate`, `ask`, `wait`, `rotate`), after stripping surrounding backticks/quotes and
+  trailing punctuation; `-` and `—` match exactly. Re-classification is therefore reserved for a named
+  *code* change: a `Fix` like "escalate to the author" stays `not_retryable` (stop and ask the human),
+  where the retry engine cannot act. A
+  `not_retryable` verdict stops
+  immediately with a Telegram request; a `retryable` verdict compares the attempt's normalized,
+  deterministic signature (`Coder\FailureSignature` — the failing check name + exit code, e.g.
+  `composer stan exit 1`, or the failure class plus the first line of the error text, never the
+  6-class taxonomy and never the LLM's paraphrase) against the previous attempt's durable signature.
+  The same signature twice in a row is a plateau: terminal with a Telegram request carrying both
+  reasons (the second sentence states that a retry was attempted and failed for the same reason). A
+  different signature keeps retrying up to `CODER_MAX_RETRIES` (default 3), then terminal with a
+  Telegram request. A limit hit during the diagnosis itself is re-classified
+  (`quota`/`window`/`rate`) and handled by the rule layer — fail-closed, never a `code` retry. Each
+  attempt's signature, class, reason and attempt number are stored per job in `coder_job_attempts`, so
+  the comparison reads durable state and survives a process restart.
+
+The diagnosis runs in an empty scratch directory (never the job worktree) and read-only: Claude runs
+under `--permission-mode plan`, and every engine carries the `WORKSPACE_ASSISTANT_DIAGNOSIS` marker,
+which makes the OpenCode plugin and the Kimi gate shim deny every tool call. A prompt-injected tool
+call can therefore change neither the files nor the commits the retry would then resume over. The
+diagnosis-guided retry reuses the existing requeue path, never a transcript replay: the job returns to
+`queued` with its completion markers cleared (so the engine and every gate really re-run — it never
+publishes code that failed a blocking check) and the next run continues the same `session_id` and
+worktree with the diagnosis reason and fix hint appended to its prompt.
+
+Parking releases the worker slot and records `retry_after`; the worker never increments `retry_count`
+for a park, so a limit wait is a cooldown, not a fix attempt.
+
+The worker is credential-free and never writes Telegram itself: it only records a request in
+`coder_notifications` (idempotent per job and kind). The controller poll — a lease-free pass in
+`ControllerDriver`, mirroring `LabelReconciler` — reads unsent requests, sends them through the
+credential-bearing `TelegramClient` to the first `ALLOWED_USER_IDS` chat (not the task's author),
+and marks each `sent` only after the send succeeds, so a failed send retries on the next pass and a
+re-run never duplicates it.
+
 ## Resource admission and disk-backed TMPDIR
 
 `Coder\ResourceAdmission` is a preflight that runs before a new job is leased or started. It reads
@@ -578,8 +807,12 @@ them against a `ResourceBudget` and returns an explicit, operator-visible refusa
 starting the job when a rule is exhausted. The checks are: free RAM below the configured budget, free
 RAM below the OS-headroom floor, CPU load above the budget, free disk below the configured budget,
 free disk below the OS-headroom floor, and scratch-disk usage above the high-watermark. A refused job
-stays `queued`; the one-worker setting is a concurrency limit only and never substitutes for these
-budgets. `ResourceBudget::fromEnv()` reads `CODER_RESOURCE_*` (see `.env.dist`).
+stays `queued`, and the worker records the refusal on its slot (`Store::recordWorkerRefusal()`) so the
+status report shows `refused (<reason>)` instead of a healthy `free`. The checks are aggregate host
+budgets plus OS headroom — absolute free RAM/disk and load, never a per-worker allowance multiplied by
+the worker count — and the worker-count / global / per-repository limits are capacity bounds that
+never substitute for these budgets. `ResourceBudget::fromEnv()` reads `CODER_RESOURCE_*` (see
+`.env.dist`).
 
 `Coder\Config` carries a disk-backed `tmpDir` (`CODER_TMPDIR`, default next to the managed repository,
 never the possibly tmpfs `/tmp`). The worker creates it and exports it as `TMPDIR` before forking, so
@@ -587,9 +820,11 @@ engine temp files and dependency caches land on the disk whose free space the ad
 protects. `CODER_DIAGNOSTIC_RETENTION_SECONDS` bounds how long run diagnostics are kept.
 
 These components are wired by the standalone worker entry point `bin/coder-worker.php`, which
-constructs the `Worker` with a `ResourceAdmission` built from `ResourceBudget::fromEnv()`, runs
-`CleanupJanitor` periodically and reads `Config::$retentionSeconds` for diagnostic retention. The
-`CODER_RESOURCE_*`, `CODER_TMPDIR` and `CODER_DIAGNOSTIC_RETENTION_SECONDS` settings therefore apply
+constructs the worker pool (`Coder\WorkerPool`, one process per `CODER_WORKERS` slot), builds each
+`Worker` with a `ResourceAdmission` from `ResourceBudget::fromEnv()`, runs `CleanupJanitor`
+periodically (on slot 1 only) and reads `Config::$retentionSeconds` for diagnostic retention. The
+`CODER_RESOURCE_*`, `CODER_TMPDIR`, `CODER_DIAGNOSTIC_RETENTION_SECONDS`, `CODER_TMP_RETENTION_SECONDS`
+and `CODER_TMP_PHPSTAN_MAX_BYTES` settings therefore apply
 to the standalone worker lane. The worker is never started automatically and the intake allowlist
 stays empty by default; it is an explicitly invoked process that reads only a named, credential-free
 coder env file (see [coder.md](#deployment-templates)).
@@ -599,12 +834,39 @@ coder env file (see [coder.md](#deployment-templates)).
 `Coder\CleanupJanitor` performs the safe terminal cleanup that `CleanupScheduler` only schedules. It
 deletes only the deterministic `worktree-root/job-ID` path of a terminal (`failed`, `cancelled` or
 `done`/merged) job after verifying that path is outside the managed repository, and never touches the
-managed repository or the retained execution diagnostics under `coder-state/coder-runs`. The worker
+managed repository or the retained execution diagnostics under `coder-state/coder-runs`. The janitor
+computes that canonical path itself (`realpath(worktree-root)/job-ID`) rather than trusting the stored
+`cleanup_path`: a second worker may have scheduled the cleanup under its own non-canonical temp
+transient root, and the janitor still completes the cleanup by removing the canonical worktree (or
+seeing it already absent), while the stored path is kept only as a logging hint. After removing the
+canonical path the janitor prunes stale registrations and defers the completion (leaving the row
+pending) while the job's `coder/job-ID` branch is still checked out in any other worktree, so a
+resume is never reported complete until `git worktree add` of the canonical path could actually
+succeed. The worker
 schedules cleanup for failed and locally cancelled jobs; `LifecycleController` schedules it for merged
 and controller-cancelled jobs. `Store::scheduleCleanup()` accepts the three terminal states,
 `pendingCleanups()` lists scheduled-but-unfinished cleanups and `completeCleanup()` records a finished
 one without touching the job's diagnostics. `removeExpiredDiagnostics()` removes only run directories
 older than the retention period, so required recent diagnostics are preserved.
+
+The janitor also bounds the coder's own scratch in `Config::$tmpDir` (`CODER_TMPDIR`, default next to
+the managed repository). `removeExpiredTmpDir()` removes stale direct children of the tmpDir — regular
+and dot entries alike — whose `mtime` is older than `CODER_TMP_RETENTION_SECONDS` (default 86400, one
+day), but never the `phpstan` entry and never anything outside the tmpDir. `removeOversizedPhpstanCache()`
+removes the whole `phpstan/` cache once its total size exceeds `CODER_TMP_PHPSTAN_MAX_BYTES` (default
+536870912, 512 MiB): a size cap rather than an age rule, because `resultCache.php` is rewritten on every
+analysis and so would always look fresh under an age rule while the compiled-container blobs grow without
+bound. In a pool only slot 1 runs the janitor, but the sweep is still pool-aware: `removeExpiredTmpDir()`
+skips the live credential-free config and empty git hooks directories of *every* worker by their shared
+filename prefixes (`workspace-assistant-coder-config-` / `workspace-assistant-empty-hooks-`), not only
+this process's own paths (which are per-process statics), and `removeOversizedPhpstanCache()` evicts the
+shared phpstan cache only while no job holds the `starting`/`running` states, so it never pulls the cache
+out from under a sibling worker's in-flight phpstan run. The worker process keeps two tmpDir directories
+for its whole lifetime — the credential-free config directory (`ExecutionEnvironment::configDirectory()`,
+backing `GH_CONFIG_DIR`/`GLAB_CONFIG_DIR`/`XDG_CONFIG_HOME`) and the guaranteed-empty git hooks directory
+(`GitNeutralizer::emptyHooksDirectory()`, backing `core.hooksPath`) — and `removeExpiredTmpDir()` skips
+them, so it never deletes a directory any worker still points at. Cleanup is best-effort: a failure is
+logged and never fatal to the worker.
 
 ## Read-only status report
 
@@ -616,13 +878,24 @@ It also leaves no `-wal`/`-shm` side file behind and never changes ownership or 
 `-wal` does exist it is opened `mode=ro` so its committed transactions remain visible. An absent store
 reports `no coder state`; an unreadable one (permission, locked or not-a-database) reports
 `coder state unreadable: <reason>` and exits non-zero. The report shows
-workers (each `active_job_id`, or `idle`), per non-terminal job the repository, issue/PR number,
-`state`, `progress`, `diagnostics.phase`, `diagnostics.engine_pid`/`pgid`, the shortened `current_head`,
+workers with their slot state — `active (job N)` while the worker owns a job, `refused (<reason>)`
+while the resource-admission preflight last refused the worker (the reason is recorded durably by
+`Store::recordWorkerRefusal()`), or `free` — and per non-terminal job the repository, issue/PR number,
+`state`, a wait/reconciliation reason (`wait: awaiting controller publication`,
+`wait: awaiting human decision`, `wait: waiting for CI/review`, `wait: reconciliation required`),
+`progress`, `diagnostics.phase`, `diagnostics.engine_pid`/`pgid`, the shortened `current_head`,
 `last_error` and a liveness verdict keyed on `controller_worker_id IS NOT NULL` (worker lease for
 worker-owned, controller lease for controller-owned, never on the state name), the counts across all
 nine states, and the last few terminal jobs. It never renders a lease token. The CLI reads only
 `coder.sqlite` — no GitHub credential, no `.env`, no engine — and takes the state directory from
 `--state-dir` or `CODER_STATE_DIR`.
+
+The same report is reachable from Telegram as `/coder_status` (`CoderStatusCommand`, registered in
+`Bot::buildCommandRouter()`). It holds only the coder state directory path and opens
+`Store::readOnly()` lazily in `execute()`, sends `Coder\Status::report()` as one Telegram message, and
+fails closed with the same `no coder state` / `coder state unreadable: <reason>` texts without throwing
+into the Bot loop. It adds no authorization gate: `/coder_status` is gated by the same
+`Config::isAllowed` allowlist as every other command.
 
 Liveness is decidable from the store only for a job that holds a lease. An idle worker has no lease,
 so the store cannot prove its process is alive: the report marks it `idle` with an explicit

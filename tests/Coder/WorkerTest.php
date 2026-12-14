@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Tests\Coder;
 
+use GpsLab\WorkspaceAssistant\AgentRunner;
 use GpsLab\WorkspaceAssistant\ClaudeRunner;
 use GpsLab\WorkspaceAssistant\Coder\CheckContract;
 use GpsLab\WorkspaceAssistant\Coder\CheckRunner;
@@ -12,6 +13,7 @@ use GpsLab\WorkspaceAssistant\Coder\Ci\CiController;
 use GpsLab\WorkspaceAssistant\Coder\Ci\Config as CiConfig;
 use GpsLab\WorkspaceAssistant\Coder\Config;
 use GpsLab\WorkspaceAssistant\Coder\ExecutionEnvironment;
+use GpsLab\WorkspaceAssistant\Coder\FixRunPrompt;
 use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
 use GpsLab\WorkspaceAssistant\Coder\Github\NamedGithubClient;
 use GpsLab\WorkspaceAssistant\Coder\Github\StaticCredentialProvider;
@@ -23,12 +25,17 @@ use GpsLab\WorkspaceAssistant\Coder\Publication\Config as PublicationConfig;
 use GpsLab\WorkspaceAssistant\Coder\Publication\DiffGuard;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 use GpsLab\WorkspaceAssistant\Coder\PublicationRequest;
+use GpsLab\WorkspaceAssistant\Coder\Review\Config as ReviewConfig;
+use GpsLab\WorkspaceAssistant\Coder\Review\Finding;
+use GpsLab\WorkspaceAssistant\Coder\Review\ReviewController;
+use GpsLab\WorkspaceAssistant\Coder\Review\ReviewTrust;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Coder\Worker;
 use GpsLab\WorkspaceAssistant\Coder\Worktree;
 use GpsLab\WorkspaceAssistant\GitHooks;
 use GpsLab\WorkspaceAssistant\KimiRunner;
 use GpsLab\WorkspaceAssistant\OpencodeRunner;
+use GpsLab\WorkspaceAssistant\RunAnswer;
 use GpsLab\WorkspaceAssistant\Tests\Coder\Publication\FakeGithubTransport;
 use GpsLab\WorkspaceAssistant\Tests\StderrCaptureFilter;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -513,6 +520,367 @@ final class WorkerTest extends TestCase
         self::assertFileDoesNotExist($this->logDir.'/checks.log', 'Neither targeted nor final checks may run for the forged report.');
     }
 
+    public function testQuotaEngineFailureIsTerminalWithANotification(): void
+    {
+        $id = $this->enqueue();
+
+        $result = $this->worker(mode: 'quota')->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status, (string) ($result->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state']);
+        self::assertSame('quota', $job['diagnostics']['failure']['class'] ?? null);
+        self::assertSame('budget_exhausted', $job['diagnostics']['failure']['reason'] ?? null);
+        self::assertSame(0, $job['retry_count'], 'A quota failure is never retried.');
+        self::assertNotNull($job['cleanup_scheduled_at'], 'The terminal quota path schedules cleanup.');
+        $notifications = $this->store->unsentNotifications();
+        self::assertCount(1, $notifications);
+        self::assertSame('quota', $notifications[0]['kind']);
+        self::assertStringContainsString('Top up the balance', $notifications[0]['text']);
+    }
+
+    public function testRateEngineFailureParksWithoutCountingARetry(): void
+    {
+        $id = $this->enqueue();
+
+        $result = $this->worker(mode: 'rate')->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::PARKED, $result->status, (string) ($result->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::QUEUED, $job['state'], 'A rate limit parks the job back on the queue.');
+        self::assertIsInt($job['retry_after']);
+        self::assertSame(0, $job['retry_count'], 'A rate-limit wait never counts against the retry ceiling.');
+        self::assertSame('rate', $job['diagnostics']['failure']['class'] ?? null);
+        self::assertSame([], $this->store->unsentNotifications(), 'The first rate result never notifies.');
+    }
+
+    public function testClaudeSessionLimitFailureParksInsteadOfFailing(): void
+    {
+        // The default Claude engine never sets errorText/limitClass: its limit arrives only as the
+        // answer text. The classifier must fall back to `error` and park the session limit.
+        $id = $this->enqueue();
+
+        $result = $this->worker(mode: 'claude')->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::PARKED, $result->status, (string) ($result->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertNotSame(Store::FAILED, $job['state'], 'A Claude session limit must not fail the job.');
+        self::assertSame(Store::QUEUED, $job['state']);
+        self::assertIsInt($job['retry_after']);
+        self::assertSame('window', $job['diagnostics']['failure']['class'] ?? null);
+    }
+
+    public function testATimeoutAfterARateLimitFailsInsteadOfReparking(): void
+    {
+        $id = $this->enqueue();
+        $first = $this->worker(mode: 'rate')->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PARKED, $first->status);
+        self::assertSame('rate', $this->store->job($id)['diagnostics']['failure']['class'] ?? null);
+
+        // Advance past the rate cooldown and run a timeout engine: the stale rate signal must be gone
+        // (the supervisor clears it), so the timeout fails as code/unknown instead of re-parking.
+        $advanced = time() + 400;
+        $second = $this->worker(mode: 'timeout', clock: static fn (): int => $advanced)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::FAILED, $second->status, (string) ($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state'], 'A timeout after a rate park must fail, not re-park.');
+        self::assertNotSame('rate', $job['diagnostics']['failure']['class'] ?? null, 'The stale rate class must be cleared.');
+    }
+
+    public function testCodeFailureIsDiagnosedAndRequeued(): void
+    {
+        $id = $this->enqueue();
+
+        $result = $this->worker(mode: 'code', diagnosis: $this->retryableDiagnosis())->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::RETRIED, $result->status, (string) ($result->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::QUEUED, $job['state'], 'A diagnosed code failure is requeued, not failed.');
+        self::assertSame('coder-session-1', $job['session_id'] ?? null, 'The retry keeps the session.');
+        self::assertNull($job['retry_after'], 'A retry is not a rate-limit cooldown.');
+        self::assertSame(1, $this->store->attemptCount($id));
+        self::assertSame('a missing import', $this->store->lastAttempt($id)['reason'] ?? null);
+        // Positive control: the diagnosis pass really ran (removing it would leave the job terminal).
+        self::assertFileExists($this->logDir.'/diagnosis-prompts.log');
+        self::assertSame([], $this->store->unsentNotifications(), 'A retry never notifies.');
+    }
+
+    public function testDiagnosisLimitReclassifiesAndNeverFallsThroughToACodeRetry(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = fn (string $worktree): AgentRunner => new RecordingDiagnosisRunner(
+            $this->logDir,
+            new RunAnswer(true, 'Engine finished.', null, limitClass: 'quota', errorText: 'You exceeded your current quota.'),
+        );
+
+        $result = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state'], 'A diagnosis limit fails closed, never a code retry.');
+        self::assertSame('quota', $job['diagnostics']['failure']['class'] ?? null, 'The diagnosis limit is re-classified as quota.');
+        self::assertSame(0, $this->store->attemptCount($id), 'No attempt is recorded for a diagnosis limit.');
+    }
+
+    public function testDiagnosisNotRetryableStopsAndNotifies(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = fn (string $worktree): AgentRunner => new RecordingDiagnosisRunner(
+            $this->logDir,
+            new RunAnswer(false, "Reason: cannot be fixed\nVerdict: not_retryable\nFix: none\n", null),
+        );
+
+        $result = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status);
+        self::assertSame(Store::FAILED, $this->store->job($id)['state'] ?? null);
+        $notifications = $this->store->unsentNotifications();
+        self::assertCount(1, $notifications);
+        self::assertSame('code', $notifications[0]['kind']);
+        self::assertStringContainsString('cannot be fixed', $notifications[0]['text']);
+    }
+
+    public function testNotRetryableVerdictWithAConcreteFixIsRetriedAndPreservesTheOriginalVerdict(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = fn (string $worktree): AgentRunner => new RecordingDiagnosisRunner(
+            $this->logDir,
+            new RunAnswer(false, "Reason: type mismatch\nVerdict: not_retryable\nFix: correct the parameter and return type declarations\n", null),
+        );
+
+        $result = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::RETRIED, $result->status, (string) ($result->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::QUEUED, $job['state'], 'A named code change is retried, not a terminal not_retryable stop.');
+        $persisted = $job['diagnostics']['failure']['diagnosis'] ?? null;
+        self::assertIsArray($persisted);
+        self::assertSame('retryable', $persisted['verdict'] ?? null, 'The re-classified verdict is persisted.');
+        self::assertSame('not_retryable', $persisted['original_verdict'] ?? null, 'The raw LLM verdict is preserved.');
+        self::assertSame([], $this->store->unsentNotifications(), 'A retry never notifies.');
+    }
+
+    public function testRetryableVerdictPersistsANullOriginalVerdict(): void
+    {
+        $id = $this->enqueue();
+
+        $result = $this->worker(mode: 'code', diagnosis: $this->retryableDiagnosis())->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::RETRIED, $result->status, (string) ($result->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        $persisted = $job['diagnostics']['failure']['diagnosis'] ?? null;
+        self::assertIsArray($persisted);
+        self::assertSame('retryable', $persisted['verdict'] ?? null);
+        self::assertNull($persisted['original_verdict'] ?? null, 'A plain retryable verdict carries no original verdict.');
+    }
+
+    public function testRetryContinuesTheSameSessionAndWorktreeWithoutTranscriptReplay(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = $this->retryableDiagnosis();
+
+        $first = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::RETRIED, $first->status, (string) ($first->details['error'] ?? ''));
+        self::assertSame('coder-session-1', $this->store->job($id)['session_id'] ?? null);
+
+        // The retry resumes the same session and worktree; a second identical failure stops (plateau).
+        $second = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::FAILED, $second->status, (string) ($second->details['error'] ?? ''));
+        self::assertSame('coder-session-1', $this->store->job($id)['session_id'] ?? null, 'The retry keeps the same session.');
+
+        // The main engine ran exactly twice: first with a null session, then resuming the same session.
+        $sessions = file($this->logDir.'/sessions.log', FILE_IGNORE_NEW_LINES) ?: [];
+        self::assertCount(2, $sessions, 'No transcript replay and no extra engine start.');
+        $resumed = json_decode($sessions[1], true, 512, JSON_THROW_ON_ERROR);
+        self::assertSame('coder-session-1', $resumed['session_id'], 'The retry resumes the existing session, never a new one.');
+
+        // The diagnosis itself is a fresh single-shot call, never the job session.
+        $diagnoses = file($this->logDir.'/diagnosis-prompts.log', FILE_IGNORE_NEW_LINES) ?: [];
+        self::assertCount(2, $diagnoses);
+        foreach ($diagnoses as $line) {
+            $entry = json_decode($line, true, 512, JSON_THROW_ON_ERROR);
+            self::assertNull($entry['session_id'], 'The diagnosis uses a fresh one-shot session, never the job session.');
+        }
+    }
+
+    public function testPlateauStopsAfterTheSameSignatureTwiceWithBothReasons(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = $this->retryableDiagnosis('a missing import');
+
+        $first = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::RETRIED, $first->status);
+
+        $second = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::FAILED, $second->status, (string) ($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state'], 'The same signature twice in a row stops.');
+        self::assertSame('plateau', $job['diagnostics']['failure']['reason'] ?? null);
+        self::assertSame(2, $this->store->attemptCount($id));
+
+        $notifications = $this->store->unsentNotifications();
+        self::assertCount(1, $notifications);
+        self::assertSame('code', $notifications[0]['kind']);
+        self::assertStringContainsString('a missing import', $notifications[0]['text'], 'The plateau message carries the reason.');
+        self::assertStringContainsString('retry with context', $notifications[0]['text'], 'The plateau message carries the retry-was-attempted sentence.');
+    }
+
+    public function testDifferentSignatureKeepsRetryingInsteadOfStoppingByClass(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = $this->retryableDiagnosis('a missing import');
+
+        file_put_contents($this->logDir.'/code-error.txt', 'Local check failed: composer stan (exit 1).');
+        $first = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::RETRIED, $first->status, (string) ($first->details['error'] ?? ''));
+        self::assertSame('composer stan exit 1', $this->store->lastAttempt($id)['signature'] ?? null);
+
+        // The same class (code) with a different failing check must keep retrying, never stop by class.
+        file_put_contents($this->logDir.'/code-error.txt', 'Local check failed: composer cs:check (exit 1).');
+        $second = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::RETRIED, $second->status, 'A different signature keeps retrying: '.($second->details['error'] ?? ''));
+        self::assertSame(2, $this->store->attemptCount($id));
+        self::assertSame('composer cs:check exit 1', $this->store->lastAttempt($id)['signature'] ?? null);
+    }
+
+    public function testRetryCeilingStopsAfterMaxRetries(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = $this->retryableDiagnosis('a missing import');
+
+        // Different signatures each time, so no plateau; the ceiling stops after 3 retries.
+        $errors = [
+            'Local check failed: composer stan (exit 1).',
+            'Local check failed: composer cs:check (exit 1).',
+            'Local check failed: composer test (exit 1).',
+            'Local check failed: composer lint (exit 1).',
+        ];
+        foreach ($errors as $index => $error) {
+            file_put_contents($this->logDir.'/code-error.txt', $error);
+            $result = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+            self::assertNotNull($result);
+            if ($index < 3) {
+                self::assertSame(LocalResult::RETRIED, $result->status, 'Attempt '.($index + 1).' must retry.');
+            } else {
+                self::assertSame(LocalResult::FAILED, $result->status, 'The ceiling must stop the retries.');
+            }
+        }
+
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state']);
+        self::assertSame('ceiling', $job['diagnostics']['failure']['reason'] ?? null);
+        self::assertSame(4, $this->store->attemptCount($id));
+
+        $notifications = $this->store->unsentNotifications();
+        self::assertCount(1, $notifications);
+        self::assertSame('code', $notifications[0]['kind']);
+        self::assertStringContainsString('retry ceiling', $notifications[0]['text']);
+    }
+
+    public function testFullCheckFailureIsRetriedAndNeverPublished(): void
+    {
+        // A PHP change whose full `stan` gate fails (the targeted cs:check still passes, so the engine
+        // completes and the failure is the blocking full check).
+        $this->writeComposerScriptsMap([
+            'cs:check' => '@php -r "exit(0);"',
+            'stan' => '@php -r "exit(1);"',
+            'test' => '@php -r "exit(0);"',
+        ]);
+        $this->git($this->repository, ['add', 'composer.json']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Failing stan gate']);
+        $id = $this->enqueue();
+        $diagnosis = $this->retryableDiagnosis('type error');
+
+        $first = $this->worker(mode: 'php', diagnosis: $diagnosis)->runNext();
+
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::RETRIED, $first->status, (string) ($first->details['error'] ?? ''));
+        self::assertNull($first->publicationRequest(), 'A full-check failure must not publish.');
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertArrayNotHasKey('engine_complete', $job['diagnostics'], 'The retry must not skip the engine.');
+        self::assertArrayNotHasKey('checks', $job['diagnostics'], 'The retry must not skip the checks.');
+        self::assertArrayNotHasKey('local_commit', $job['diagnostics'], 'The failed attempt must not leave a commit marker.');
+
+        // The retry re-runs the engine and the full checks, and still fails → plateau, never published.
+        $second = $this->worker(mode: 'php', diagnosis: $diagnosis)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::FAILED, $second->status, (string) ($second->details['error'] ?? ''));
+        self::assertNull($second->publicationRequest(), 'The retry must not publish while the full checks still fail.');
+        $sessions = file($this->logDir.'/sessions.log', FILE_IGNORE_NEW_LINES) ?: [];
+        self::assertCount(2, $sessions, 'The retry re-runs the engine instead of skipping it.');
+        self::assertSame('plateau', $this->store->job($id)['diagnostics']['failure']['reason'] ?? null);
+    }
+
+    public function testRetryPromptCarriesTheDiagnosisReasonAndFixHint(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = $this->retryableDiagnosis('a missing import');
+
+        $first = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::RETRIED, $first->status);
+
+        $second = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::FAILED, $second->status, (string) ($second->details['error'] ?? ''));
+
+        $sessions = file($this->logDir.'/sessions.log', FILE_IGNORE_NEW_LINES) ?: [];
+        self::assertCount(2, $sessions, 'The retry re-runs the engine.');
+        $resumed = json_decode($sessions[1], true, 512, JSON_THROW_ON_ERROR);
+        self::assertStringContainsString('a missing import', $resumed['prompt'], 'The resumed prompt carries the failure reason.');
+        self::assertStringContainsString('add the import', $resumed['prompt'], 'The resumed prompt carries the fix hint.');
+    }
+
+    public function testDiagnosisRunsInAScratchDirectoryNotTheJobWorktree(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = function (string $worktree): AgentRunner {
+            file_put_contents($this->logDir.'/diagnosis-worktree.txt', $worktree);
+
+            return new RecordingDiagnosisRunner(
+                $this->logDir,
+                new RunAnswer(false, "Reason: a missing import\nVerdict: retryable\nFix: add the import\n", null),
+            );
+        };
+
+        $result = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::RETRIED, $result->status, (string) ($result->details['error'] ?? ''));
+        $worktree = (string) file_get_contents($this->logDir.'/diagnosis-worktree.txt');
+        self::assertNotSame($this->worktreeDir.'/job-'.$id, $worktree, 'The diagnosis must not run in the job worktree.');
+        self::assertStringEndsWith('diagnosis/scratch', $worktree, 'The diagnosis runs in an isolated scratch directory.');
+    }
+
     public function testExistingSessionIsPassedToResumedEngine(): void
     {
         $id = $this->store->enqueue(
@@ -620,6 +988,30 @@ final class WorkerTest extends TestCase
         ]], $settings['hooks']['PreToolUse'][0]['hooks']);
     }
 
+    public function testDiagnosisRunnerIsReadOnlyOnClaude(): void
+    {
+        $worker = new Worker($this->config(), $this->store);
+        $runner = (new \ReflectionMethod(Worker::class, 'runner'))->invoke($worker, $this->repository, true);
+        self::assertInstanceOf(ClaudeRunner::class, $runner);
+        $extraArgs = (new \ReflectionProperty(ClaudeRunner::class, 'extraArgs'))->getValue($runner);
+        self::assertSame(
+            ['--permission-mode', 'plan'],
+            $extraArgs,
+            'The diagnosis must run read-only (plan), never with --dangerously-skip-permissions.',
+        );
+    }
+
+    public function testDiagnosisRunnerDeniesToolsOnEveryEngine(): void
+    {
+        foreach (['claude', 'opencode', 'kimi'] as $engine) {
+            $worker = new Worker($this->config(engine: $engine), $this->store);
+            $runner = (new \ReflectionMethod(Worker::class, 'runner'))->invoke($worker, $this->repository, true);
+            /** @var array<string, string> $extraEnv */
+            $extraEnv = (new \ReflectionProperty($runner::class, 'extraEnv'))->getValue($runner);
+            self::assertSame('1', $extraEnv[GitHooks::DIAGNOSIS_ENV] ?? null, $engine.' diagnosis must carry the read-only marker.');
+        }
+    }
+
     public function testRunnerBuildsTheConfiguredEngine(): void
     {
         $engines = [
@@ -665,6 +1057,23 @@ final class WorkerTest extends TestCase
         self::assertSame('/x/kh', (new \ReflectionProperty(KimiRunner::class, 'kimiHome'))->getValue($kimi));
         self::assertSame('m-k', (new \ReflectionProperty(KimiRunner::class, 'kimiModel'))->getValue($kimi));
         self::assertFalse((new \ReflectionProperty(KimiRunner::class, 'withAgents'))->getValue($kimi));
+    }
+
+    /**
+     * The coder disables the built-in web tools on the opencode run: the opencode runner gets
+     * `disableWebTools: true`. This is the positive control for the coder-side wiring — dropping
+     * `disableWebTools: true` from `Worker::runner()` fails it. The flag is opencode-only by
+     * construction (ClaudeRunner/KimiRunner have no such parameter), and the bot's RunnerFactory leaves
+     * it at its default (see `RunnerFactoryTest::testRunnerFactoryLeavesDisableWebToolsAtItsDefault`).
+     */
+    public function testRunnerDisablesWebToolsForTheOpencodeCoderRun(): void
+    {
+        $opencode = (new \ReflectionMethod(Worker::class, 'runner'))->invoke(
+            new Worker($this->config(engine: 'opencode'), $this->store),
+            $this->repository,
+        );
+        self::assertInstanceOf(OpencodeRunner::class, $opencode);
+        self::assertTrue((new \ReflectionProperty(OpencodeRunner::class, 'disableWebTools'))->getValue($opencode));
     }
 
     public function testSecretGuardBlocksTheLocalCommit(): void
@@ -1300,6 +1709,634 @@ final class WorkerTest extends TestCase
         self::assertStringNotContainsString('Implement the fixture', $fixSession['prompt'], 'The fix run must not reuse the original prompt.');
     }
 
+    public function testMergeConflictFixRunMergesBaseAndAdvancesBaseHead(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        // The base branch moves forward on a different file (a clean merge) and the PR becomes
+        // definitively conflicted; the controller records the real moved base head.
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->transport->pullRequests['example/repo#70']['base']['sha'] = $base;
+        $this->transport->pullRequests['example/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['example/repo#70']['mergeable_state'] = 'dirty';
+        self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
+        self::assertSame('merge_conflict', $this->store->job($id)['fix_run_evidence']['kind'] ?? null);
+
+        $second = $this->worker(mode: 'merge', clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
+        self::assertNotSame($first->head, $second->head, 'The fix run must produce a new merge head.');
+        self::assertSame('#7: resolve merge conflict with master', $this->git($this->worktreeDir.'/job-'.$id, ['log', '-1', '--format=%s']));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state'], 'The job returns to controller ownership after the fix run.');
+        self::assertSame($base, $job['diagnostics']['base_head'] ?? null, 'The stored base head advances to the merged base head.');
+        self::assertSame($base, $job['diagnostics']['merge_conflict']['base_head'] ?? null);
+        self::assertSame($first->head, $job['diagnostics']['merge_conflict']['pre_merge_head'] ?? null);
+
+        // The controller publishes the merge head: the job returns to waiting_ci_review with CI to run.
+        $request = $second->publicationRequest();
+        self::assertNotNull($request);
+        $published = $this->publicationController($clock)->publish($request, 'Title', 'Body');
+        self::assertSame(70, $published['pull_request']['number']);
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($id)['state'] ?? null);
+    }
+
+    public function testMergeConflictFixRunEscalatesWhenTheEngineRebases(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        // The base branch moves and the PR becomes definitively conflicted; the controller requests a
+        // merge-conflict fix run.
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->transport->pullRequests['example/repo#70']['base']['sha'] = $base;
+        $this->transport->pullRequests['example/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['example/repo#70']['mergeable_state'] = 'dirty';
+        self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
+
+        // The engine rebases instead of merging: the worker must escalate to awaiting_action (a human
+        // decision) and leave the rebased head unpublished.
+        $second = $this->worker(mode: 'rebase', clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::ESCALATED, $second->status, (string) ($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state'], 'The escalated job parks in awaiting_action for a human.');
+        self::assertSame('merge_conflict_unresolvable', $job['diagnostics']['ci']['classification'] ?? null);
+        self::assertNull($job['worker_id'], 'The worker slot is released by the escalation.');
+        self::assertNotNull($job['controller_worker_id'], 'A fresh controller lease is established.');
+    }
+
+    public function testMergeConflictFixRunFailsOnGitFailureInsteadOfEscalating(): void
+    {
+        // No origin is seeded and the controller never pre-fetched `origin/master`: the worker's
+        // `rev-parse origin/master` in verifyMergeConflictResolution() fails with a plain git error,
+        // which must fail the run as retryable — never escalate it as an unresolvable conflict.
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->transport->pullRequests['example/repo#70']['base']['sha'] = $base;
+        $this->transport->pullRequests['example/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['example/repo#70']['mergeable_state'] = 'dirty';
+        self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
+
+        // The engine merges the base, but the worker's `rev-parse origin/master` fails (the controller
+        // never pre-fetched it): the run must fail as a retryable git error, not escalate to
+        // awaiting_action with a misleading "unresolvable" comment.
+        $second = $this->worker(mode: 'merge', clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::FAILED, $second->status, (string) ($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state'], 'A git failure must fail the run, not escalate it.');
+        self::assertNotSame('merge_conflict_unresolvable', $job['diagnostics']['ci']['classification'] ?? null);
+    }
+
+    public function testMergeConflictFixRunResumesAfterTheEngineCommittedTheMerge(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->transport->pullRequests['example/repo#70']['base']['sha'] = $base;
+        $this->transport->pullRequests['example/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['example/repo#70']['mergeable_state'] = 'dirty';
+        self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
+
+        // Simulate the engine merging the base and then a crash: the merge commit is in the worktree but
+        // the advanced base head was never persisted.
+        $path = $this->worktreeDir.'/job-'.$id;
+        $this->git($path, ['merge', '-m', '#7: resolve merge conflict with master', 'master']);
+
+        // A fresh worker resumes the interrupted run. It must detect the already-committed merge and
+        // advance the base head, never re-reconcile the foreign base commits as an unexpected author.
+        $second = $this->worker(clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, 'The resume must not fail with an unexpected author: '.($second->details['error'] ?? ''));
+    }
+
+    public function testMergeConflictFixRunResumesAfterTheWorktreeWasCleanedUp(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->transport->pullRequests['example/repo#70']['base']['sha'] = $base;
+        $this->transport->pullRequests['example/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['example/repo#70']['mergeable_state'] = 'dirty';
+        self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
+
+        // Simulate the engine merging the base and then a crash whose cleanup removed the worktree
+        // directory; the branch ref survives in the shared `.git` and the advanced base head was never
+        // persisted.
+        $path = $this->worktreeDir.'/job-'.$id;
+        $this->git($path, ['merge', '-m', '#7: resolve merge conflict with master', 'master']);
+        $this->remove($path);
+
+        // A fresh worker resumes the interrupted run over the shared `.git`'s branch ref, not the (now
+        // absent) worktree directory. It must detect the already-committed merge and advance the base
+        // head, never re-reconcile the foreign base commits as an unexpected author.
+        $second = $this->worker(clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, 'The resume must not fail with an unexpected author: '.($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame($base, $job['diagnostics']['base_head'] ?? null, 'The stored base head advances to the merged base head even after the worktree was cleaned up.');
+    }
+
+    public function testFindingFixRunMergingBaseAdvancesBaseHeadAndPasses(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        // The base branch moves forward on a different file and is pushed, so the finding fix run can
+        // merge it (a clean two-parent merge) to reference the moved base.
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+
+        // Record the finding and request the finding fix run directly (the review controller path).
+        $sha = str_repeat('a', 40);
+        $this->store->recordFindings($id, [
+            Finding::fromGitHub(Finding::SOURCE_REVIEW, '42', 'reviewer', 'The loop condition is inverted.', 'src/loop.php', 3, $sha, $sha, $sha),
+        ]);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['review'] = ['classification' => 'accepted_findings', 'head' => $request->head, 'finding_ids' => ['review:42']];
+        $controller = $this->store->controllerLease($id, $first->workerId);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->requestFixRun(
+            $id, $first->workerId, $controller['token'], $request->head,
+            ['kind' => FixRunPrompt::KIND_FINDING, 'finding_ids' => ['review:42']],
+            $diagnostics, now: $now,
+        ));
+
+        // The fix-run engine merges the base with the default "Merge …" subject; the worker must advance
+        // the diff-scope base past the merge so the foreign base commit never fails the author gate.
+        $now += 400;
+        $second = $this->worker(mode: 'merge_default', clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
+        self::assertNotSame($first->head, $second->head, 'The fix run must produce a new merge head.');
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state'], 'The job returns to controller ownership after the fix run.');
+        self::assertSame($base, $job['diagnostics']['base_head'] ?? null, 'The stored base head advances to the merged base head.');
+    }
+
+    public function testFindingFixRunResumesAfterTheWorktreeWasCleanedUp(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        // The base branch moves forward and is pushed, so the finding fix run can merge it.
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+
+        // Record the finding and request the finding fix run directly (the review controller path).
+        $sha = str_repeat('a', 40);
+        $this->store->recordFindings($id, [
+            Finding::fromGitHub(Finding::SOURCE_REVIEW, '42', 'reviewer', 'The loop condition is inverted.', 'src/loop.php', 3, $sha, $sha, $sha),
+        ]);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['review'] = ['classification' => 'accepted_findings', 'head' => $request->head, 'finding_ids' => ['review:42']];
+        $controller = $this->store->controllerLease($id, $first->workerId);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->requestFixRun(
+            $id, $first->workerId, $controller['token'], $request->head,
+            ['kind' => FixRunPrompt::KIND_FINDING, 'finding_ids' => ['review:42']],
+            $diagnostics, now: $now,
+        ));
+
+        // Simulate the engine merging the base (default "Merge …" subject) and then a crash whose
+        // cleanup removed the worktree directory; the branch ref survives in the shared `.git`.
+        $path = $this->worktreeDir.'/job-'.$id;
+        $this->git($path, ['merge', '--no-edit', 'master']);
+        $this->remove($path);
+
+        // A fresh worker resumes over the shared `.git`'s branch ref, not the (now absent) worktree
+        // directory. It must detect the already-committed merge and advance the base head, never
+        // re-reconcile the foreign base commits as an unexpected author.
+        $now += 400;
+        $second = $this->worker(clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, 'The resume must not fail with an unexpected author: '.($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame($base, $job['diagnostics']['base_head'] ?? null, 'The stored base head advances to the merged base head even after cleanup.');
+    }
+
+    public function testFindingFixRunMergingAMovedBaseAfterTheControllerPreFetch(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        // The base branch moves upstream (S2) while the shared repo's `origin/master` stays stale (S1):
+        // the move is fetched into the bare origin directly, without touching the remote-tracking ref.
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $origin = $this->root.'/origin.git';
+        $this->git($this->root, ['--git-dir='.$origin, 'fetch', $this->repository, 'master:refs/heads/master']);
+
+        // The controller pre-fetches the base over HTTPS; the fake transport performs the real local fetch.
+        $this->transport->fetchRemote = $origin;
+
+        // A trusted review drives the fix run through the review controller, which pre-fetches the base.
+        $this->transport->pullRequests['example/repo#70']['draft'] = false;
+        $this->transport->reviews['example/repo#70'] = [
+            ['id' => 42, 'user' => ['login' => 'reviewer'], 'body' => 'Fix this.', 'commit_id' => $request->head, 'state' => 'changes_requested'],
+        ];
+        self::assertSame(Store::RUNNING, $this->reviewController($clock)->poll($request));
+        self::assertTrue($this->store->job($id)['fix_run_requested'] ?? false);
+
+        // The engine merges the now-fresh base; the worker verifies against `origin/master` and advances
+        // instead of escalating a legitimate merge as "dropped the fetched base".
+        $now += 400;
+        $second = $this->worker(mode: 'merge_default', clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame($base, $job['diagnostics']['base_head'] ?? null, 'The stored base head advances to the merged moved base.');
+    }
+
+    public function testFindingFixRunUsesTheConfiguredBaseBranch(): void
+    {
+        // A fixture whose base branch is `main`: the worker must read Config::$baseBranch to resolve and
+        // verify the merge against `origin/main`, never hard-code `master`.
+        $this->seedOriginMain();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->git($this->repository, ['push', '-q', 'origin', 'main']);
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+
+        $sha = str_repeat('a', 40);
+        $this->store->recordFindings($id, [
+            Finding::fromGitHub(Finding::SOURCE_REVIEW, '42', 'reviewer', 'The loop condition is inverted.', 'src/loop.php', 3, $sha, $sha, $sha),
+        ]);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['review'] = ['classification' => 'accepted_findings', 'head' => $request->head, 'finding_ids' => ['review:42']];
+        $controller = $this->store->controllerLease($id, $first->workerId);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->requestFixRun(
+            $id, $first->workerId, $controller['token'], $request->head,
+            ['kind' => FixRunPrompt::KIND_FINDING, 'finding_ids' => ['review:42']],
+            $diagnostics, now: $now,
+        ));
+
+        $now += 400;
+        $second = $this->worker(mode: 'merge_default_main', baseBranch: 'main', clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
+        self::assertNotSame($first->head, $second->head, 'The fix run must produce a new merge head.');
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame($base, $job['diagnostics']['base_head'] ?? null, 'The stored base head advances to the merged `main` head.');
+    }
+
+    public function testFindingFixRunFailsWhenTheConfiguredBaseBranchMismatches(): void
+    {
+        // The fixture base branch is `main` but the worker is configured with `master`: `origin/master`
+        // is absent (origin only carries `main`), so the run fails instead of advancing.
+        $this->seedOriginMain();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->git($this->repository, ['push', '-q', 'origin', 'main']);
+
+        $sha = str_repeat('a', 40);
+        $this->store->recordFindings($id, [
+            Finding::fromGitHub(Finding::SOURCE_REVIEW, '42', 'reviewer', 'The loop condition is inverted.', 'src/loop.php', 3, $sha, $sha, $sha),
+        ]);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['review'] = ['classification' => 'accepted_findings', 'head' => $request->head, 'finding_ids' => ['review:42']];
+        $controller = $this->store->controllerLease($id, $first->workerId);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->requestFixRun(
+            $id, $first->workerId, $controller['token'], $request->head,
+            ['kind' => FixRunPrompt::KIND_FINDING, 'finding_ids' => ['review:42']],
+            $diagnostics, now: $now,
+        ));
+
+        $now += 400;
+        $second = $this->worker(mode: 'merge_default_main', baseBranch: 'master', clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::FAILED, $second->status, 'A mismatched base branch must fail the fix run, not advance a wrong base: '.($second->details['error'] ?? ''));
+    }
+
+    public function testFindingFixRunResumesAfterTheEngineCommittedTheMerge(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+
+        $sha = str_repeat('a', 40);
+        $this->store->recordFindings($id, [
+            Finding::fromGitHub(Finding::SOURCE_REVIEW, '42', 'reviewer', 'The loop condition is inverted.', 'src/loop.php', 3, $sha, $sha, $sha),
+        ]);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['review'] = ['classification' => 'accepted_findings', 'head' => $request->head, 'finding_ids' => ['review:42']];
+        $controller = $this->store->controllerLease($id, $first->workerId);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->requestFixRun(
+            $id, $first->workerId, $controller['token'], $request->head,
+            ['kind' => FixRunPrompt::KIND_FINDING, 'finding_ids' => ['review:42']],
+            $diagnostics, now: $now,
+        ));
+
+        // Simulate the engine merging the base (default subject) and then a crash: the merge is in the
+        // worktree but the advanced base head was never persisted.
+        $path = $this->worktreeDir.'/job-'.$id;
+        $this->git($path, ['merge', '--no-edit', 'master']);
+
+        // A fresh worker resumes the interrupted run: it must detect the already-committed merge and
+        // advance the base head, never re-reconcile the foreign base commits as an unexpected author.
+        $now += 400;
+        $second = $this->worker(clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, 'The resume must not fail with an unexpected author: '.($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame($base, $job['diagnostics']['base_head'] ?? null, 'The resume advances the base head past the merge.');
+    }
+
+    public function testFindingFixRunEscalatesWhenTheEngineSmugglesASecondParent(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+
+        $sha = str_repeat('a', 40);
+        $this->store->recordFindings($id, [
+            Finding::fromGitHub(Finding::SOURCE_REVIEW, '42', 'reviewer', 'The loop condition is inverted.', 'src/loop.php', 3, $sha, $sha, $sha),
+        ]);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['review'] = ['classification' => 'accepted_findings', 'head' => $request->head, 'finding_ids' => ['review:42']];
+        $controller = $this->store->controllerLease($id, $first->workerId);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->requestFixRun(
+            $id, $first->workerId, $controller['token'], $request->head,
+            ['kind' => FixRunPrompt::KIND_FINDING, 'finding_ids' => ['review:42']],
+            $diagnostics, now: $now,
+        ));
+
+        // The engine smuggles its own commit in as the merge's second parent: the topology guard must
+        // escalate to awaiting_action, never burn the bounded retry on a deterministic violation.
+        $now += 400;
+        $second = $this->worker(mode: 'merge_smuggled', clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::ESCALATED, $second->status, (string) ($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state'], 'The smuggled merge parks in awaiting_action for a human.');
+        self::assertSame('merge_conflict_unresolvable', $job['diagnostics']['ci']['classification'] ?? null);
+        self::assertNull($job['worker_id'], 'The worker slot is released by the escalation.');
+    }
+
+    public function testSecondFixRunDoesNotReverifyTheFirstRunsMerge(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+
+        // First finding fix run: the engine merges the base (the only run that merges).
+        $sha = str_repeat('a', 40);
+        $this->store->recordFindings($id, [
+            Finding::fromGitHub(Finding::SOURCE_REVIEW, '42', 'reviewer', 'First finding.', 'src/loop.php', 3, $sha, $sha, $sha),
+        ]);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['review'] = ['classification' => 'accepted_findings', 'head' => $request->head, 'finding_ids' => ['review:42']];
+        $controller = $this->store->controllerLease($id, $first->workerId);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->requestFixRun(
+            $id, $first->workerId, $controller['token'], $request->head,
+            ['kind' => FixRunPrompt::KIND_FINDING, 'finding_ids' => ['review:42']],
+            $diagnostics, now: $now,
+        ));
+
+        $now += 400;
+        $mergeRun = $this->worker(mode: 'merge_default', clock: $clock)->runNext();
+        self::assertNotNull($mergeRun);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $mergeRun->status, (string) ($mergeRun->details['error'] ?? ''));
+        $mergeHead = $mergeRun->head;
+        self::assertIsString($mergeHead, 'The first fix run must publish a merge head.');
+        $mergeRequest = $mergeRun->publicationRequest();
+        self::assertNotNull($mergeRequest);
+        $this->publicationController($clock)->publish($mergeRequest, 'Title', 'Body');
+
+        // A second finding fix run that does NOT merge: the worker must not re-fetch and re-verify the
+        // already-incorporated first merge, whose second parent is now the stored base head.
+        $sha2 = str_repeat('b', 40);
+        $this->store->recordFindings($id, [
+            Finding::fromGitHub(Finding::SOURCE_REVIEW, '43', 'reviewer', 'Second finding.', 'src/loop.php', 3, $sha2, $sha2, $sha2),
+        ]);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['review'] = ['classification' => 'accepted_findings', 'head' => $mergeHead, 'finding_ids' => ['review:43']];
+        $controller = $this->store->controllerLease($id, $mergeRun->workerId);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->requestFixRun(
+            $id, $mergeRun->workerId, $controller['token'], $mergeHead,
+            ['kind' => FixRunPrompt::KIND_FINDING, 'finding_ids' => ['review:43']],
+            $diagnostics, now: $now,
+        ));
+
+        $now += 400;
+        $second = $this->worker(clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame($base, $job['diagnostics']['base_head'] ?? null, 'The second fix run keeps the first run\'s advanced base head.');
+    }
+
     public function testFixRunAcceptsLegacyCoderJobSubjectCommit(): void
     {
         $now = time();
@@ -1688,6 +2725,15 @@ final class WorkerTest extends TestCase
         return $this->store->enqueue('example/repo', 'fixture', issueNumber: 1, diagnostics: ['prompt' => 'Implement the fixture']);
     }
 
+    /** @return \Closure(string):AgentRunner */
+    private function retryableDiagnosis(string $reason = 'a missing import'): \Closure
+    {
+        return fn (string $worktree): AgentRunner => new RecordingDiagnosisRunner(
+            $this->logDir,
+            new RunAnswer(false, "Reason: {$reason}\nVerdict: retryable\nFix: add the import\n", null),
+        );
+    }
+
     private function enqueueIssue(): int
     {
         $this->transport->issues['example/repo#7'] = [
@@ -1709,6 +2755,14 @@ final class WorkerTest extends TestCase
     {
         return new CiController(
             $this->store, $this->clients, $this->publicationController($clock), new CheckClassifier(), new CiConfig(),
+            $clock ?? time(...),
+        );
+    }
+
+    private function reviewController(?\Closure $clock = null): ReviewController
+    {
+        return new ReviewController(
+            $this->store, $this->clients, $this->publicationController($clock), new ReviewTrust('human', $this->clients), new ReviewConfig(),
             $clock ?? time(...),
         );
     }
@@ -1833,13 +2887,19 @@ final class WorkerTest extends TestCase
         self::assertCount($before, $this->transport->writes(), 'No GitHub write may happen before rejection.');
     }
 
-    private function worker(?Store $store = null, string $mode = 'write', int $leaseSeconds = 300, ?string $worktreeDir = null, ?\Closure $clock = null): Worker
+    private function worker(?Store $store = null, string $mode = 'write', int $leaseSeconds = 300, ?string $worktreeDir = null, ?\Closure $clock = null, ?\Closure $diagnosis = null, string $baseBranch = 'master'): Worker
     {
+        $diagnosis ??= fn (string $worktree): AgentRunner => new RecordingDiagnosisRunner(
+            $this->logDir,
+            new RunAnswer(false, "Reason: not fixable by retrying\nVerdict: not_retryable\nFix: none\n", null),
+        );
+
         return new Worker(
-            $this->config($leaseSeconds, $worktreeDir),
+            $this->config($leaseSeconds, $worktreeDir, baseBranch: $baseBranch),
             $store ?? $this->store,
             fn (string $worktree): FakeCoderRunner => new FakeCoderRunner($worktree, $this->stateDir, $this->logDir, $mode),
             clock: $clock,
+            diagnosisRunnerFactory: $diagnosis,
         );
     }
 
@@ -1853,6 +2913,7 @@ final class WorkerTest extends TestCase
         string $kimiBin = 'kimi',
         string $kimiHome = '',
         string $kimiModel = '',
+        string $baseBranch = 'master',
     ): Config {
         return new Config(
             repository: $this->repository,
@@ -1870,6 +2931,7 @@ final class WorkerTest extends TestCase
             kimiBin: $kimiBin,
             kimiHome: $kimiHome,
             kimiModel: $kimiModel,
+            baseBranch: $baseBranch,
         );
     }
 
@@ -1882,6 +2944,30 @@ final class WorkerTest extends TestCase
         self::assertSame(0, $result['exit'], $result['stderr'].$result['stdout']);
 
         return trim($result['stdout']);
+    }
+
+    /** Seed a local bare `origin` for the managed repository, so `origin/master` is present in the shared `.git` for verification. */
+    private function seedOrigin(): void
+    {
+        $origin = $this->root.'/origin.git';
+        $this->git($this->root, ['init', '--bare', '-q', $origin]);
+        $this->git($this->repository, ['remote', 'add', 'origin', $origin]);
+        $this->git($this->repository, ['push', '-q', '-u', 'origin', 'master']);
+    }
+
+    /** Seed `origin` for a fixture whose base branch is `main` (not `master`), pushing only `main`. */
+    private function seedOriginMain(): void
+    {
+        $this->git($this->repository, ['branch', '-m', 'main']);
+        $origin = $this->root.'/origin.git';
+        $this->git($this->root, ['init', '--bare', '-q', $origin]);
+        $this->git($this->repository, ['remote', 'add', 'origin', $origin]);
+        $this->git($this->repository, ['push', '-q', '-u', 'origin', 'main']);
+    }
+
+    private function pushOriginMaster(): void
+    {
+        $this->git($this->repository, ['push', '-q', 'origin', 'master']);
     }
 
     /** @param list<string> $arguments */

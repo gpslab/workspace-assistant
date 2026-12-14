@@ -23,8 +23,11 @@ final class ChatSurface
     private const string EPIC_PAUSED = 'paused';
     private const string EPIC_DONE = 'done';
 
-    /** Allowed epic slug: it doubles as the plan file name and the signal directory name, so no `/` and no leading dot. */
-    private const string EPIC_SLUG_RE = '/^[A-Za-z0-9][A-Za-z0-9._-]*$/';
+    /**
+     * Allowed epic slug: it doubles as the plan file name and the signal directory name, so no `/` and no leading dot.
+     * Shared with the maintainer reset tool ({@see EpicReset}), which refuses a slug the same way.
+     */
+    public const string EPIC_SLUG_RE = '/^[A-Za-z0-9][A-Za-z0-9._-]*$/';
 
     /** How many start candidates the /epic list shows at most. */
     private const int EPIC_CANDIDATES_MAX = 10;
