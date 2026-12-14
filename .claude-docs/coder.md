@@ -454,6 +454,16 @@ like the secret guard: a command the guard can read is denied fail-closed, and a
 literal `.git` path component is matched, so a chmod of a directory named `fixture.git` or of a
 `.gitignore` file is allowed.
 
+The sibling `Coder\OpenroninLabelGuard` runs at the same two hook points, after the secret guard and
+the `.git` guard, and denies a `gh`/`glab` command (in command position) that writes the `openronin:`
+label from the engine's shell — the `--add-label`/`--add-labels`/`--remove-label`/`--remove-labels`
+flags, a `label create`, or a `gh api`/`glab api` POST/DELETE on a `…/labels` endpoint. The label starts
+coding work and may be set only by the human and the epic orchestrator, so the PM/chat mode must not set
+it with a shell command. Read forms (`gh issue list --label openronin:do-it`, a `labels=` query) are
+never blocked; like the `.git` guard it is a fail-closed text inspection. As with `GitMetadataGuard`,
+this wiring does not cover the default `ENGINE=claude` run, which has no PreToolUse guard hook at all —
+a pre-existing, broader gap tracked separately.
+
 The guard is prevention, not repair, and it never chowns or chmods the shared `.git` itself (the worker
 has no sudo). Repairing an already-broken shared `.git/objects` ownership stays with the author: after
 a manual re-init or any ownership/mode repair of the shared `.git`, re-grant the worker's access before
