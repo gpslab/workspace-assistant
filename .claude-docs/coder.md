@@ -115,6 +115,14 @@ a restart crash loop. The guard rejects new epic plans containing a coder-routed
 `Database::epicCreate()`, and `Epic\Orchestrator` checks it again immediately before applying
 `coder:do-it`, blocking the task and epic with an explicit reason instead of labelling the issue.
 
+**Label migration.** The four `openronin:*` machine labels were renamed to `coder:*` (`do-it`,
+`in-progress`, `awaiting-answer`, `awaiting-action`). When deploying this change, rename those labels
+on GitHub and re-attach them to every open issue and pull request — including active coder jobs still
+`running`/`queued` in `coder-state` — in the same window as the bot restart: otherwise intake queries
+`labels=coder%3Ado-it` and silently drops every in-flight `openronin:do-it` issue. The `openronin:*`
+HTML comment markers (`<!-- openronin:bot -->`, `<!-- openronin:review -->`, …) are markers, not
+labels, and do not change.
+
 ## Migrations and identities
 
 Numbered migrations run in ascending order inside an immediate transaction and are recorded in

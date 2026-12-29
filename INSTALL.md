@@ -466,6 +466,14 @@ epic does not prevent startup, but resuming it with coder-routed tasks is refuse
 a coder-routed repository are rejected, and an existing epic stops loudly rather than applying
 `coder:do-it` there. The map does not disable or drain an external Openronin service.
 
+**Label migration.** The four `openronin:*` machine labels were renamed to `coder:*` (`do-it`,
+`in-progress`, `awaiting-answer`, `awaiting-action`). When deploying this change, rename those labels
+on GitHub and re-attach them to every open issue and pull request — including active coder jobs still
+`running`/`queued` in `coder-state` — in the same window as the bot restart: otherwise intake queries
+`labels=coder%3Ado-it` and silently drops every in-flight `openronin:do-it` issue. The `openronin:*`
+HTML comment markers (`<!-- openronin:bot -->`, `<!-- openronin:review -->`, …) are markers, not
+labels, and do not change.
+
 ### Standalone coder controller pass
 
 When a repository is mapped to `coder`, the Bot additionally composes the publication, lifecycle,
