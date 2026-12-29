@@ -214,7 +214,7 @@ final class ConfigTest extends TestCase
 
     public function testGitlabForgeWarnsThatConfiguredCoderIntakeIsDisabled(): void
     {
-        $this->writeEnv("FORGE=gitlab\nOPENRONIN_LOGINS=bot\nREPOSITORY_EXECUTORS=group/proj:coder\nCODER_INTAKE_AUTHOR=peter\n");
+        $this->writeEnv("FORGE=gitlab\nCODER_LOGINS=bot\nREPOSITORY_EXECUTORS=group/proj:coder\nCODER_INTAKE_AUTHOR=peter\n");
 
         $warnings = Config::load($this->envFile)->startupWarnings();
 
@@ -285,7 +285,7 @@ final class ConfigTest extends TestCase
 
     public function testNewForgeKeysWinOverTheAliasesAndWarnOnce(): void
     {
-        $this->writeEnv("FORGE_OWNERS=new\nGITHUB_OWNERS=old\nFORGE_REPO=new/repo\nGITHUB_REPO=old/repo\nOPENRONIN_LOGINS=bot\n");
+        $this->writeEnv("FORGE_OWNERS=new\nGITHUB_OWNERS=old\nFORGE_REPO=new/repo\nGITHUB_REPO=old/repo\nCODER_LOGINS=bot\n");
         $config = Config::load($this->envFile);
 
         self::assertSame(['new'], $config->forgeOwners->all());
@@ -298,7 +298,7 @@ final class ConfigTest extends TestCase
 
     public function testAliasesAloneAreAcceptedWithoutWarning(): void
     {
-        $this->writeEnv("GITHUB_OWNERS=old\nOPENRONIN_LOGINS=bot\n");
+        $this->writeEnv("GITHUB_OWNERS=old\nCODER_LOGINS=bot\n");
         $config = Config::load($this->envFile);
 
         self::assertSame(['old'], $config->forgeOwners->all());
@@ -306,23 +306,44 @@ final class ConfigTest extends TestCase
         self::assertSame([], $config->startupWarnings());
     }
 
-    public function testOpenroninLoginsAreParsedAndSilenceTheWarning(): void
+    public function testCoderLoginsAreParsedAndSilenceTheWarning(): void
     {
-        $this->writeEnv("OPENRONIN_LOGINS= anime-db-bot , other,\n");
+        $this->writeEnv("CODER_LOGINS= anime-db-bot , other,\n");
         $config = Config::load($this->envFile);
 
-        self::assertSame(['anime-db-bot', 'other'], $config->openroninLogins);
+        self::assertSame(['anime-db-bot', 'other'], $config->coderLogins);
         self::assertSame([], $config->startupWarnings());
     }
 
-    public function testOpenroninLoginsUnsetWarnsOnce(): void
+    public function testCoderLoginsUnsetWarnsOnce(): void
     {
         $this->writeEnv();
         $config = Config::load($this->envFile);
 
-        self::assertSame([], $config->openroninLogins);
+        self::assertSame([], $config->coderLogins);
         self::assertCount(1, $config->startupWarnings());
-        self::assertStringContainsString('OPENRONIN_LOGINS', $config->startupWarnings()[0]);
+        self::assertStringContainsString('CODER_LOGINS', $config->startupWarnings()[0]);
+    }
+
+    public function testCoderLoginsFallBackToTheDeprecatedAlias(): void
+    {
+        $this->writeEnv("OPENRONIN_LOGINS= anime-db-bot , other,\n");
+        $config = Config::load($this->envFile);
+
+        self::assertSame(['anime-db-bot', 'other'], $config->coderLogins);
+        self::assertSame([], $config->startupWarnings());
+    }
+
+    public function testCoderLoginsWinsOverTheDeprecatedAliasAndWarnsOnce(): void
+    {
+        $this->writeEnv("CODER_LOGINS=new-bot\nOPENRONIN_LOGINS=old-bot\n");
+        $config = Config::load($this->envFile);
+
+        self::assertSame(['new-bot'], $config->coderLogins);
+        $warnings = $config->startupWarnings();
+        self::assertCount(1, $warnings);
+        self::assertStringContainsString('CODER_LOGINS', $warnings[0]);
+        self::assertStringContainsString('OPENRONIN_LOGINS', $warnings[0]);
     }
 
     public function testForgeOwnersUnsetHasNoDefault(): void
@@ -581,7 +602,7 @@ final class ConfigTest extends TestCase
     public function testEpicModelKeysAreIgnoredWhenExtraArgsModelPinsTheInstance(): void
     {
         foreach (["MODEL_EPIC_TICK=sonnet\nCLAUDE_EXTRA_ARGS=--model,haiku", "MODEL_EPIC_TICK=sonnet\nCLAUDE_EXTRA_ARGS=--model=haiku"] as $env) {
-            $this->writeEnv("OPENRONIN_LOGINS=bot\n".$env);
+            $this->writeEnv("CODER_LOGINS=bot\n".$env);
             self::assertSame(['MODEL_EPIC_TICK, MODEL_EPIC_FINAL and MODEL_EPIC_REVIEW are ignored: a --model in CLAUDE_EXTRA_ARGS pins the model for every run.'], Config::load($this->envFile)->startupWarnings());
         }
     }
@@ -589,7 +610,7 @@ final class ConfigTest extends TestCase
     public function testEachEpicModelKeyIsReportedAsNotAppliedOnOpencode(): void
     {
         foreach (['MODEL_EPIC_TICK', 'MODEL_EPIC_FINAL', 'MODEL_EPIC_REVIEW'] as $key) {
-            $this->writeEnv("OPENRONIN_LOGINS=bot\nENGINE=opencode\n{$key}=sonnet\n");
+            $this->writeEnv("CODER_LOGINS=bot\nENGINE=opencode\n{$key}=sonnet\n");
             self::assertSame(
                 [$key.' is not applied on OpenCode: the model of every run comes from OPENCODE_MODEL.'],
                 Config::load($this->envFile)->startupWarnings(),
@@ -599,7 +620,7 @@ final class ConfigTest extends TestCase
 
     public function testEverySetEpicModelKeyIsNamedInTheSingleOpencodeWarning(): void
     {
-        $this->writeEnv("OPENRONIN_LOGINS=bot\nENGINE=opencode\nMODEL_EPIC_TICK=sonnet\nMODEL_EPIC_FINAL=opus\nMODEL_EPIC_REVIEW=opus\n");
+        $this->writeEnv("CODER_LOGINS=bot\nENGINE=opencode\nMODEL_EPIC_TICK=sonnet\nMODEL_EPIC_FINAL=opus\nMODEL_EPIC_REVIEW=opus\n");
 
         self::assertSame(
             ['MODEL_EPIC_TICK, MODEL_EPIC_FINAL and MODEL_EPIC_REVIEW are not applied on OpenCode: the model of every run comes from OPENCODE_MODEL.'],
@@ -611,7 +632,7 @@ final class ConfigTest extends TestCase
     {
         // On OpenCode CLAUDE_MODELS does not apply: a provider/model value (the natural form there)
         // must not stop the start — it is reported as not applied instead.
-        $this->writeEnv("OPENRONIN_LOGINS=bot\nENGINE=opencode\nMODEL_EPIC_TICK=openai/gpt-5\n");
+        $this->writeEnv("CODER_LOGINS=bot\nENGINE=opencode\nMODEL_EPIC_TICK=openai/gpt-5\n");
 
         self::assertSame(
             ['MODEL_EPIC_TICK is not applied on OpenCode: the model of every run comes from OPENCODE_MODEL.'],
@@ -622,7 +643,7 @@ final class ConfigTest extends TestCase
     public function testEpicModelKeyOutsideClaudeModelsIsOnlyWarnedOnOpencodeForEveryKey(): void
     {
         foreach (['MODEL_EPIC_TICK', 'MODEL_EPIC_FINAL', 'MODEL_EPIC_REVIEW'] as $key) {
-            $this->writeEnv("OPENRONIN_LOGINS=bot\nENGINE=opencode\n{$key}=openai/gpt-5\n");
+            $this->writeEnv("CODER_LOGINS=bot\nENGINE=opencode\n{$key}=openai/gpt-5\n");
             $config = Config::load($this->envFile);
             self::assertStringContainsString($key, $config->startupWarnings()[0]);
             self::assertStringContainsString('is not applied on OpenCode', $config->startupWarnings()[0]);
@@ -631,24 +652,24 @@ final class ConfigTest extends TestCase
 
     public function testNoOpencodeWarningWithoutAnEpicModelKey(): void
     {
-        $this->writeEnv("OPENRONIN_LOGINS=bot\nENGINE=opencode\n");
+        $this->writeEnv("CODER_LOGINS=bot\nENGINE=opencode\n");
 
         self::assertSame([], Config::load($this->envFile)->startupWarnings());
     }
 
     public function testNoOpencodeWarningOnClaude(): void
     {
-        $this->writeEnv("OPENRONIN_LOGINS=bot\nMODEL_EPIC_TICK=sonnet\n");
+        $this->writeEnv("CODER_LOGINS=bot\nMODEL_EPIC_TICK=sonnet\n");
 
         self::assertSame([], Config::load($this->envFile)->startupWarnings());
     }
 
     public function testNoEpicWarningWhenNoEpicKeyIsSetOrNoExtraArgsModel(): void
     {
-        $this->writeEnv("OPENRONIN_LOGINS=bot\n");
+        $this->writeEnv("CODER_LOGINS=bot\n");
         self::assertSame([], Config::load($this->envFile)->startupWarnings());
 
-        $this->writeEnv("OPENRONIN_LOGINS=bot\nCLAUDE_EXTRA_ARGS=--model,haiku");
+        $this->writeEnv("CODER_LOGINS=bot\nCLAUDE_EXTRA_ARGS=--model,haiku");
         self::assertSame([], Config::load($this->envFile)->startupWarnings());
     }
 
@@ -886,7 +907,7 @@ final class ConfigTest extends TestCase
 
     public function testKimiKeysAreParsedFromEnv(): void
     {
-        $this->writeEnv("OPENRONIN_LOGINS=bot\nENGINE=kimi\nKIMI_BIN=/usr/local/bin/kimi\nKIMI_HOME=/srv/kimi\nKIMI_MODEL=kimi-k2\nKIMI_EXTRA_ARGS=--foo, bar\n");
+        $this->writeEnv("CODER_LOGINS=bot\nENGINE=kimi\nKIMI_BIN=/usr/local/bin/kimi\nKIMI_HOME=/srv/kimi\nKIMI_MODEL=kimi-k2\nKIMI_EXTRA_ARGS=--foo, bar\n");
         $config = Config::load($this->envFile);
 
         self::assertTrue($config->isKimi());
@@ -909,7 +930,7 @@ final class ConfigTest extends TestCase
     public function testRelativeKimiBinWarnsOnAKimiInstance(): void
     {
         // The bot's PATH has no `~/.kimi-code/bin`, so a bare name starts nothing.
-        $this->writeEnv("OPENRONIN_LOGINS=bot\nENGINE=kimi\nKIMI_BIN=kimi\n");
+        $this->writeEnv("CODER_LOGINS=bot\nENGINE=kimi\nKIMI_BIN=kimi\n");
 
         self::assertSame(
             ['KIMI_BIN=kimi is not an absolute path: a non-interactive shell resolves it against PATH, where `~/.kimi-code/bin` usually is not.'],
@@ -920,7 +941,7 @@ final class ConfigTest extends TestCase
     public function testRelativeKimiBinIsNotReportedOnAnotherEngine(): void
     {
         // The key is only read by a Kimi run, so a Claude or OpenCode instance is not warned about it.
-        $this->writeEnv("OPENRONIN_LOGINS=bot\nKIMI_BIN=kimi\n");
+        $this->writeEnv("CODER_LOGINS=bot\nKIMI_BIN=kimi\n");
 
         self::assertSame([], Config::load($this->envFile)->startupWarnings('/nonexistent-home'));
     }
@@ -929,7 +950,7 @@ final class ConfigTest extends TestCase
     {
         // A relative home never works: the run home symlinks its credentials, sessions and oauth to it,
         // and a relative symlink target resolves against the link's own directory, so the links dangle.
-        $this->writeEnv("OPENRONIN_LOGINS=bot\nENGINE=kimi\nKIMI_HOME=kimi-home\n");
+        $this->writeEnv("CODER_LOGINS=bot\nENGINE=kimi\nKIMI_HOME=kimi-home\n");
 
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('KIMI_HOME=kimi-home in .env must be an absolute path');
@@ -939,14 +960,14 @@ final class ConfigTest extends TestCase
     public function testRelativeKimiHomeIsNotRejectedOnAnotherEngine(): void
     {
         // KIMI_HOME is only read by a Kimi run, so a Claude or OpenCode instance starts without a check.
-        $this->writeEnv("OPENRONIN_LOGINS=bot\nKIMI_HOME=kimi-home\n");
+        $this->writeEnv("CODER_LOGINS=bot\nKIMI_HOME=kimi-home\n");
 
         self::assertSame('kimi-home', Config::load($this->envFile)->kimiHome);
     }
 
     public function testKimiEngineIsAcceptedFromEnvAndKeepsTheConfiguredFields(): void
     {
-        $this->writeEnv("OPENRONIN_LOGINS=bot\nENGINE=kimi\nKIMI_HOME=/srv/kimi\nKIMI_MODEL=kimi-k2\n");
+        $this->writeEnv("CODER_LOGINS=bot\nENGINE=kimi\nKIMI_HOME=/srv/kimi\nKIMI_MODEL=kimi-k2\n");
         $config = Config::load($this->envFile);
 
         self::assertTrue($config->isKimi());
@@ -991,7 +1012,7 @@ final class ConfigTest extends TestCase
     public function testEachEpicModelKeyIsReportedAsNotAppliedOnKimi(): void
     {
         foreach (['MODEL_EPIC_TICK', 'MODEL_EPIC_FINAL', 'MODEL_EPIC_REVIEW'] as $key) {
-            $this->writeEnv("OPENRONIN_LOGINS=bot\nENGINE=kimi\n{$key}=kimi-k2\n");
+            $this->writeEnv("CODER_LOGINS=bot\nENGINE=kimi\n{$key}=kimi-k2\n");
             self::assertSame(
                 [$key.' is not applied on Kimi: /model is read-only and the model of every run comes from KIMI_MODEL.'],
                 Config::load($this->envFile)->startupWarnings('/nonexistent-home'),
@@ -1003,7 +1024,7 @@ final class ConfigTest extends TestCase
     {
         // A Kimi alias (`KIMI_MODEL`) is not a member of CLAUDE_MODELS and must not stop the start:
         // the key is reported as not applied instead.
-        $this->writeEnv("OPENRONIN_LOGINS=bot\nENGINE=kimi\nMODEL_EPIC_TICK=kimi-k2\n");
+        $this->writeEnv("CODER_LOGINS=bot\nENGINE=kimi\nMODEL_EPIC_TICK=kimi-k2\n");
 
         self::assertSame(
             ['MODEL_EPIC_TICK is not applied on Kimi: /model is read-only and the model of every run comes from KIMI_MODEL.'],
@@ -1013,7 +1034,7 @@ final class ConfigTest extends TestCase
 
     public function testTheKimiWarningNamesEveryKeyItCovers(): void
     {
-        $this->writeEnv("OPENRONIN_LOGINS=bot\nENGINE=kimi\nMODEL_EPIC_TICK=kimi-k2\nMODEL_EPIC_FINAL=kimi-k2\nCLAUDE_MODELS=kimi-k2\n");
+        $this->writeEnv("CODER_LOGINS=bot\nENGINE=kimi\nMODEL_EPIC_TICK=kimi-k2\nMODEL_EPIC_FINAL=kimi-k2\nCLAUDE_MODELS=kimi-k2\n");
 
         self::assertSame(
             ['MODEL_EPIC_TICK, MODEL_EPIC_FINAL and CLAUDE_MODELS are not applied on Kimi: /model is read-only and the model of every run comes from KIMI_MODEL.'],
@@ -1023,7 +1044,7 @@ final class ConfigTest extends TestCase
 
     public function testClaudeModelsAloneIsReportedOnKimi(): void
     {
-        $this->writeEnv("OPENRONIN_LOGINS=bot\nENGINE=kimi\nCLAUDE_MODELS=kimi-k2,kimi-k2-mini\n");
+        $this->writeEnv("CODER_LOGINS=bot\nENGINE=kimi\nCLAUDE_MODELS=kimi-k2,kimi-k2-mini\n");
 
         self::assertSame(
             ['CLAUDE_MODELS is not applied on Kimi: /model is read-only and the model of every run comes from KIMI_MODEL.'],
@@ -1033,14 +1054,14 @@ final class ConfigTest extends TestCase
 
     public function testNoKimiWarningWhenTheKeysAreUnset(): void
     {
-        $this->writeEnv("OPENRONIN_LOGINS=bot\nENGINE=kimi\n");
+        $this->writeEnv("CODER_LOGINS=bot\nENGINE=kimi\n");
 
         self::assertSame([], Config::load($this->envFile)->startupWarnings('/nonexistent-home'));
     }
 
     public function testNoKimiWarningOnAnotherEngine(): void
     {
-        $this->writeEnv("OPENRONIN_LOGINS=bot\nCLAUDE_MODELS=sonnet\n");
+        $this->writeEnv("CODER_LOGINS=bot\nCLAUDE_MODELS=sonnet\n");
 
         self::assertSame([], Config::load($this->envFile)->startupWarnings('/nonexistent-home'));
     }
@@ -1051,7 +1072,7 @@ final class ConfigTest extends TestCase
         $home = sys_get_temp_dir().'/tghome_'.uniqid('', true);
         mkdir($home.'/.agents', 0777, true);
         try {
-            $this->writeEnv("OPENRONIN_LOGINS=bot\nENGINE=kimi\n");
+            $this->writeEnv("CODER_LOGINS=bot\nENGINE=kimi\n");
             self::assertStringContainsString('.agents', Config::load($this->envFile)->startupWarnings($home)[0]);
         } finally {
             rmdir($home.'/.agents');
@@ -1065,7 +1086,7 @@ final class ConfigTest extends TestCase
         mkdir($home.'/.agents', 0777, true);
         try {
             foreach ([Config::DEFAULT_ENGINE_FINGERPRINT, Config::ENGINE_OPENCODE] as $engine) {
-                $this->writeEnv("OPENRONIN_LOGINS=bot\nENGINE={$engine}\n");
+                $this->writeEnv("CODER_LOGINS=bot\nENGINE={$engine}\n");
                 self::assertSame([], Config::load($this->envFile)->startupWarnings($home));
             }
         } finally {

@@ -330,7 +330,7 @@ final class IntakeControllerTest extends TestCase
         $this->api->issues['acme/open'] = [self::issue(10)];
         $this->api->issues['acme/unlisted'] = [self::issue(11)];
 
-        $examined = $this->controller(['acme/allowed' => 'coder', 'acme/open' => 'openronin'], work: 20)->poll();
+        $examined = $this->controller(['acme/allowed' => 'coder'], work: 20)->poll();
 
         self::assertSame(8, $examined);
         self::assertCount(1, $this->store->jobs());

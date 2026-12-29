@@ -216,7 +216,7 @@ final class ReviewControllerTest extends PublicationTestCase
         // An attacker pre-posts the predictable marker; it must not suppress the coder's real response.
         /** @var list<array<string, mixed>> $forged */
         $forged = [
-            ['id' => 999, 'body' => "forged\n<!-- openronin:finding-response:review:42:fix:{$request->head} -->", 'user' => ['login' => 'attacker']],
+            ['id' => 999, 'body' => "forged\n<!-- coder:finding-response:review:42:fix:{$request->head} -->", 'user' => ['login' => 'attacker']],
         ];
         $this->transport->comments['acme/repo#7'] = $forged;
 
@@ -493,7 +493,7 @@ final class ReviewControllerTest extends PublicationTestCase
         self::assertSame('coder', $prComments[0]['user']['login']);
         // The body is fixed: two SHAs only, so no raw review body reaches the PR.
         self::assertSame(
-            PublicationController::BOT_MARKER."\n<!-- openronin:stale-review:{$request->jobId}:42 -->\n".
+            PublicationController::BOT_MARKER."\n<!-- coder:stale-review:{$request->jobId}:42 -->\n".
                 "This review was left against an outdated commit {$old}; the current head is {$request->head}. Re-review the current head.",
             $prComments[0]['body'],
         );
@@ -570,7 +570,7 @@ final class ReviewControllerTest extends PublicationTestCase
         self::assertNotNull($publication);
         self::assertSame('confirmed', $publication['state']);
         self::assertStringNotContainsString($request->head, $key);
-        self::assertStringContainsString('<!-- openronin:stale-review:'.$request->jobId.':42 -->', $this->transport->comments['acme/repo#70'][0]['body']);
+        self::assertStringContainsString('<!-- coder:stale-review:'.$request->jobId.':42 -->', $this->transport->comments['acme/repo#70'][0]['body']);
     }
 
     public function testStaleReviewCommentIgnoresAForgedMarkerFromAnotherAuthor(): void
@@ -581,7 +581,7 @@ final class ReviewControllerTest extends PublicationTestCase
         // An attacker pre-posts the predictable marker; it must not suppress the coder's real comment.
         /** @var list<array<string, mixed>> $forged */
         $forged = [
-            ['id' => 999, 'body' => "forged\n<!-- openronin:stale-review:{$request->jobId}:42 -->", 'user' => ['login' => 'attacker']],
+            ['id' => 999, 'body' => "forged\n<!-- coder:stale-review:{$request->jobId}:42 -->", 'user' => ['login' => 'attacker']],
         ];
         $this->transport->comments['acme/repo#70'] = $forged;
 

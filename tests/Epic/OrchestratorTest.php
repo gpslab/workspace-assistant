@@ -643,7 +643,7 @@ final class OrchestratorTest extends TestCase
         $this->gh->states['a#1'] = $this->pr('a#1', 'open', cold: true, head: 'h1');
         $c->poll();
         self::assertSame(1, $this->reviewCount());
-        // openronin pushed fixes: the cold reviewer will not come on h2 (no synchronize).
+        // coder pushed fixes: the cold reviewer will not come on h2 (no synchronize).
         $this->gh->states['a#1'] = $this->pr('a#1', 'open', cold: true, head: 'h2');
         $this->now += 60;
         $c->poll();
@@ -1146,7 +1146,7 @@ final class OrchestratorTest extends TestCase
         self::assertSame(0, $this->blockedCount());
         self::assertSame([], $this->enqueued);
         self::assertSame(0, $this->epic()['stale_ticks']);
-        // The label hangs without activity for the whole stall budget (tick × stall): openronin has apparently crashed.
+        // The label hangs without activity for the whole stall budget (tick × stall): coder has apparently crashed.
         $this->now += 100;
         $c->poll();
         self::assertSame(1, $this->blockedCount());

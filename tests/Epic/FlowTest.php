@@ -475,7 +475,7 @@ final class FlowTest extends TestCase
         self::assertStringContainsString('Run kind: tick', $args);
         self::assertStringContainsString('<!-- epic:demo -->', $args);
         self::assertStringContainsString('every issue or PR comment', $args);
-        self::assertStringContainsString('openronin clarification', $args);
+        self::assertStringContainsString('coder clarification', $args);
         self::assertSame($this->root.'/state/epics/demo/signal.json', trim((string) file_get_contents($this->root.'/env.log')));
     }
 

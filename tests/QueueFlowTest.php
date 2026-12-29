@@ -1214,7 +1214,7 @@ final class QueueFlowTest extends TestCase
         // The authenticated marker names the actual run id (the one the Stop hook validates) and the
         // reviewed SHA, written out literally.
         self::assertSame(1, preg_match('/'.ReviewStatusHook::MARKER_RUN_ENV.'=(\S+)/', $captured, $runId), 'the marker run id env is set');
-        self::assertStringContainsString('openronin:review run='.$runId[1].' sha='.str_repeat('1', 40), $captured);
+        self::assertStringContainsString('coder:review run='.$runId[1].' sha='.str_repeat('1', 40), $captured);
         // The review engine receives the per-run reviewer credential, not the bot's own login. The
         // positive control: drop the injection and the engine falls back to the bot's own GH_TOKEN, so
         // this assertion turns red.

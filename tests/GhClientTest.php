@@ -397,7 +397,7 @@ final class GhClientTest extends TestCase
                 str_contains($line, 'workflows') => ['exit' => 0, 'stdout' => '{"workflow_runs":[]}', 'stderr' => ''],
                 default => ['exit' => 0, 'stdout' => '{"behind_by":0}', 'stderr' => ''],
             };
-        }, openroninLogins: $logins);
+        }, coderLogins: $logins);
 
         return $gh->taskState('r#1', self::MARKER);
     }
@@ -405,9 +405,9 @@ final class GhClientTest extends TestCase
     /**
      * @return array<string, mixed>
      */
-    private static function executorComment(string $at, string $login = 'openronin-bot'): array
+    private static function executorComment(string $at, string $login = 'coder-bot'): array
     {
-        return ['body' => "<!-- openronin:bot -->\ndone", 'createdAt' => $at, 'author' => ['__typename' => 'User', 'login' => $login]];
+        return ['body' => "<!-- coder:bot -->\ndone", 'createdAt' => $at, 'author' => ['__typename' => 'User', 'login' => $login]];
     }
 
     public function testExecutorLastWordWhenNewerThanAllOtherActivity(): void
@@ -453,9 +453,9 @@ final class GhClientTest extends TestCase
     {
         $trusted = self::executorComment('2026-01-01T11:00:00Z');
         $stranger = self::executorComment('2026-01-01T11:05:00Z', 'stranger');
-        self::assertTrue(self::lastWord([$trusted], logins: ['openronin-bot'])->executorLastWord);
-        self::assertFalse(self::lastWord([$trusted, $stranger], logins: ['openronin-bot'])->executorLastWord);
-        self::assertFalse(self::lastWord([$stranger], logins: ['openronin-bot'])->executorLastWord);
+        self::assertTrue(self::lastWord([$trusted], logins: ['coder-bot'])->executorLastWord);
+        self::assertFalse(self::lastWord([$trusted, $stranger], logins: ['coder-bot'])->executorLastWord);
+        self::assertFalse(self::lastWord([$stranger], logins: ['coder-bot'])->executorLastWord);
     }
 
     public function testColdSummaryIsRecognizedFromGraphqlBotAfterDraftExit(): void
@@ -503,12 +503,12 @@ final class GhClientTest extends TestCase
         self::assertTrue($changed($human));
         self::assertFalse($changed($epic));
         self::assertFalse($changed($bot));
-        $executor = [['body' => "<!-- openronin:bot -->\nread the remark, no changes needed", 'createdAt' => $late, 'author' => ['__typename' => 'User']]];
+        $executor = [['body' => "<!-- coder:bot -->\nread the remark, no changes needed", 'createdAt' => $late, 'author' => ['__typename' => 'User']]];
         self::assertFalse($changed($executor));
-        $padded = [['body' => "\n  <!-- openronin:bot -->\nok", 'createdAt' => $late, 'author' => ['__typename' => 'User']]];
+        $padded = [['body' => "\n  <!-- coder:bot -->\nok", 'createdAt' => $late, 'author' => ['__typename' => 'User']]];
         self::assertFalse($changed($padded));
         self::assertTrue($changed([...$executor, ...$human]));
-        $quoted = [['body' => 'wait <!-- openronin:bot -->', 'createdAt' => $late, 'author' => ['__typename' => 'User']]];
+        $quoted = [['body' => 'wait <!-- coder:bot -->', 'createdAt' => $late, 'author' => ['__typename' => 'User']]];
         self::assertTrue($changed($quoted));
         self::assertFalse($changed($before));
         self::assertTrue($changed([], [['body' => 'manual', 'state' => 'COMMENTED', 'submittedAt' => $late, 'commit' => ['oid' => 'rev']]]));
@@ -520,7 +520,7 @@ final class GhClientTest extends TestCase
      */
     private static function executorChanged(string $author, array $logins): bool
     {
-        $comment = [['body' => "<!-- openronin:bot -->\nreply", 'createdAt' => '2026-01-01T11:00:00Z', 'author' => ['__typename' => 'User', 'login' => $author]]];
+        $comment = [['body' => "<!-- coder:bot -->\nreply", 'createdAt' => '2026-01-01T11:00:00Z', 'author' => ['__typename' => 'User', 'login' => $author]]];
         $gh = new GhClient(new ForgeOwners(['o']), 5, static function (array $cmd): array {
             return match (true) {
                 $cmd === ['gh', 'api', 'user'] => ['exit' => 0, 'stdout' => '{"login":"Epic-Bot"}', 'stderr' => ''],
@@ -528,7 +528,7 @@ final class GhClientTest extends TestCase
                 str_contains(implode(' ', $cmd), 'workflows') => ['exit' => 0, 'stdout' => '{"workflow_runs":[]}', 'stderr' => ''],
                 default => ['exit' => 0, 'stdout' => '{"behind_by":0}', 'stderr' => ''],
             };
-        }, openroninLogins: $logins);
+        }, coderLogins: $logins);
         self::$pending = $comment;
 
         return $gh->taskState('r#1', self::MARKER)->changedAfterReview;
@@ -537,13 +537,13 @@ final class GhClientTest extends TestCase
     /** @var array<int, array<string, mixed>> */
     private static array $pending = [];
 
-    public function testOpenroninMarkerCountsOnlyFromListedLogins(): void
+    public function testCoderMarkerCountsOnlyFromListedLogins(): void
     {
         self::assertFalse(self::executorChanged('Anime-DB-Bot', ['anime-db-bot']));
         self::assertTrue(self::executorChanged('stranger', ['anime-db-bot']));
     }
 
-    public function testOpenroninMarkerFromAnyoneWithoutLogins(): void
+    public function testCoderMarkerFromAnyoneWithoutLogins(): void
     {
         self::assertFalse(self::executorChanged('stranger', []));
     }
@@ -864,7 +864,7 @@ final class GhClientTest extends TestCase
             'repos/anime-db/a/pulls/5/comments?per_page=100&page=1' => $page1,
             'repos/anime-db/a/pulls/5/comments?per_page=100&page=2' => [
                 ['user' => $bot, 'path' => 'src/B.php', 'line' => null, 'original_line' => 7, 'body' => 'second page'],
-                ['user' => ['login' => 'openronin'], 'path' => 'src/B.php', 'line' => 8, 'body' => 'addressed'],
+                ['user' => ['login' => 'coder'], 'path' => 'src/B.php', 'line' => 8, 'body' => 'addressed'],
             ],
             'repos/anime-db/a/pulls/5/reviews?per_page=100&page=1' => [
                 ['user' => $bot, 'body' => 'review summary'],
@@ -1008,11 +1008,11 @@ final class GhClientTest extends TestCase
 
     public function testMergeDeletesBranchOfSameRepoPr(): void
     {
-        $calls = self::mergeCalls(['ref' => 'openronin/7-x y', 'repo' => ['full_name' => 'o/r']]);
+        $calls = self::mergeCalls(['ref' => 'coder/7-x y', 'repo' => ['full_name' => 'o/r']]);
 
         self::assertSame(['gh', 'pr', 'merge', '7', '--merge', '--repo', 'o/r'], $calls[0]);
         self::assertSame(['gh', 'api', 'repos/o/r/pulls/7'], $calls[1]);
-        self::assertSame(['gh', 'api', '-X', 'DELETE', 'repos/o/r/git/refs/heads/openronin/7-x%20y'], $calls[2]);
+        self::assertSame(['gh', 'api', '-X', 'DELETE', 'repos/o/r/git/refs/heads/coder/7-x%20y'], $calls[2]);
     }
 
     public function testMergeKeepsBranchOfForkPr(): void
@@ -1023,7 +1023,7 @@ final class GhClientTest extends TestCase
 
     public function testMergeKeepsBranchOfNotYetMergedPr(): void
     {
-        $head = ['ref' => 'openronin/7-x', 'repo' => ['full_name' => 'o/r']];
+        $head = ['ref' => 'coder/7-x', 'repo' => ['full_name' => 'o/r']];
 
         self::assertCount(2, self::mergeCalls($head, ['exit' => 0, 'stdout' => '', 'stderr' => ''], false));
     }
@@ -1035,7 +1035,7 @@ final class GhClientTest extends TestCase
 
     public function testMergeIgnoresDeleteErrors(): void
     {
-        $head = ['ref' => 'openronin/7-x', 'repo' => ['full_name' => 'o/r']];
+        $head = ['ref' => 'coder/7-x', 'repo' => ['full_name' => 'o/r']];
 
         self::assertCount(3, self::mergeCalls($head, ['exit' => 1, 'stdout' => '', 'stderr' => 'gh: Reference does not exist (HTTP 422)']));
         self::assertCount(3, self::mergeCalls($head, ['exit' => 1, 'stdout' => '', 'stderr' => 'gh: boom (HTTP 500)']));

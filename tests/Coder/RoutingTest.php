@@ -54,10 +54,10 @@ final class RoutingTest extends TestCase
         self::assertSame(10, $config->requestTimeoutSeconds);
     }
 
-    public function testOneTypedMapDefinesExclusiveExecutorsAndTheCoderAllowlist(): void
+    public function testOneTypedMapDefinesTheCoderAllowlist(): void
     {
         $config = $this->config(<<<'ENV'
-            REPOSITORY_EXECUTORS=acme/one:coder,acme/two:openronin,ACME/three:coder
+            REPOSITORY_EXECUTORS=acme/one:coder,acme/two:coder,ACME/three:coder
             CODER_INTAKE_AUTHOR=peter
             CODER_INTAKE_POLL_SECONDS=9
             CODER_INTAKE_TICK_BUDGET=3
@@ -65,19 +65,26 @@ final class RoutingTest extends TestCase
             CODER_INTAKE_REQUEST_TIMEOUT=2
             ENV);
 
-        self::assertSame(['acme/one', 'acme/three'], $config->routing->coderRepositories());
+        self::assertSame(['acme/one', 'acme/three', 'acme/two'], $config->routing->coderRepositories());
         self::assertTrue($config->routing->isCoderRouted('acme/ONE'));
-        self::assertFalse($config->routing->isCoderRouted('acme/two'));
+        self::assertTrue($config->routing->isCoderRouted('acme/two'));
         self::assertFalse($config->routing->isCoderRouted('acme/unlisted'));
         self::assertSame('peter', $config->trustedAuthor);
         self::assertSame([9, 3, 7, 2], [$config->pollSeconds, $config->tickBudgetSeconds, $config->workBudget, $config->requestTimeoutSeconds]);
+    }
+
+    public function testOpenroninExecutorIsRejected(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage("Unknown executor 'openronin'");
+        $this->config("REPOSITORY_EXECUTORS=acme/one:openronin\nCODER_INTAKE_AUTHOR=peter");
     }
 
     public function testDuplicateAndConflictingAssignmentsAreRejectedEvenAcrossCase(): void
     {
         $this->expectException(\InvalidArgumentException::class);
         $this->expectExceptionMessage('duplicate/conflicting');
-        $this->config("REPOSITORY_EXECUTORS=acme/one:coder,ACME/one:openronin\nCODER_INTAKE_AUTHOR=peter");
+        $this->config("REPOSITORY_EXECUTORS=acme/one:coder,ACME/one:coder\nCODER_INTAKE_AUTHOR=peter");
     }
 
     public function testUnknownExecutorIsRejected(): void
@@ -138,7 +145,7 @@ final class RoutingTest extends TestCase
     public function testNewPlansForCoderRepositoriesFailClearlyAndOtherPlansPass(): void
     {
         $guard = new RoutingGuard(
-            new Routing(['acme/one' => 'coder', 'acme/two' => 'openronin']),
+            new Routing(['acme/one' => 'coder']),
             new Database($this->dir),
             new ForgeOwners(['acme']),
         );

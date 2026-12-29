@@ -353,7 +353,7 @@ final class GatesTest extends TestCase
         $s = self::pr('a#1', ['labels' => [$label]]);
         $decision = MergeGate::decide($s, 'h1', new Locale('en'));
         self::assertSame('wait', $decision['action']);
-        self::assertSame('openronin has an open question or is working on the task (an openronin label is set)', $decision['reason']);
+        self::assertSame('coder has an open question or is working on the task (a coder label is set)', $decision['reason']);
 
         $states = ['a#1' => $s];
         $this->runGates($states);
