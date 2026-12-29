@@ -205,7 +205,7 @@ phase.
 `review_status_reason_no_verdict`, followed by `review_status_reason_steps`; with
 `review_status_reason_ids` (`{ids}`) when the review body lacks ids of cold findings; and with
 `review_status_reason_marker` (`{problem}`) when the published review body lacks this run's authenticated
-`openronin:review` marker (a manual review only — an epic review run keeps its `epic:` marker). The hook
+`coder:review` marker (a manual review only — an epic review run keeps its `epic:` marker). The hook
 script gets the forge from the `--forge=<FORGE>` argument after the state directory (it does not load the
 config; a missing or unknown value means github): with `--forge=gitlab` the `_gitlab` variants of
 `review_status_reason_steps` and `review_status_reason_ids` are used instead, and the hardcoded fallback

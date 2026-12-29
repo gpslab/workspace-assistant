@@ -42,7 +42,7 @@ touch `/etc` or `systemctl` and does not start the bot. The output is in English
 | `--bot-token-file=PATH`     | read `BOT_TOKEN` from a file (a trailing line break is trimmed)    |
 | `--allowed-user-ids`        | `ALLOWED_USER_IDS` (required; digits separated by commas)          |
 | `--repo-path`               | `REPO_PATH` (required)                                             |
-| `--forge`, `--forge-host`, `--forge-owners`, `--forge-repo` (`--github-owners` and `--github-repo` are accepted as aliases), `--engine`, `--claude-bin`, `--opencode-bin`, `--opencode-model`, `--opencode-extra-args`, `--kimi-bin`, `--kimi-home`, `--kimi-model`, `--kimi-extra-args`, `--bot-locale`, `--timezone`, `--openronin-logins`, `--claude-extra-args` | the key of the same name (optional) |
+| `--forge`, `--forge-host`, `--forge-owners`, `--forge-repo` (`--github-owners` and `--github-repo` are accepted as aliases), `--engine`, `--claude-bin`, `--opencode-bin`, `--opencode-model`, `--opencode-extra-args`, `--kimi-bin`, `--kimi-home`, `--kimi-model`, `--kimi-extra-args`, `--bot-locale`, `--timezone`, `--coder-logins` (`--openronin-logins` is accepted as an alias), `--claude-extra-args` | the key of the same name (optional) |
 | `--non-interactive`         | never ask questions (implied when stdin is not a terminal)         |
 | `--skip-network-checks`     | report a failed `getMe` / `git ls-remote` as a warning, not an error |
 | `--unit-file=PATH`          | also write the systemd unit to `PATH` (the directory must exist)   |
@@ -301,8 +301,8 @@ Claude; nothing filters the injected memory. The same holds for a Kimi run and t
 | `FORGE_HOST` | `github.com` / `gitlab.com` | Forge host, by `FORGE` |
 | `FORGE_REPO` | empty | Workspace repository as `owner/name`, for commit links (alias: `GITHUB_REPO`; the new key wins, a warning is logged when both are set) |
 | `FORGE_OWNERS` | empty | Owners the bot works with; the first is the default owner; with `FORGE=gitlab` an owner may be a namespace path `group/subgroup` (alias: `GITHUB_OWNERS`) |
-| `OPENRONIN_LOGINS` | empty | Logins allowed to author the `<!-- openronin:bot -->` marker |
-| `REPOSITORY_EXECUTORS` | empty | Exclusive repository-to-executor map, comma-separated `owner/repository:openronin` or `owner/repository:coder`. The repositories mapped to `coder` are the standalone intake allowlist; empty disables it |
+| `CODER_LOGINS` | empty | Logins allowed to author the `<!-- coder:bot -->` marker (alias: `OPENRONIN_LOGINS`; the new key wins, a warning is logged when both are set) |
+| `REPOSITORY_EXECUTORS` | empty | Exclusive repository-to-executor map, comma-separated `owner/repository:coder` assignments. The repositories mapped to `coder` are the standalone intake allowlist; empty disables it |
 | `CODER_INTAKE_AUTHOR` | empty | Trusted human GitHub login whose `openronin:do-it` label event authorizes standalone intake; required with coder routing. Separate from Telegram and executor login settings |
 | `CODER_INTAKE_POLL_SECONDS` | `30` | Seconds between bounded read-only intake passes (minimum `5`) |
 | `CODER_INTAKE_TICK_BUDGET` | `30` | Time budget of one intake pass, seconds; a pass runs in the single-threaded Bot loop, so a slow `gh` can delay replies and `/stop` for roughly this long |
@@ -351,7 +351,7 @@ Claude; nothing filters the injected memory. The same holds for a Kimi run and t
 | `EPIC_POLL_SECONDS` | `30` | Seconds between epic poll passes, counted from the end of the previous pass (minimum `10`) |
 | `EPIC_TICK_MINUTES` | `30` | Interval of the timer tick |
 | `EPIC_STALL_TICKS` | `6` | Timer ticks in a row without progress before the epic is blocked |
-| `EPIC_QUIET_MINUTES` | `10` | PR quiet period before the hot review; a safety net, since the review is queued earlier once openronin has the last word on a green PR |
+| `EPIC_QUIET_MINUTES` | `10` | PR quiet period before the hot review; a safety net, since the review is queued earlier once coder has the last word on a green PR |
 | `EPIC_ANSWER_TIMEOUT_MINUTES` | `120` | Timeout of `openronin:awaiting-answer` |
 | `EPIC_MASTER_RED_HOURS` | `6` | Hours a confirmed red default branch is tolerated |
 
@@ -464,7 +464,7 @@ Each repository can have only one executor assignment. Routing a repository to `
 at startup while an epic containing it is `running`; pause or complete that epic first. A blocked
 epic does not prevent startup, but resuming it with coder-routed tasks is refused. New epic plans for
 a coder-routed repository are rejected, and an existing epic stops loudly rather than applying
-`openronin:do-it` there. The map does not disable or drain an external Openronin service.
+`openronin:do-it` there.
 
 ### Standalone coder controller pass
 
