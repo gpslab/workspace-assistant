@@ -275,9 +275,10 @@ SHELL;
      * (a different OS user in the shared group, not the owner) then cannot write `FETCH_HEAD` there.
      * Add the group-write bit so the fetch can create it, matching the already-group-writable
      * `.git/worktrees` parent (2775). Symbolic `g+w` (not an absolute octal) preserves the setgid and
-     * sticky bits, and the operation is unconditional and idempotent so a worktree created before this
-     * fix is healed on resume too. The gitdir is resolved via `git rev-parse --absolute-git-dir`, not a
-     * hardcoded `.git/worktrees/<id>` path.
+     * sticky bits. The chmod is skipped when the bit is already set: only the owner (or root) may call
+     * `chmod(2)`, so a gitdir the worker does not own must not fail `prepare()` when there is nothing to
+     * change, while a worktree created before this fix is still healed on resume. The gitdir is resolved
+     * via `git rev-parse --absolute-git-dir`, not a hardcoded `.git/worktrees/<id>` path.
      *
      * @param \Closure():void|null $onTick
      */
@@ -285,8 +286,12 @@ SHELL;
     {
         $gitDir = $this->git($path, ['rev-parse', '--absolute-git-dir'], $onTick);
         $mode = fileperms($gitDir);
-        if ($mode === false || !chmod($gitDir, $mode | 0020)) {
-            throw new \RuntimeException('Unable to make the worktree gitdir group-writable: '.$gitDir);
+        // Only the owner (or root) may chmod(2); a gitdir whose group-write bit is already set must not
+        // fail prepare() when the worker is not its owner (e.g. a worktree created under an earlier
+        // service user or by hand). Skip the chmod when there is nothing to change.
+        if ($mode === false || (($mode & 0020) === 0 && !@chmod($gitDir, $mode | 0020))) {
+            $error = error_get_last();
+            throw new \RuntimeException('Unable to make the worktree gitdir group-writable: '.$gitDir.($error !== null ? ' ('.$error['message'].')' : ''));
         }
     }
 
