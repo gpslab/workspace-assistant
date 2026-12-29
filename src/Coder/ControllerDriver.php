@@ -236,7 +236,7 @@ final class ControllerDriver
         }
         // Terminal label reconciliation: worker-terminal jobs (`failed`/`cancelled`) without a PR hold
         // no controller lease, so they are never visited by controllerJobs(). This lease-free pass removes
-        // the stale `openronin:do-it` label once the job's own label event is still the latest.
+        // the stale `coder:do-it` label once the job's own label event is still the latest.
         foreach ($this->labels->candidates() as $job) {
             if ($processed >= $this->config->maxJobs || ($this->clock)() >= $deadline) {
                 break;

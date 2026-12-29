@@ -119,7 +119,7 @@ final class GhClientTest extends TestCase
             'lastEditedAt' => '2025-12-31T23:59:59Z',
         ], $gh->issueContent('o/r', 7, 2));
         self::assertSame([
-            ['gh', 'api', 'repos/o/r/issues?state=open&labels=openronin%3Ado-it&sort=created&direction=asc&per_page=50&page=2'],
+            ['gh', 'api', 'repos/o/r/issues?state=open&labels=coder%3Ado-it&sort=created&direction=asc&per_page=50&page=2'],
             ['gh', 'api', 'repos/o/r/issues/7/events?per_page=100&page=1'],
         ], array_slice($calls, 0, 2));
         self::assertSame(['gh', 'api', 'graphql', '-f'], array_slice($calls[2], 0, 4));
@@ -173,7 +173,7 @@ final class GhClientTest extends TestCase
         $marker = '<!-- epic:x -->';
         $payload = ['data' => ['repository' => ['issue' => [
             'state' => 'CLOSED',
-            'labels' => ['nodes' => [['name' => 'openronin:in-progress']]],
+            'labels' => ['nodes' => [['name' => 'coder:in-progress']]],
             'comments' => ['totalCount' => 2, 'nodes' => [
                 ['body' => "q {$marker}", 'createdAt' => '2026-01-01T10:00:00Z', 'author' => ['login' => 'epic-bot']],
                 ['body' => 'human', 'createdAt' => '2026-01-01T11:00:00Z'],
@@ -208,7 +208,7 @@ final class GhClientTest extends TestCase
         self::assertSame(strtotime('2026-01-01T10:00:00Z'), $s->lastEpicComment);
         self::assertSame(strtotime('2026-01-01T13:00:00Z'), $s->lastActivityAt);
         self::assertFalse($s->issueOpen);
-        self::assertTrue($s->hasLabel('openronin:in-progress'));
+        self::assertTrue($s->hasLabel('coder:in-progress'));
     }
 
     public function testFullTaskUsesItsOwnerInRepoArgument(): void

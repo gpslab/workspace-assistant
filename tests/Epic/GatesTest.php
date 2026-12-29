@@ -347,8 +347,8 @@ final class GatesTest extends TestCase
         self::assertSame([['epic', 'final']], $this->enqueued);
     }
 
-    #[DataProvider('openroninLabels')]
-    public function testOpenroninLabelHoldsMerge(string $label): void
+    #[DataProvider('coderLabels')]
+    public function testCoderLabelHoldsMerge(string $label): void
     {
         $s = self::pr('a#1', ['labels' => [$label]]);
         $decision = MergeGate::decide($s, 'h1', new Locale('en'));
@@ -363,9 +363,9 @@ final class GatesTest extends TestCase
     /**
      * @return array<string, array{string}>
      */
-    public static function openroninLabels(): array
+    public static function coderLabels(): array
     {
-        return ['awaiting-answer' => ['openronin:awaiting-answer'], 'in-progress' => ['openronin:in-progress']];
+        return ['awaiting-answer' => ['coder:awaiting-answer'], 'in-progress' => ['coder:in-progress']];
     }
 
     /**

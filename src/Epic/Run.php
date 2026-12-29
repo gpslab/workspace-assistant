@@ -181,7 +181,7 @@ final class Run
             if ($event['kind'] === MasterRecord::BROKEN) {
                 $paused = "Master CI is broken: repository {$event['repo']}, commit {$event['sha']}. {$verdict} Merges and releases in this repository are paused by the bot, except the fix task.";
                 $fix = $event['fix'] ?? null;
-                $createFix = 'create a fix task (run it through the instance\'s review steps for new tasks; labels per the rules; link the failed run in it) and add it to the epic through the signal field "added" without "after"; the bot sets `openronin:do-it` itself';
+                $createFix = 'create a fix task (run it through the instance\'s review steps for new tasks; labels per the rules; link the failed run in it) and add it to the epic through the signal field "added" without "after"; the bot sets `coder:do-it` itself';
                 if ($fix !== null && $fix !== '') {
                     // A same-repository task added after the breakage is only a candidate: a review tail or an
                     // unrelated extra task must not stop the tick from filing a real fix.
@@ -190,7 +190,7 @@ final class Run
                     $lines[] = "{$paused} ".ucfirst($createFix).'.';
                 }
             } else {
-                $lines[] = "Flaky test: repository {$event['repo']}, commit {$event['sha']}. The failed jobs of master CI were rerun by the bot and went green, so nothing is broken and the epic goes on. File a side issue about the unstable test (no `openronin:do-it` label, do not add it to the epic) and record it in the journal.";
+                $lines[] = "Flaky test: repository {$event['repo']}, commit {$event['sha']}. The failed jobs of master CI were rerun by the bot and went green, so nothing is broken and the epic goes on. File a side issue about the unstable test (no `coder:do-it` label, do not add it to the epic) and record it in the journal.";
             }
             $lines[] = 'Failed run: '.($runs !== '' ? $runs : 'none listed');
         }

@@ -364,7 +364,7 @@ final class OrchestratorTest extends TestCase
             'draft off' => [['pr' => 'open']],
             'head' => [['head' => 'zzz']],
             'mergeable' => [['mergeable' => 'false']],
-            'in-progress label' => [['labels' => ['openronin:in-progress']]],
+            'in-progress label' => [['labels' => ['coder:in-progress']]],
             'other label' => [['labels' => ['x']]],
             'comments' => [['comments' => 9]],
             'reviews' => [['reviews' => 3]],
@@ -423,8 +423,8 @@ final class OrchestratorTest extends TestCase
     public static function attention(): array
     {
         return [
-            'awaiting-answer' => [['labels' => ['openronin:awaiting-answer']]],
-            'awaiting-action' => [['labels' => ['openronin:awaiting-action']]],
+            'awaiting-answer' => [['labels' => ['coder:awaiting-answer']]],
+            'awaiting-action' => [['labels' => ['coder:awaiting-action']]],
             'ci red' => [['checks' => 'failed']],
             'foreign comment' => [['comments' => 2, 'foreign' => 1]],
             'issue closed without pr' => [['pr' => 'none', 'issueOpen' => false]],
@@ -568,7 +568,7 @@ final class OrchestratorTest extends TestCase
         $c = $this->orchestrator();
         $this->db->epicApplySignal('epic', [['task' => 'c#3', 'after' => []]], null, false);
         $this->settle($c);
-        $this->gh->states['c#3'] = new TaskState('c#3', ['openronin:awaiting-answer']);
+        $this->gh->states['c#3'] = new TaskState('c#3', ['coder:awaiting-answer']);
         $c->poll();
         self::assertCount(1, $this->enqueued);
     }
@@ -587,7 +587,7 @@ final class OrchestratorTest extends TestCase
         $c->poll();
         self::assertNull($this->epic()['fingerprint']);
         // During the run the GitHub state changes (the run's own actions).
-        $this->gh->states['a#1'] = new TaskState('a#1', ['openronin:do-it']);
+        $this->gh->states['a#1'] = new TaskState('a#1', ['coder:do-it']);
         $c->rememberAfterRun('epic');
         $c->poll();
         $this->enqueued = [];
@@ -630,7 +630,7 @@ final class OrchestratorTest extends TestCase
         $this->settle($c);
         $this->db->epicApplySignal('epic', [], [], false);
         $c->poll();
-        self::assertSame(['b#2 openronin:do-it'], $this->gh->labelled);
+        self::assertSame(['b#2 coder:do-it'], $this->gh->labelled);
         self::assertSame([], $this->enqueued);
         $this->now += 60;
         $c->poll();
@@ -652,7 +652,7 @@ final class OrchestratorTest extends TestCase
 
     public function testAwaitingAnswerWithoutEpicCommentDoesNotBlock(): void
     {
-        $this->gh->states['a#1'] = new TaskState('a#1', ['openronin:awaiting-answer'], lastEpicComment: null);
+        $this->gh->states['a#1'] = new TaskState('a#1', ['coder:awaiting-answer'], lastEpicComment: null);
         $this->now += 1_000_000;
         $this->orchestrator(answer: 7200)->poll();
         self::assertSame(0, $this->blockedCount());
@@ -714,7 +714,7 @@ final class OrchestratorTest extends TestCase
     {
         $this->gh->states['a#1'] = $this->pr('a#1', 'merged');
         $this->orchestrator()->poll();
-        self::assertSame(['b#2 openronin:do-it'], $this->gh->labelled);
+        self::assertSame(['b#2 coder:do-it'], $this->gh->labelled);
     }
 
     public function testDoItIsRefusedLoudlyInAStandaloneCoderRepository(): void
@@ -729,14 +729,14 @@ final class OrchestratorTest extends TestCase
         self::assertSame('blocked', $this->db->epicGet('epic')['status'] ?? null);
         self::assertSame('blocked', $this->db->epicTasks('epic')[1]['status'] ?? null);
         self::assertStringContainsString('anime-db/b is routed to the standalone coder', $this->blockedReason());
-        self::assertStringContainsString('refusing to apply openronin:do-it', $this->blockedReason());
+        self::assertStringContainsString('refusing to apply coder:do-it', $this->blockedReason());
     }
 
     public function testDoItNotWhenAfterNotMerged(): void
     {
         $this->gh->states['a#1'] = $this->pr('a#1', 'open');
         $this->orchestrator()->poll();
-        self::assertNotContains('b#2 openronin:do-it', $this->gh->labelled);
+        self::assertNotContains('b#2 coder:do-it', $this->gh->labelled);
     }
 
     public function testDoItNotWhenHold(): void
@@ -744,7 +744,7 @@ final class OrchestratorTest extends TestCase
         $this->gh->states['a#1'] = $this->pr('a#1', 'merged');
         $this->db->epicApplySignal('epic', [], ['b#2'], false);
         $this->orchestrator()->poll();
-        self::assertNotContains('b#2 openronin:do-it', $this->gh->labelled);
+        self::assertNotContains('b#2 coder:do-it', $this->gh->labelled);
     }
 
     public function testDoItForAddedTask(): void
@@ -752,11 +752,11 @@ final class OrchestratorTest extends TestCase
         $this->db->epicApplySignal('epic', [['task' => 'c#3', 'after' => ['a#1']]], null, false);
         $this->gh->states['a#1'] = $this->pr('a#1', 'merged');
         $this->orchestrator()->poll();
-        self::assertContains('c#3 openronin:do-it', $this->gh->labelled);
+        self::assertContains('c#3 coder:do-it', $this->gh->labelled);
         $this->gh->labelled = [];
         $this->db->epicApplySignal('epic', [], ['c#3'], false);
         $this->orchestrator()->poll();
-        self::assertNotContains('c#3 openronin:do-it', $this->gh->labelled);
+        self::assertNotContains('c#3 coder:do-it', $this->gh->labelled);
     }
 
     public function testReadyOnlyWhenAllChecksGreen(): void
@@ -796,7 +796,7 @@ final class OrchestratorTest extends TestCase
         return [
             'draft' => [$mk(['pr' => 'draft', 'checks' => 'green'])],
             'cold not done' => [$mk(['cold' => false])],
-            'in progress' => [$mk(['labels' => ['openronin:in-progress']])],
+            'in progress' => [$mk(['labels' => ['coder:in-progress']])],
             'pending' => [$mk(['checks' => 'pending'])],
             'empty checks' => [$mk(['checks' => 'none'])],
             'fresh activity' => [$mk(['age' => 60])],
@@ -1136,7 +1136,7 @@ final class OrchestratorTest extends TestCase
 
     public function testInProgressNoTimerTickNoStallButBlocksWhenStuck(): void
     {
-        $this->gh->states['a#1'] = new TaskState('a#1', ['openronin:in-progress']);
+        $this->gh->states['a#1'] = new TaskState('a#1', ['coder:in-progress']);
         $c = $this->orchestrator(tick: 100, stall: 3);
         $this->settle($c);
         for ($i = 0; $i < 2; ++$i) {
@@ -1159,7 +1159,7 @@ final class OrchestratorTest extends TestCase
         $c = $this->orchestrator();
         $this->settle($c);
         // The run itself sets awaiting-answer: its own action gives no tick.
-        $this->gh->states['a#1'] = new TaskState('a#1', ['openronin:awaiting-answer']);
+        $this->gh->states['a#1'] = new TaskState('a#1', ['coder:awaiting-answer']);
         $c->rememberAfterRun('epic');
         $c->poll();
         $this->now += 60;
@@ -1181,7 +1181,7 @@ final class OrchestratorTest extends TestCase
 
     public function testAwaitingAnswerTimeout(): void
     {
-        $with = fn (?int $lastEpic): TaskState => new TaskState('a#1', ['openronin:awaiting-answer'], lastEpicComment: $lastEpic);
+        $with = fn (?int $lastEpic): TaskState => new TaskState('a#1', ['coder:awaiting-answer'], lastEpicComment: $lastEpic);
         $c = $this->orchestrator(answer: 7200);
         $this->gh->states['a#1'] = $with($this->now - 7000);
         $c->poll();
@@ -1196,7 +1196,7 @@ final class OrchestratorTest extends TestCase
     public function testAwaitingAnswerIgnoresQuietParameter(): void
     {
         // T = 10 min, answer timeout = 2 h: 30 min without a marker comment — not blocked yet.
-        $this->gh->states['a#1'] = new TaskState('a#1', ['openronin:awaiting-answer'], lastEpicComment: $this->now - 1800);
+        $this->gh->states['a#1'] = new TaskState('a#1', ['coder:awaiting-answer'], lastEpicComment: $this->now - 1800);
         $this->orchestrator(quiet: 600, answer: 7200)->poll();
         self::assertSame(0, $this->blockedCount());
     }

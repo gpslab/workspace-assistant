@@ -175,22 +175,22 @@ final class KimiHookTest extends TestCase
         self::assertSame('pass', $this->records()[0]['outcome']);
     }
 
-    public function testAnOpenroninLabelWriteIsDenied(): void
+    public function testACoderLabelWriteIsDenied(): void
     {
         $result = $this->runShim(
-            ['tool_name' => 'Bash', 'tool_call_id' => 'tool_bash', 'tool_input' => ['command' => 'gh issue edit 5 --add-label openronin:do-it']],
+            ['tool_name' => 'Bash', 'tool_call_id' => 'tool_bash', 'tool_input' => ['command' => 'gh issue edit 5 --add-label coder:do-it']],
             ['KIMI_CODE_HOME' => $this->home],
         );
 
         self::assertSame(2, $result['code']);
-        self::assertStringContainsString('openronin:', $result['stderr']);
+        self::assertStringContainsString('coder:', $result['stderr']);
         self::assertSame('deny', $this->records()[0]['outcome']);
     }
 
-    public function testAnOpenroninLabelReadIsNotDenied(): void
+    public function testACoderLabelReadIsNotDenied(): void
     {
         $result = $this->runShim(
-            ['tool_name' => 'Bash', 'tool_call_id' => 'tool_bash', 'tool_input' => ['command' => 'gh issue list --label openronin:do-it']],
+            ['tool_name' => 'Bash', 'tool_call_id' => 'tool_bash', 'tool_input' => ['command' => 'gh issue list --label coder:do-it']],
             ['KIMI_CODE_HOME' => $this->home],
         );
 

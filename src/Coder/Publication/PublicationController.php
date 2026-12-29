@@ -15,8 +15,8 @@ use GpsLab\WorkspaceAssistant\Coder\Store;
 /** The sole standalone coder write path. Workers supply only a leased local request. */
 final class PublicationController
 {
-    public const string DO_IT = 'openronin:do-it';
-    public const string IN_PROGRESS = 'openronin:in-progress';
+    public const string DO_IT = 'coder:do-it';
+    public const string IN_PROGRESS = 'coder:in-progress';
     public const string BOT_MARKER = '<!-- coder:bot -->';
     /** @var \Closure():int */
     private readonly \Closure $clock;

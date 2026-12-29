@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant;
 
+use GpsLab\WorkspaceAssistant\Coder\CoderLabelGuard;
 use GpsLab\WorkspaceAssistant\Coder\GitMetadataGuard;
-use GpsLab\WorkspaceAssistant\Coder\OpenroninLabelGuard;
 
 /*
  * The guard of the OpenCode plugin (`opencode-plugin/`): php bin/secret-guard-hook.php, with the
@@ -16,8 +16,8 @@ use GpsLab\WorkspaceAssistant\Coder\OpenroninLabelGuard;
  * A command that carries a secret is denied with the deny JSON of PmGateHook::denyJson() on stdout
  * (exit 0); no output with exit 0 allows the call. The reason names the finding types, never a value.
  * A command that would chown/chmod/chgrp the shared `.git` is denied by the coder's
- * {@see GitMetadataGuard}, and a command that would write the `openronin:` label by the coder's
- * {@see OpenroninLabelGuard}, both after the secret guard.
+ * {@see GitMetadataGuard}, and a command that would write the `coder:` label by the coder's
+ * {@see CoderLabelGuard}, both after the secret guard.
  *
  * Fail-CLOSED, like bin/pm-gate-hook.php: any failure (including the bootstrap not loading) exits 2 with
  * a reason on stderr, which the plugin turns into a deny. It runs on every shell call of every run, so
@@ -54,7 +54,7 @@ if ($reason === null) {
     $reason = GitMetadataGuard::decide($command);
 }
 if ($reason === null) {
-    $reason = OpenroninLabelGuard::decide($command);
+    $reason = CoderLabelGuard::decide($command);
 }
 if ($reason !== null) {
     echo PmGateHook::denyJson($reason);

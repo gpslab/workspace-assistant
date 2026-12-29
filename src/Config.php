@@ -143,7 +143,7 @@ final class Config
      * isolated config directory. Empty when no reviewer credential is configured (the review engine then
      * keeps the bot's own identity, as before), or when the reviewer login coincides with the trusted
      * intake author (`CODER_INTAKE_AUTHOR`): the reviewer token would then be the human's own token, and
-     * a prompt-injected review run could add the `openronin:do-it` label as the trusted author and
+     * a prompt-injected review run could add the `coder:do-it` label as the trusted author and
      * approve issue intake. The engine keeps the bot's identity instead.
      *
      * @return array<string, string>

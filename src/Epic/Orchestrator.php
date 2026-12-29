@@ -18,10 +18,10 @@ use GpsLab\WorkspaceAssistant\Log;
  */
 final class Orchestrator
 {
-    public const string LABEL_DO_IT = 'openronin:do-it';
-    public const string LABEL_IN_PROGRESS = 'openronin:in-progress';
-    public const string LABEL_AWAITING_ANSWER = 'openronin:awaiting-answer';
-    public const string LABEL_AWAITING_ACTION = 'openronin:awaiting-action';
+    public const string LABEL_DO_IT = 'coder:do-it';
+    public const string LABEL_IN_PROGRESS = 'coder:in-progress';
+    public const string LABEL_AWAITING_ANSWER = 'coder:awaiting-answer';
+    public const string LABEL_AWAITING_ACTION = 'coder:awaiting-action';
 
     /**
      * @param \Closure(string, string, ?string): bool $enqueue        enqueue an epic run (slug, kind, PR) into the shared queue
@@ -356,7 +356,7 @@ final class Orchestrator
                 continue;
             }
 
-            if (!$task['hold'] && $s->issueOpen && $s->prState === TaskState::NO_PR && !$this->hasOpenroninLabel($s)
+            if (!$task['hold'] && $s->issueOpen && $s->prState === TaskState::NO_PR && !$this->hasCoderLabel($s)
                 && $this->afterMerged($task['after'], $states)) {
                 $coderRepository = $this->routingGuard?->coderRepository($task['task']);
                 if ($coderRepository !== null) {
@@ -399,9 +399,9 @@ final class Orchestrator
         return $result;
     }
 
-    private function hasOpenroninLabel(TaskState $s): bool
+    private function hasCoderLabel(TaskState $s): bool
     {
-        return array_any($s->labels, static fn (string $l): bool => str_starts_with($l, 'openronin:'));
+        return array_any($s->labels, static fn (string $l): bool => str_starts_with($l, 'coder:'));
     }
 
     /**

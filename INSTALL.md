@@ -303,7 +303,7 @@ Claude; nothing filters the injected memory. The same holds for a Kimi run and t
 | `FORGE_OWNERS` | empty | Owners the bot works with; the first is the default owner; with `FORGE=gitlab` an owner may be a namespace path `group/subgroup` (alias: `GITHUB_OWNERS`) |
 | `CODER_LOGINS` | empty | Logins allowed to author the `<!-- coder:bot -->` marker (alias: `OPENRONIN_LOGINS`; the new key wins, a warning is logged when both are set) |
 | `REPOSITORY_EXECUTORS` | empty | Exclusive repository-to-executor map, comma-separated `owner/repository:coder` assignments. The repositories mapped to `coder` are the standalone intake allowlist; empty disables it |
-| `CODER_INTAKE_AUTHOR` | empty | Trusted human GitHub login whose `openronin:do-it` label event authorizes standalone intake; required with coder routing. Separate from Telegram and executor login settings |
+| `CODER_INTAKE_AUTHOR` | empty | Trusted human GitHub login whose `coder:do-it` label event authorizes standalone intake; required with coder routing. Separate from Telegram and executor login settings |
 | `CODER_INTAKE_POLL_SECONDS` | `30` | Seconds between bounded read-only intake passes (minimum `5`) |
 | `CODER_INTAKE_TICK_BUDGET` | `30` | Time budget of one intake pass, seconds; a pass runs in the single-threaded Bot loop, so a slow `gh` can delay replies and `/stop` for roughly this long |
 | `CODER_INTAKE_WORK_BUDGET` | `4` | Maximum repository scans and issue records examined per intake pass (maximum `100`) |
@@ -352,7 +352,7 @@ Claude; nothing filters the injected memory. The same holds for a Kimi run and t
 | `EPIC_TICK_MINUTES` | `30` | Interval of the timer tick |
 | `EPIC_STALL_TICKS` | `6` | Timer ticks in a row without progress before the epic is blocked |
 | `EPIC_QUIET_MINUTES` | `10` | PR quiet period before the hot review; a safety net, since the review is queued earlier once coder has the last word on a green PR |
-| `EPIC_ANSWER_TIMEOUT_MINUTES` | `120` | Timeout of `openronin:awaiting-answer` |
+| `EPIC_ANSWER_TIMEOUT_MINUTES` | `120` | Timeout of `coder:awaiting-answer` |
 | `EPIC_MASTER_RED_HOURS` | `6` | Hours a confirmed red default branch is tolerated |
 
 ### Minimal coder setup (quick start)
@@ -434,7 +434,7 @@ GitHub gotchas, relevant only to the optional hardening above:
 coder worker. Mapping a repository to `coder` enables bounded, read-only polling of its open issues
 in the Bot loop. Standalone intake requires `FORGE=github` and an authenticated `gh` client; on
 another forge, configured coder routing produces a startup warning and polling stays disabled. Only
-issues carrying `openronin:do-it` are listed by GitHub. Intake also requires a matching latest
+issues carrying `coder:do-it` are listed by GitHub. Intake also requires a matching latest
 `labeled` event by `CODER_INTAKE_AUTHOR`; comments and labels from other actors create no jobs.
 Applying a label touches the issue's generic `updated_at`, so approval is ordered against the
 content-specific `lastEditedAt` instead. Original content is admissible; edited content must precede
@@ -464,7 +464,15 @@ Each repository can have only one executor assignment. Routing a repository to `
 at startup while an epic containing it is `running`; pause or complete that epic first. A blocked
 epic does not prevent startup, but resuming it with coder-routed tasks is refused. New epic plans for
 a coder-routed repository are rejected, and an existing epic stops loudly rather than applying
-`openronin:do-it` there.
+`coder:do-it` there. The map does not disable or drain an external Openronin service.
+
+**Migration.** The four `openronin:*` machine labels were renamed to `coder:*` (`do-it`,
+`in-progress`, `awaiting-answer`, `awaiting-action`). When deploying this change, rename those labels
+on GitHub and re-attach them to every open issue and pull request — including active coder jobs still
+`running`/`queued` in `coder-state` — in the same window as the bot restart: otherwise intake queries
+`labels=coder%3Ado-it` and silently drops every in-flight `openronin:do-it` issue. The same change also
+renames the `openronin:*` HTML comment markers to `coder:*`, drops the Openronin executor value
+(routing is `coder`-only) and renames `OPENRONIN_LOGINS` to `CODER_LOGINS`.
 
 ### Standalone coder controller pass
 
@@ -580,7 +588,7 @@ idle worker has no lease, so its process liveness is not decidable from the stor
 
 `php bin/coder-resume.php <job-id> [--state-dir=<dir>]` is the explicit maintainer override that
 returns a `failed` coder job to work on the *same* job, branch and pull request, instead of a fresh
-`openronin:do-it` label event (`Store::retryIntake()`, which opens a new job on a new branch and a new
+`coder:do-it` label event (`Store::retryIntake()`, which opens a new job on a new branch and a new
 PR and discards the review context) or hand-editing `coder.sqlite`. It opens the store read-write (the
 state directory also comes from `CODER_STATE_DIR`), calls `Store::resumeJob()` and prints the outcome.
 A failed fix run (`fix_run_requested = 1`) resumes as `running` so `Store::assignFixRun()` re-acquires
