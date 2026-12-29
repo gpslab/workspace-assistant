@@ -346,12 +346,12 @@ needed:
   change does **not** queue a tick by itself: it is progress — the fingerprint is remembered and the
   stall counter (`stale_ticks`) is reset to 0. Stagnation is counted after the pass's own actions:
   if the fingerprint of the state after them (a merge, say) differs from the stored one, the pass is
-  progress and neither the stagnation nor the stuck-`openronin:in-progress` block fires in it. An action
+  progress and neither the stagnation nor the stuck-`coder:in-progress` block fires in it. An action
   that changes nothing does not reset the counter.
 - **Attention fingerprint** (per task) — what requires judgement. A tick is queued only when
   something "bad" appeared in it (a label, red CI, a close, a new foreign comment); reverse
-  transitions are progress. It includes: the labels `openronin:awaiting-answer` and
-  `openronin:awaiting-action` (present/absent); red PR CI (failure/error, and only when all checks
+  transitions are progress. It includes: the labels `coder:awaiting-answer` and
+  `coder:awaiting-action` (present/absent); red PR CI (failure/error, and only when all checks
   have finished — pending beats failed); the number of foreign comments on the issue and PR (without
   the epic marker); an issue closed without a merged PR or a PR closed without merge. It is
   remembered **after** an epic run: the run's own edits do not wake the next tick, but if red PR CI,
@@ -359,7 +359,7 @@ needed:
   tick follows.
 - **Only reset the stall, no tick**: CI pending → pass, red CI → pending/pass (a fix), removal of
   `awaiting-*` labels, un-drafting, head change, `mergeable`, appearance/removal of
-  `openronin:in-progress`, other labels, comment and review counts, a merge and a master update by
+  `coder:in-progress`, other labels, comment and review counts, a merge and a master update by
   the bot, `master` CI (red master is handled by the bot gate).
 - **Load on the bot loop**: the interval (`EPIC_POLL_SECONDS`, default 30, minimum 10) is counted
   from the end of a pass; while an epic is `running` the Telegram long poll is capped so the next
@@ -373,15 +373,15 @@ needed:
   reports it once in the epic topic.
 - **Deploy**: the orchestrator comes alive only after a manual restart (`bin/ctl.sh restart`).
 - **Timer tick** is a safety net, every `EPIC_TICK_MINUTES`; a stall is `EPIC_STALL_TICKS` such ticks
-  in a row without progress. While a task carries `openronin:in-progress`, the timer queues no tick
+  in a row without progress. While a task carries `coder:in-progress`, the timer queues no tick
   and the stall does not grow (openronin is working, nothing to judge). But if `in-progress` stays
   without GitHub activity longer than `EPIC_TICK_MINUTES × EPIC_STALL_TICKS` (openronin crashed and
   left the label), the epic becomes `blocked`. At most one epic run is in the queue or running.
-- **Without a tick** the bot itself: puts `openronin:do-it` on a task whose `after` are merged, that
-  is not in `hold`, and that has no PR and no `openronin:*` labels yet; marks a draft ready
+- **Without a tick** the bot itself: puts `coder:do-it` on a task whose `after` are merged, that
+  is not in `hold`, and that has no PR and no `coder:*` labels yet; marks a draft ready
   (`gh pr ready`) when the checks set is non-empty and all green; queues the hot review (`review`
   run) when the PR is quiet: not draft, the cold reviewer (`claude-review.yml`, if the task's
-  repository has it) has finished, no `openronin:in-progress`, the checks set is non-empty with no
+  repository has it) has finished, no `coder:in-progress`, the checks set is non-empty with no
   pending, and the head still needs a review: there is no epic review with the marker on this head
   yet, or there is one but the cold reviewer's findings coverage is not recorded for this head; in
   both cases only if the head is not already accepted on the review side (the last epic review is
@@ -393,9 +393,9 @@ needed:
   comment and review on the PR and issue (epic comments and people included), the checks are green, the PR
   is not `CONFLICTING`, the cold reviewer (if there is one) has left its summary comment on the PR after it
   left draft, and at least a minute has passed since the last activity.
-- **Stall**: K timer ticks in a row with no fingerprint change and no `openronin:in-progress` → the
+- **Stall**: K timer ticks in a row with no fingerprint change and no `coder:in-progress` → the
   epic is `blocked` (the common transition, see below).
-- **Hanging answer**: `openronin:awaiting-answer` stays longer than the timeout since the last
+- **Hanging answer**: `coder:awaiting-answer` stays longer than the timeout since the last
   comment with the epic marker in that issue → the task is `blocked` and the epic is `blocked`.
 - **A task or a repository that does not exist**: the poll asks the forge about every task and every
   repository of the epic. "Not found" — a missing issue, a number that belongs to a PR, a repository
@@ -426,7 +426,7 @@ comment, release — happened in this pass).
 first unmet one the bot waits):
 
 1. The PR is open and not a draft.
-   Right after: the task's issue has neither `openronin:awaiting-answer` nor `openronin:in-progress`
+   Right after: the task's issue has neither `coder:awaiting-answer` nor `coder:in-progress`
    (the issue labels the bot already reads; PR labels are not requested). An openronin question
    starts with its marker and is not seen by the "comments after the approval" check, so the labels
    are what holds the merge until the answer is handled.
@@ -503,14 +503,14 @@ until a green default-branch CI (`SUCCESS`) is seen for it. The epic does not st
    a rerun mark, `PENDING` and a missing CI neither clear the "unchecked" mark nor pause anything.
 3. **Green after rerun — flakiness.** The pause is lifted and the epic goes on. The event
    `master:<repo>` with `flaky: true` enters the attention fingerprint (an external event, like red PR
-   CI), and the tick files a side issue about the flaky test through the PM runbook without an author (without `openronin:do-it`, not added to
+   CI), and the tick files a side issue about the flaky test through the PM runbook without an author (without `coder:do-it`, not added to
    the epic) and writes it to the journal.
 4. **Red after rerun — confirmed breakage.** The outcome is final once CI went to `PENDING` or 2
    minutes passed since the rerun (otherwise an old red could be taken for the rerun's result). The
    event `broken: true` enters the attention fingerprint, the tick files a fix task (through the
    PM runbook without an author, labels per the managed repository's rules, a link
    to the failed run) and adds it to the epic with the `added` signal without `after`; the bot sets
-   `openronin:do-it`. The pause holds while `master` is
+   `coder:do-it`. The pause holds while `master` is
    red; a green `master` lifts it. While the breakage is confirmed, the timer stall
    (`EPIC_STALL_TICKS`) is not counted: the safety net below replaces it.
 5. **Safety net.** The epic is `blocked` (the common transition) if `master` stays red longer than

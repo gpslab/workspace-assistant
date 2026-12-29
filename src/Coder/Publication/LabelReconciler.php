@@ -11,10 +11,10 @@ use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\SecretScanner;
 
 /**
- * Terminal `openronin:do-it` label reconciliation for standalone coder jobs without a PR.
+ * Terminal `coder:do-it` label reconciliation for standalone coder jobs without a PR.
  *
  * The worker is credential-free: a crash before publication (`Store::fail()`) or a worker cancellation
- * (`Store::cancel()`) leaves a terminal `failed`/`cancelled` job whose `openronin:do-it` label is still
+ * (`Store::cancel()`) leaves a terminal `failed`/`cancelled` job whose `coder:do-it` label is still
  * on the issue. The successful path removes that label right after publishing the draft PR, and the
  * terminal cleanup path runs only for controller-owned jobs — neither visits these worker-terminal
  * states, so the label would otherwise stay forever. This reconciler is a separate, lease-free controller
@@ -174,7 +174,7 @@ final readonly class LabelReconciler
         $reason = is_string($reason) && $reason !== '' ? $reason : '(no reason recorded)';
         $reason = self::capReason(SecretScanner::shared()->mask($reason));
 
-        return "The `openronin:do-it` task {$outcome}:\n\n```\n{$reason}\n```";
+        return "The `coder:do-it` task {$outcome}:\n\n```\n{$reason}\n```";
     }
 
     /** Mask-then-truncate the raw reason so it stays under the GitHub body ceiling with a sentinel. */

@@ -703,7 +703,7 @@ final class ControllerDriverTest extends PublicationTestCase
     public function testTerminalJobWithoutPrHasItsDoItLabelRemovedOnTheNextPass(): void
     {
         // A worker-terminal `failed` job without a PR: the controller's next pass must remove the
-        // stale `openronin:do-it` label. This is the positive control for the reconciliation pass.
+        // stale `coder:do-it` label. This is the positive control for the reconciliation pass.
         $id = $this->terminalJob(11, '9001');
 
         self::assertSame(1, $this->driver()->poll());

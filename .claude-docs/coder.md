@@ -80,7 +80,7 @@ or drain the external Openronin service.
 
 A scheduled `poll()` examines only open issues in coder-routed repositories through read-only issue,
 issue-event and GraphQL content-metadata APIs. An issue is admitted only when its current
-`openronin:do-it` label is proven by a latest `labeled` event from `CODER_INTAKE_AUTHOR`, a separately
+`coder:do-it` label is proven by a latest `labeled` event from `CODER_INTAKE_AUTHOR`, a separately
 configured trusted human login. GitHub also touches the issue's generic `updated_at` when applying
 that label, so intake instead compares the event's `created_at` with the content-specific
 `lastEditedAt`. Original content has no edit timestamp and is admissible; otherwise the content edit
@@ -113,7 +113,15 @@ no production worker start.
 whose plan contains a coder-routed repository is refused, so a routing block cannot put the Bot into
 a restart crash loop. The guard rejects new epic plans containing a coder-routed repository before
 `Database::epicCreate()`, and `Epic\Orchestrator` checks it again immediately before applying
-`openronin:do-it`, blocking the task and epic with an explicit reason instead of labelling the issue.
+`coder:do-it`, blocking the task and epic with an explicit reason instead of labelling the issue.
+
+**Label migration.** The four `openronin:*` machine labels were renamed to `coder:*` (`do-it`,
+`in-progress`, `awaiting-answer`, `awaiting-action`). When deploying this change, rename those labels
+on GitHub and re-attach them to every open issue and pull request — including active coder jobs still
+`running`/`queued` in `coder-state` — in the same window as the bot restart: otherwise intake queries
+`labels=coder%3Ado-it` and silently drops every in-flight `openronin:do-it` issue. The `openronin:*`
+HTML comment markers (`<!-- openronin:bot -->`, `<!-- openronin:review -->`, …) are markers, not
+labels, and do not change.
 
 ## Migrations and identities
 
@@ -257,7 +265,7 @@ engine-mediated with its own per-run reviewer credential; this controller does n
 path. Existing epic operations likewise retain their reviewer identity.
 
 `Coder\Github\IdentityRouter` names two clients: reviewer and coder. Branch push/delete, draft pull
-request find/create/update, `ready_for_review`, `openronin:do-it` / `openronin:in-progress` changes
+request find/create/update, `ready_for_review`, `coder:do-it` / `coder:in-progress` changes
 and coder comments always select the coder. Reviewer actions always select the reviewer. Git push and
 branch deletion use an explicit HTTPS URL built from the validated repository, never the worktree
 `origin`. The coder's git credential is scoped to that exact URL and stored credential helpers are
@@ -458,12 +466,12 @@ like the secret guard: a command the guard can read is denied fail-closed, and a
 literal `.git` path component is matched, so a chmod of a directory named `fixture.git` or of a
 `.gitignore` file is allowed.
 
-The sibling `Coder\OpenroninLabelGuard` runs at the same two hook points, after the secret guard and
-the `.git` guard, and denies a `gh`/`glab` command (in command position) that writes the `openronin:`
+The sibling `Coder\CoderLabelGuard` runs at the same two hook points, after the secret guard and
+the `.git` guard, and denies a `gh`/`glab` command (in command position) that writes the `coder:`
 label from the engine's shell — the `--add-label`/`--add-labels`/`--remove-label`/`--remove-labels`
 flags, a `label create`, or a `gh api`/`glab api` POST/DELETE on a `…/labels` endpoint. The label starts
 coding work and may be set only by the human and the epic orchestrator, so the PM/chat mode must not set
-it with a shell command. Read forms (`gh issue list --label openronin:do-it`, a `labels=` query) are
+it with a shell command. Read forms (`gh issue list --label coder:do-it`, a `labels=` query) are
 never blocked; like the `.git` guard it is a fail-closed text inspection. As with `GitMetadataGuard`,
 this wiring does not cover the default `ENGINE=claude` run, which has no PreToolUse guard hook at all —
 a pre-existing, broader gap tracked separately.
@@ -651,7 +659,7 @@ the per-run reviewer credential. `JobRunner` injects `Config::reviewerEngineEnv(
 reviewed SHA. When the reviewer login coincides with the trusted intake author (`CODER_INTAKE_AUTHOR`),
 `reviewerEngineEnv()` returns empty so the engine keeps the bot's own identity: the reviewer token
 would otherwise be the human's own token, and a prompt-injected review run could add the
-`openronin:do-it` label as the trusted author and approve issue intake. The engine-mediated path also
+`coder:do-it` label as the trusted author and approve issue intake. The engine-mediated path also
 emits the authenticated marker: `JobRunner` injects
 `ReviewMarker::produce()` — the actual run id and reviewed SHA — into the review prompt, and
 `ReviewStatusHook` requires the published review body to carry that exact marker (an epic review run
@@ -699,14 +707,14 @@ schedules the validated `worktree-root/job-ID` path outside the managed reposito
 inline deletion. An already terminal job produces no GitHub operation and cannot be assigned again.
 Closed issues are ignored by intake.
 
-A fresh trusted `openronin:do-it` label event on a terminal issue is an explicit author retry.
+A fresh trusted `coder:do-it` label event on a terminal issue is an explicit author retry.
 `Store::retryIntake()` creates a new event identity and job while retaining the old terminal job and
 its processed keys. Reusing an older event key creates nothing. Polling itself never revives a
 processed key or starts a worker. The default repository allowlist remains empty.
 
 Worker-terminal jobs never pass through `LifecycleController`: a pre-publication crash (`Store::fail()`)
 and a worker cancellation (`Store::cancel()`) leave a `failed`/`cancelled` job with no PR whose
-`openronin:do-it` label is still on the issue. `LabelReconciler` is a separate, lease-free controller
+`coder:do-it` label is still on the issue. `LabelReconciler` is a separate, lease-free controller
 pass over `Store::jobs(FAILED)`/`jobs(CANCELLED)` (never `done`) that removes the label only while the
 latest `labeled` event still equals the job's `label_event_id` and the read labels still contain it,
 then records a durable once-per-job marker (`coder_jobs.do_it_label_resolved_at`, migration v11). Before

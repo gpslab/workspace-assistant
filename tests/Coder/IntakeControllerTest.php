@@ -281,14 +281,14 @@ final class IntakeControllerTest extends TestCase
             'body' => 'Implement task '.$number,
             'updated_at' => '2025-12-31T23:59:59Z',
             'html_url' => 'https://example.test/issue/'.$number,
-            'labels' => $doIt ? [['name' => 'openronin:do-it']] : [],
+            'labels' => $doIt ? [['name' => 'coder:do-it']] : [],
         ] + ($pr ? ['pull_request' => ['url' => 'https://example.test/pr/'.$number]] : []);
     }
 
     /** @return array<string, mixed> */
     private static function approval(int $id, string $actor = 'peter'): array
     {
-        return ['id' => $id, 'event' => 'labeled', 'created_at' => '2026-01-01T00:00:00Z', 'actor' => ['login' => $actor], 'label' => ['name' => 'openronin:do-it']];
+        return ['id' => $id, 'event' => 'labeled', 'created_at' => '2026-01-01T00:00:00Z', 'actor' => ['login' => $actor], 'label' => ['name' => 'coder:do-it']];
     }
 
     public function testEmptyDefaultAllowlistCreatesNoJobsAndStartsNoWorker(): void

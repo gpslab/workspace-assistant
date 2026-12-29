@@ -295,7 +295,7 @@ final class GhCliTransportTest extends TestCase
     {
         yield 'issue' => ['issue', ['number' => 7], 'issues/7'];
         yield 'issue events' => ['issue_events', ['number' => 7], 'issues/7/events'];
-        yield 'remove label' => ['remove_label', ['number' => 7, 'label' => 'openronin:do-it'], 'issues/7/labels/openronin%3Ado-it'];
+        yield 'remove label' => ['remove_label', ['number' => 7, 'label' => 'coder:do-it'], 'issues/7/labels/coder%3Ado-it'];
     }
 
     /** @param array<string, mixed> $parameters */
