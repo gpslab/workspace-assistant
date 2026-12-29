@@ -88,6 +88,7 @@ SHELL;
             $baseHead = $storedBaseHead;
         }
 
+        $this->makeGitDirGroupWritable($path, $onTick);
         $this->configureAuthor($path, $onTick);
         $this->configureCommitTrailers($path, $onTick);
         $this->reconcile($path, $branch, $baseHead, $issueNumber, $jobId, $onTick);
@@ -264,6 +265,28 @@ SHELL;
         $result = Process::run(['git', 'merge-base', '--is-ancestor', $ancestor, $descendant], $path, 30, $this->environment, $onTick);
         if ($result['exit'] !== 0) {
             throw new MergeConflictUnresolvable("The merge conflict resolution dropped {$label}; history will not be rewritten.");
+        }
+    }
+
+    /**
+     * The controller's merge-conflict pre-fetch runs with cwd = worktree and writes the transient
+     * `FETCH_HEAD` into the worktree gitdir (`.git/worktrees/<id>`). `git worktree add` creates that
+     * directory under the worker's umask (022), so it is owner-write-only (mode 2755); the controller
+     * (a different OS user in the shared group, not the owner) then cannot write `FETCH_HEAD` there.
+     * Add the group-write bit so the fetch can create it, matching the already-group-writable
+     * `.git/worktrees` parent (2775). Symbolic `g+w` (not an absolute octal) preserves the setgid and
+     * sticky bits, and the operation is unconditional and idempotent so a worktree created before this
+     * fix is healed on resume too. The gitdir is resolved via `git rev-parse --absolute-git-dir`, not a
+     * hardcoded `.git/worktrees/<id>` path.
+     *
+     * @param \Closure():void|null $onTick
+     */
+    private function makeGitDirGroupWritable(string $path, ?\Closure $onTick = null): void
+    {
+        $gitDir = $this->git($path, ['rev-parse', '--absolute-git-dir'], $onTick);
+        $mode = fileperms($gitDir);
+        if ($mode === false || !chmod($gitDir, $mode | 0020)) {
+            throw new \RuntimeException('Unable to make the worktree gitdir group-writable: '.$gitDir);
         }
     }
 
