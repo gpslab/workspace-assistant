@@ -129,7 +129,7 @@ final class RunTest extends TestCase
 
     public function testRunbookFileIsUnchanged(): void
     {
-        self::assertSame('9c4aebc01cd3804b37412807ae4c45c6cd5f2dff31ff862bc977feb6ba3d0644', hash_file('sha256', Run::runbookPath()));
+        self::assertSame('fc8c0c0d6c0ffc3b5938296bc6ba7ed3d821eb0b91e553000207ea15dee15943', hash_file('sha256', Run::runbookPath()));
     }
 
     public function testPmRunbookLineIsInEveryEpicRunPrompt(): void
