@@ -240,6 +240,17 @@ final class CoderLabelGuardTest extends TestCase
         self::assertNull(CoderLabelGuard::decide('glab mr note 12 -m "set coder:do-it"'));
     }
 
+    public function testAProseCoderMentionInAnApiPatchBodyIsAllowed(): void
+    {
+        // `coder:` followed by a space is prose, not a label value; the PATCH carries no label.
+        self::assertNull(CoderLabelGuard::decide('gh api -X PATCH repos/o/r/issues/5 -f body="Note for the coder: …"'));
+    }
+
+    public function testAProseCoderMentionInALabelCreateDescriptionIsAllowed(): void
+    {
+        self::assertNull(CoderLabelGuard::decide('gh label create needs-info --description "Ask the coder: …"'));
+    }
+
     public function testANonForgeCommandIsAllowed(): void
     {
         self::assertNull(CoderLabelGuard::decide('git status --short && gh issue view 5'));

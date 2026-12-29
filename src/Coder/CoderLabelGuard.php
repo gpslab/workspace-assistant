@@ -219,7 +219,7 @@ final class CoderLabelGuard
     }
 
     /**
-     * True when a label-write flag carries an `coder:` value, respecting the subcommand: the
+     * True when a label-write flag carries a `coder:` value, respecting the subcommand: the
      * always-write flags (`--add-label`, `--remove-label`, `--unlabel`, …) on any subcommand, and
      * `--label`/`-l` only on a `create`/`update`.
      *
@@ -248,7 +248,7 @@ final class CoderLabelGuard
     }
 
     /**
-     * True when $argument is the flag $flag with an `coder:` value: `--flag coder:do-it` (the
+     * True when $argument is the flag $flag with a `coder:` value: `--flag coder:do-it` (the
      * value is the next token), `--flag=coder:do-it` (the value follows the `=`), or a short flag
      * run together with its value (`-lcoder:do-it`).
      */
@@ -269,7 +269,7 @@ final class CoderLabelGuard
     }
 
     /**
-     * True when a `label create` names an `coder:` label: the label name is the positional argument
+     * True when a `label create` names a `coder:` label: the label name is the positional argument
      * right after the `label create` words (after any leading global flags).
      *
      * @param list<string> $arguments
@@ -416,13 +416,14 @@ final class CoderLabelGuard
     }
 
     /**
-     * True when the text names the `coder:` label namespace, optionally with a tail
-     * (`coder:do-it`, `labels[]=coder:do-it`). A longer name that merely contains the
-     * characters (`notcoder:do-it`, `x-coder:do-it`) is a different label namespace and is
-     * allowed.
+     * True when the text names the `coder:` label namespace with a label-shaped tail: the colon
+     * must be followed by a label-name character, so prose that merely mentions `coder:` before a
+     * space, punctuation or the end of the text (`note for the coder: …`) is not a label and is
+     * allowed. A longer name that merely contains the characters (`notcoder:do-it`,
+     * `x-coder:do-it`) is a different label namespace and is allowed.
      */
     private static function carriesCoder(string $text): bool
     {
-        return preg_match('/(?:^|[^A-Za-z0-9_.-])coder:/', $text) === 1;
+        return preg_match('/(?:^|[^A-Za-z0-9_.-])coder:[A-Za-z0-9]/', $text) === 1;
     }
 }
