@@ -94,7 +94,7 @@ final class LabelReconcilerTest extends PublicationTestCase
         $this->reconciler()->reconcile($this->readJob($id));
 
         $body = (string) $this->comments()[0]['body'];
-        self::assertStringContainsString('The `openronin:do-it` task failed:', $body, 'The sentence states the outcome.');
+        self::assertStringContainsString('The `coder:do-it` task failed:', $body, 'The sentence states the outcome.');
         self::assertStringContainsString("\n```\nthe engine crashed\n```", $body, 'The raw reason is fenced so it cannot render markdown.');
     }
 
@@ -105,7 +105,7 @@ final class LabelReconcilerTest extends PublicationTestCase
         $this->reconciler()->reconcile($this->readJob($id));
 
         $body = (string) $this->comments()[0]['body'];
-        self::assertStringContainsString('The `openronin:do-it` task was cancelled:', $body);
+        self::assertStringContainsString('The `coder:do-it` task was cancelled:', $body);
         self::assertStringContainsString("\n```\npause\n```", $body);
     }
 
@@ -116,7 +116,7 @@ final class LabelReconcilerTest extends PublicationTestCase
         $this->reconciler()->reconcile($this->readJob($id));
 
         $body = (string) $this->comments()[0]['body'];
-        self::assertStringContainsString('The `openronin:do-it` task was cancelled:', $body);
+        self::assertStringContainsString('The `coder:do-it` task was cancelled:', $body);
         self::assertStringContainsString("\n```\nprocess cleanup failed\n```", $body);
     }
 
@@ -126,7 +126,7 @@ final class LabelReconcilerTest extends PublicationTestCase
         // A prior pass already posted the comment but crashed before removing the label.
         $this->transport->comments['acme/repo#7'] = [[
             'id' => 1,
-            'body' => PublicationController::BOT_MARKER."\n<!-- openronin:do-it-reconcile:{$id} -->\nThe `openronin:do-it` task failed: crash",
+            'body' => PublicationController::BOT_MARKER."\n<!-- openronin:do-it-reconcile:{$id} -->\nThe `coder:do-it` task failed: crash",
             'user' => ['login' => 'coder'],
         ]];
 
@@ -150,7 +150,7 @@ final class LabelReconcilerTest extends PublicationTestCase
         $comments = $this->comments();
         self::assertCount(2, $comments, 'A forged marker must not suppress the coder comment.');
         self::assertSame('coder', $comments[1]['user']['login'], 'The real comment is posted by the coder identity.');
-        self::assertStringContainsString('The `openronin:do-it` task failed:', (string) $comments[1]['body']);
+        self::assertStringContainsString('The `coder:do-it` task failed:', (string) $comments[1]['body']);
     }
 
     public function testTransientCommentFailureStaysCandidate(): void

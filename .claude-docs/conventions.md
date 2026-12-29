@@ -50,7 +50,7 @@ wires the secret guard and the PM gate — such a change carries `module:engine-
 | Label             | Meaning                                                                      |
 |-------------------|------------------------------------------------------------------------------|
 | `i18n`            | Locale catalogs (`resources/locales/*.json`, `Locale.php`) and translation   |
-| `maintainer-only` | Only the maintainer does it (workflows, secrets, releases); not for `openronin:do-it` |
+| `maintainer-only` | Only the maintainer does it (workflows, secrets, releases); not for `coder:do-it` |
 
 ### Files with no `module:*`
 
@@ -64,7 +64,7 @@ These carry a type or an aspect as their area instead of a `module:*`:
 
 ### Machine labels (do not set by hand)
 
-`openronin:do-it`, `openronin:in-progress`, `openronin:awaiting-answer`, `openronin:awaiting-action`
+`coder:do-it`, `coder:in-progress`, `coder:awaiting-answer`, `coder:awaiting-action`
 are set by the pipeline.
 
 ### Boundaries

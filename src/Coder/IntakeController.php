@@ -15,7 +15,7 @@ final class IntakeController
 {
     private const int ISSUE_PAGE_SIZE = 50;
     private const int MAX_ISSUE_PAGES = 20;
-    private const string LABEL_DO_IT = 'openronin:do-it';
+    private const string LABEL_DO_IT = 'coder:do-it';
     private const int TIMEOUT_FLOOR = 2;
 
     private float $lastPollAt = 0.0;

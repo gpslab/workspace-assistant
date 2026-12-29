@@ -219,7 +219,7 @@ against Kimi Code **2.7.2** (its `wire.jsonl` protocol version `1.5`).
 ### Recommended
 
 - [openronin](https://github.com/openronin/openronin) — the implementer that [epics](EPICS.md) hand tasks to:
-  it picks up issues labelled `openronin:do-it`, asks clarifying questions, opens pull requests and
+  it picks up issues labelled `coder:do-it`, asks clarifying questions, opens pull requests and
   answers review comments. Epics rely on it; regular chat with the bot does not.
 - [claude-memory-3layer](https://github.com/openronin/claude-memory-3layer) — in-repo memory for Claude
   Code. Installed for the managed repository, it gives every run the project's conventions and known
@@ -363,7 +363,7 @@ plan format, the `/epic` commands, the status card and the merge and release gat
 ## Standalone coder
 
 Besides epics, the Bot can implement a single GitHub issue on its own: a standalone coder lane that
-picks up issues labelled `openronin:do-it` in the repositories you allowlist, implements them in an
+picks up issues labelled `coder:do-it` in the repositories you allowlist, implements them in an
 isolated worktree and publishes the result as a pull request. It needs no org, branch protection,
 ruleset, team or separate OS user. The minimal setup splits the knobs into three tiers:
 

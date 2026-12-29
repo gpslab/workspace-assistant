@@ -1555,7 +1555,7 @@ final class FlowTest extends TestCase
         $orchestrator = (new \ReflectionProperty(Bot::class, 'orchestrator'))->getValue($this->bot);
         self::assertInstanceOf(\GpsLab\WorkspaceAssistant\Epic\Orchestrator::class, $orchestrator);
 
-        $gh->states['a#1'] = new TaskState('a#1', ['openronin:in-progress']);
+        $gh->states['a#1'] = new TaskState('a#1', ['coder:in-progress']);
         $orchestrator->poll();
         $this->drainQueue();
         $orchestrator->rememberAfterRun('demo');
@@ -1566,7 +1566,7 @@ final class FlowTest extends TestCase
         $this->db->epicProgress('demo', (string) $epic['fingerprint'], (string) $epic['attention'], time() - 1000000);
         $orchestrator->poll();
 
-        self::assertStringContainsString('⛔ эпик стоит, ждёт: openronin:in-progress висит без активности на GitHub дольше', $this->allText());
+        self::assertStringContainsString('⛔ эпик стоит, ждёт: coder:in-progress висит без активности на GitHub дольше', $this->allText());
     }
 
     public function testEpicRunHittingClaudeLimitRequeuesAndRevertsTree(): void

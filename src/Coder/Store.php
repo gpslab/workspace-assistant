@@ -1441,7 +1441,7 @@ final class Store
     }
 
     /**
-     * Mark a terminal job's `openronin:do-it` label reconciliation as complete, exactly once. The
+     * Mark a terminal job's `coder:do-it` label reconciliation as complete, exactly once. The
      * marker is the durable once-per-job idempotency boundary: a repeated controller pass, or a crash
      * after the label was removed, never removes the label again.
      */

@@ -96,7 +96,7 @@ final class GhClient implements Forge, IntakeApi
         [$owner, $name] = self::intakeRepository($repository);
 
         return $this->readOnlyList(
-            "repos/{$owner}/{$name}/issues?state=open&labels=openronin%3Ado-it&sort=created&direction=asc&per_page={$perPage}&page={$page}",
+            "repos/{$owner}/{$name}/issues?state=open&labels=coder%3Ado-it&sort=created&direction=asc&per_page={$perPage}&page={$page}",
             $timeoutSeconds,
         );
     }

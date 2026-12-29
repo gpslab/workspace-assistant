@@ -5,23 +5,23 @@ declare(strict_types=1);
 namespace GpsLab\WorkspaceAssistant\Coder;
 
 /**
- * Shell-command guard against writing the `openronin:` label from the engine's shell.
+ * Shell-command guard against writing the `coder:` label from the engine's shell.
  *
- * The PM/chat mode runs `gh`/`glab` in the engine's shell, so it could set `openronin:do-it` on an
+ * The PM/chat mode runs `gh`/`glab` in the engine's shell, so it could set `coder:do-it` on an
  * issue by itself — the signal that starts coding work, reserved for the human and the epic
  * orchestrator. Nothing in the engine's shell enforces that rule today, so the guard prevents the
  * command instead: it denies a `gh`/`glab` command (in command position) whose arguments carry
- * `openronin:` as a label **write**.
+ * `coder:` as a label **write**.
  *
  * The write forms are: the `--add-label`/`--add-labels`/`--remove-label`/`--remove-labels` flags of
  * `gh issue edit`/`gh pr edit`; `--label`/`-l` on a `create`/`update` (gh and glab both create with a
  * label, glab `update` also adds one) and glab `update`'s `--unlabel`/`-u`; a `label create`; and an
  * `api` call whose method is a write (anything but GET/HEAD, or an implicit POST from a field/input
  * flag) against a `…/labels` endpoint, or a PATCH of an `…/issues/N` / `…/merge_requests/N` whose
- * fields carry `openronin:`.
+ * fields carry `coder:`.
  *
- * Read forms are never blocked: `gh issue list --label openronin:do-it` (and `-l` on `list`), a
- * `labels=` query parameter (`gh api repos/o/r/issues?labels=openronin:do-it`) and a GET of a
+ * Read forms are never blocked: `gh issue list --label coder:do-it` (and `-l` on `list`), a
+ * `labels=` query parameter (`gh api repos/o/r/issues?labels=coder:do-it`) and a GET of a
  * `/labels` endpoint all pass. The `gh`/`glab` word is matched only in command position — the first
  * word of a simple command, after a separator, a `NAME=value` assignment or a `sudo`/`command`/`env`/
  * `xargs`/`-exec`/`timeout`/`nohup`/`time`/`nice`/`stdbuf` prefix (with `timeout` consuming its
@@ -29,12 +29,12 @@ namespace GpsLab\WorkspaceAssistant\Coder;
  * command is never blocked. It is a text inspection, exactly like
  * {@see \GpsLab\WorkspaceAssistant\SecretGuard}: a command the guard can read is denied fail-closed,
  * and a command that hides its label write through a file, an indirection or a `rawurlencode`d
- * `openronin%3A…` is the accepted cost.
+ * `coder%3A…` is the accepted cost.
  */
-final class OpenroninLabelGuard
+final class CoderLabelGuard
 {
     /** What the model sees when the guard denies a command. */
-    public const string DENY_REASON = 'The command was blocked: it would write the `openronin:` label with `gh`/`glab`. The `openronin:` label is reserved for the author and the epic orchestrator: never add, remove or create it from the engine\'s shell.';
+    public const string DENY_REASON = 'The command was blocked: it would write the `coder:` label with `gh`/`glab`. The `coder:` label is reserved for the author and the epic orchestrator: never add, remove or create it from the engine\'s shell.';
 
     /** The forge CLIs the guard inspects; only these can write a label. */
     private const array FORBIDDEN = ['gh', 'glab'];
@@ -77,12 +77,12 @@ final class OpenroninLabelGuard
     private const array LABEL_SELECT_WRITE_VERBS = ['create', 'update'];
 
     /**
-     * The reason to deny a command, or null when it does not write the `openronin:` label.
+     * The reason to deny a command, or null when it does not write the `coder:` label.
      */
     public static function decide(string $command): ?string
     {
         foreach (self::simpleCommands($command) as $segment) {
-            if (self::segmentWritesOpenroninLabel($segment)) {
+            if (self::segmentWritesCoderLabel($segment)) {
                 return self::DENY_REASON;
             }
         }
@@ -105,9 +105,9 @@ final class OpenroninLabelGuard
 
     /**
      * True when the simple command invokes `gh` or `glab` in command position and that command's
-     * arguments write the `openronin:` label.
+     * arguments write the `coder:` label.
      */
-    private static function segmentWritesOpenroninLabel(string $segment): bool
+    private static function segmentWritesCoderLabel(string $segment): bool
     {
         $tokens = preg_split('/\s+/', trim($segment));
         if ($tokens === false) {
@@ -136,7 +136,7 @@ final class OpenroninLabelGuard
                 continue;
             }
             if (in_array(basename($token), self::FORBIDDEN, true)) {
-                if (self::argumentsWriteOpenroninLabel(array_slice($tokens, $index + 1))) {
+                if (self::argumentsWriteCoderLabel(array_slice($tokens, $index + 1))) {
                     return true;
                 }
             }
@@ -161,18 +161,18 @@ final class OpenroninLabelGuard
 
     /**
      * True when the arguments of a `gh`/`glab` command (the tokens after the command word) write the
-     * `openronin:` label: through a label-write flag, through `label create`, or through an `api` write.
+     * `coder:` label: through a label-write flag, through `label create`, or through an `api` write.
      *
      * @param list<string> $arguments
      */
-    private static function argumentsWriteOpenroninLabel(array $arguments): bool
+    private static function argumentsWriteCoderLabel(array $arguments): bool
     {
         if ($arguments === []) {
             return false;
         }
 
-        return self::labelFlagWritesOpenronin($arguments)
-            || self::labelCreateWritesOpenronin($arguments)
+        return self::labelFlagWritesCoder($arguments)
+            || self::labelCreateWritesCoder($arguments)
             || self::apiLabelWrite($arguments);
     }
 
@@ -219,25 +219,25 @@ final class OpenroninLabelGuard
     }
 
     /**
-     * True when a label-write flag carries an `openronin:` value, respecting the subcommand: the
+     * True when a label-write flag carries an `coder:` value, respecting the subcommand: the
      * always-write flags (`--add-label`, `--remove-label`, `--unlabel`, …) on any subcommand, and
      * `--label`/`-l` only on a `create`/`update`.
      *
      * @param list<string> $arguments
      */
-    private static function labelFlagWritesOpenronin(array $arguments): bool
+    private static function labelFlagWritesCoder(array $arguments): bool
     {
         $selectIsWrite = in_array(self::subcommandVerb($arguments), self::LABEL_SELECT_WRITE_VERBS, true);
         foreach ($arguments as $index => $argument) {
             $next = $arguments[$index + 1] ?? null;
             foreach (self::LABEL_WRITE_FLAGS as $flag) {
-                if (self::flagCarriesOpenronin($argument, $next, $flag)) {
+                if (self::flagCarriesCoder($argument, $next, $flag)) {
                     return true;
                 }
             }
             if ($selectIsWrite) {
                 foreach (self::LABEL_SELECT_FLAGS as $flag) {
-                    if (self::flagCarriesOpenronin($argument, $next, $flag)) {
+                    if (self::flagCarriesCoder($argument, $next, $flag)) {
                         return true;
                     }
                 }
@@ -248,46 +248,46 @@ final class OpenroninLabelGuard
     }
 
     /**
-     * True when $argument is the flag $flag with an `openronin:` value: `--flag openronin:do-it` (the
-     * value is the next token), `--flag=openronin:do-it` (the value follows the `=`), or a short flag
-     * run together with its value (`-lopenronin:do-it`).
+     * True when $argument is the flag $flag with an `coder:` value: `--flag coder:do-it` (the
+     * value is the next token), `--flag=coder:do-it` (the value follows the `=`), or a short flag
+     * run together with its value (`-lcoder:do-it`).
      */
-    private static function flagCarriesOpenronin(string $argument, ?string $next, string $flag): bool
+    private static function flagCarriesCoder(string $argument, ?string $next, string $flag): bool
     {
         if ($argument === $flag) {
-            return $next !== null && self::carriesOpenronin($next);
+            return $next !== null && self::carriesCoder($next);
         }
         if (str_starts_with($argument, $flag.'=')) {
-            return self::carriesOpenronin(substr($argument, strlen($flag) + 1));
+            return self::carriesCoder(substr($argument, strlen($flag) + 1));
         }
         if (strlen($flag) === 2 && $flag[0] === '-' && $flag[1] !== '-'
             && strlen($argument) > 2 && str_starts_with($argument, $flag)) {
-            return self::carriesOpenronin(substr($argument, 2));
+            return self::carriesCoder(substr($argument, 2));
         }
 
         return false;
     }
 
     /**
-     * True when a `label create` names an `openronin:` label: the label name is the positional argument
+     * True when a `label create` names an `coder:` label: the label name is the positional argument
      * right after the `label create` words (after any leading global flags).
      *
      * @param list<string> $arguments
      */
-    private static function labelCreateWritesOpenronin(array $arguments): bool
+    private static function labelCreateWritesCoder(array $arguments): bool
     {
         $arguments = self::subcommandArguments($arguments);
         if (($arguments[0] ?? null) !== 'label' || ($arguments[1] ?? null) !== 'create') {
             return false;
         }
 
-        return self::carriesOpenronin(implode(' ', array_slice($arguments, 2)));
+        return self::carriesCoder(implode(' ', array_slice($arguments, 2)));
     }
 
     /**
-     * True when an `api` call writes the `openronin:` label: a write method (anything but GET/HEAD, or
+     * True when an `api` call writes the `coder:` label: a write method (anything but GET/HEAD, or
      * an implicit POST from a field/input flag) against a `…/labels` endpoint, or a PATCH of an
-     * `…/issues/N` / `…/merge_requests/N` whose fields carry `openronin:`. A GET of a `/labels` endpoint
+     * `…/issues/N` / `…/merge_requests/N` whose fields carry `coder:`. A GET of a `/labels` endpoint
      * (or a `labels=` query) is a read and is not refused.
      *
      * @param list<string> $arguments
@@ -303,10 +303,10 @@ final class OpenroninLabelGuard
             return false;
         }
         if (self::apiHasLabelsPath($rest)) {
-            return self::carriesOpenronin(implode(' ', $rest));
+            return self::carriesCoder(implode(' ', $rest));
         }
         if (self::apiMethod($rest) === 'PATCH' && self::apiHasIssuePath($rest)) {
-            return self::carriesOpenronin(implode(' ', $rest));
+            return self::carriesCoder(implode(' ', $rest));
         }
 
         return false;
@@ -416,13 +416,13 @@ final class OpenroninLabelGuard
     }
 
     /**
-     * True when the text names the `openronin:` label namespace, optionally with a tail
-     * (`openronin:do-it`, `labels[]=openronin:do-it`). A longer name that merely contains the
-     * characters (`notopenronin:do-it`, `x-openronin:do-it`) is a different label namespace and is
+     * True when the text names the `coder:` label namespace, optionally with a tail
+     * (`coder:do-it`, `labels[]=coder:do-it`). A longer name that merely contains the
+     * characters (`notcoder:do-it`, `x-coder:do-it`) is a different label namespace and is
      * allowed.
      */
-    private static function carriesOpenronin(string $text): bool
+    private static function carriesCoder(string $text): bool
     {
-        return preg_match('/(?:^|[^A-Za-z0-9_.-])openronin:/', $text) === 1;
+        return preg_match('/(?:^|[^A-Za-z0-9_.-])coder:/', $text) === 1;
     }
 }
