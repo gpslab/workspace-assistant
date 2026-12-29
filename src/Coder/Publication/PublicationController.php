@@ -17,7 +17,7 @@ final class PublicationController
 {
     public const string DO_IT = 'openronin:do-it';
     public const string IN_PROGRESS = 'openronin:in-progress';
-    public const string BOT_MARKER = '<!-- openronin:bot -->';
+    public const string BOT_MARKER = '<!-- coder:bot -->';
     /** @var \Closure():int */
     private readonly \Closure $clock;
 
@@ -179,7 +179,7 @@ final class PublicationController
     {
         $issue = $this->issue($request);
         $key = $this->prefix($request).':response:'.hash('sha256', $message);
-        $marker = '<!-- openronin:response:'.hash('sha256', $key).' -->';
+        $marker = '<!-- coder:response:'.hash('sha256', $key).' -->';
         $body = self::BOT_MARKER."\n".$marker."\n".$message;
 
         return $this->operation($request, IdentityRouter::COMMENT, $key, ['issue' => $issue, 'marker' => $marker],
@@ -207,7 +207,7 @@ final class PublicationController
     {
         $number = $this->associatedPr($request);
         $key = $this->prefix($request).':pr-response:'.hash('sha256', $message);
-        $marker = '<!-- openronin:pr-response:'.hash('sha256', $key).' -->';
+        $marker = '<!-- coder:pr-response:'.hash('sha256', $key).' -->';
         $body = self::BOT_MARKER."\n".$marker."\n".$message;
 
         return $this->operation($request, IdentityRouter::COMMENT, $key, ['pull_request' => $number, 'marker' => $marker],
@@ -244,7 +244,7 @@ final class PublicationController
         }
         $issue = $this->issue($request);
         $key = $this->prefix($request).':finding-response:'.$findingId.':'.$kind;
-        $marker = '<!-- openronin:finding-response:'.$findingId.':'.$kind.':'.$request->head.' -->';
+        $marker = '<!-- coder:finding-response:'.$findingId.':'.$kind.':'.$request->head.' -->';
         $body = self::BOT_MARKER."\n".$marker."\n".$message;
         $coderLogin = $this->clients->coder->selfLogin();
 
@@ -287,7 +287,7 @@ final class PublicationController
         }
         $number = $this->associatedPr($request);
         $key = "coder-publication:{$request->jobId}:stale-review:{$reviewId}";
-        $marker = '<!-- openronin:stale-review:'.$request->jobId.':'.$reviewId.' -->';
+        $marker = '<!-- coder:stale-review:'.$request->jobId.':'.$reviewId.' -->';
         $body = self::BOT_MARKER."\n".$marker."\n".
             "This review was left against an outdated commit {$oldSha}; the current head is {$newSha}. Re-review the current head.";
         $coderLogin = $this->clients->coder->selfLogin();
@@ -313,7 +313,7 @@ final class PublicationController
 
     /**
      * The single coder-comment trust rule: a coder comment is accepted only from the repository-assigned
-     * coder login and must carry the compatibility marker. A login merely listed in OPENRONIN_LOGINS is
+     * coder login and must carry the compatibility marker. A login merely listed in CODER_LOGINS is
      * not enough for standalone routing.
      */
     public static function coderCommentError(string $coderLogin, string $author, string $body): ?string

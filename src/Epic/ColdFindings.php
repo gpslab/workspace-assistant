@@ -122,7 +122,7 @@ final class ColdFindings
                 $lines[] = '    '.$row;
             }
         }
-        $lines[] = 'Check each finding against the code of the PR diff (not against an "addressed" reply of openronin). Report every id in "cold_findings" and the published review state in "verdict". Do not approve while any finding is open.';
+        $lines[] = 'Check each finding against the code of the PR diff (not against an "addressed" reply of the coder). Report every id in "cold_findings" and the published review state in "verdict". Do not approve while any finding is open.';
 
         return $lines;
     }

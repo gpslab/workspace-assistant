@@ -276,7 +276,7 @@ final class Orchestrator
             }
             $inProgress = array_any($states, static fn (TaskState $s): bool => $s->hasLabel(self::LABEL_IN_PROGRESS));
             if ($inProgress && $now - $lastTickAt >= $this->tickInterval * $this->stallTicks) {
-                // openronin may have crashed and left the label: with no activity for longer than the stagnation budget — block.
+                // the coder may have crashed and left the label: with no activity for longer than the stagnation budget — block.
                 ($this->block)($slug, $this->locale->t('orchestrator.stalled_in_progress', ['minutes' => intdiv($this->tickInterval * $this->stallTicks, 60)]));
 
                 return $states;
@@ -416,7 +416,7 @@ final class Orchestrator
     /**
      * The epic review on the current head is APPROVED but there is no coverage on that head (a commit
      * arrived between enqueueing and the run): without a retry the gate would wait forever. After
-     * REQUEST_CHANGES there is no retry: the gate waits for a new commit from openronin, and a repeat
+     * REQUEST_CHANGES there is no retry: the gate waits for a new commit from the coder, and a repeat
      * review would only publish a duplicate. The retry is one-off — enqueueing writes `reviewed_head` = head.
      *
      * @param array<string, mixed> $counters
@@ -431,7 +431,7 @@ final class Orchestrator
     }
 
     /**
-     * The event path next to the quiet window: openronin's comment is the last activity on the PR and
+     * The event path next to the quiet window: the coder's comment is the last activity on the PR and
      * issue, CI is green, there are no conflicts, the cold reviewer (if there is one) has left its summary,
      * and a short grace period has passed (a second push, CI run registration).
      */

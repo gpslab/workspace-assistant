@@ -128,7 +128,7 @@ final class Run
         $lines[] = match ($run) {
             self::REVIEW => "Hot review of a pull request of the epic. Put the epic marker `{$marker}` into the body of the review you publish.",
             self::FINAL => "Final check of the epic. Put the epic marker `{$marker}` into every issue or PR comment you publish. Put the final report into the outbox.",
-            default => "Tick: look at GitHub state and act on the plan per the runbook. Put the epic marker `{$marker}` into every issue or PR comment you publish, including the comment that answers an openronin clarification (when the answer is duplicated into the issue body and a comment, the comment carries the marker).",
+            default => "Tick: look at GitHub state and act on the plan per the runbook. Put the epic marker `{$marker}` into every issue or PR comment you publish, including the comment that answers a coder clarification (when the answer is duplicated into the issue body and a comment, the comment carries the marker).",
         };
         if ($run === self::REVIEW && $coldFindings !== null) {
             $lines[] = '';
@@ -153,7 +153,7 @@ final class Run
         $lines[] = '';
         $lines[] = 'Your reply text is NOT sent to the author. Report to the bot only through the signal file (JSON object, all fields optional):';
         $lines[] = '- "added": [{"task": "owner/repo#N", "after": ["owner/repo#M"]}] — extra tasks and tails. Write task refs in full, with the owner: the short `repo#N` names a task of the default owner and is ambiguous when the tasks of the epic live under another owner;';
-        $lines[] = '- "hold": ["owner/repo#N"] — the full current list of tasks that must not be handed to openronin (depend on a parked fork); [] clears it;';
+        $lines[] = '- "hold": ["owner/repo#N"] — the full current list of tasks that must not be handed to the coder (depend on a parked fork); [] clears it;';
         $lines[] = '- "message": "text" — a question or a fork for the author;';
         $lines[] = '- "blocked": "reason" — the whole epic cannot continue;';
         $lines[] = '- "done": true — the final check passed and the report is in the outbox.';

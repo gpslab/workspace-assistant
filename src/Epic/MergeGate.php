@@ -28,7 +28,7 @@ final class MergeGate
             return self::wait($locale->t('merge.wait.not_open'));
         }
         if ($s->hasLabel(Orchestrator::LABEL_AWAITING_ANSWER) || $s->hasLabel(Orchestrator::LABEL_IN_PROGRESS)) {
-            return self::wait($locale->t('merge.wait.openronin_label'));
+            return self::wait($locale->t('merge.wait.coder_label'));
         }
         if ($s->epicVerdict !== 'APPROVED') {
             return self::wait($locale->t('merge.wait.not_approved'));

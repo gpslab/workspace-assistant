@@ -36,7 +36,7 @@ final class TaskState
      * @param int|null     $lastEpicComment        unix time of the last issue comment with the epic marker
      * @param bool         $epicReviewedHead       the current head has an epic review with the marker
      * @param bool|null    $coldReviewDone         the cold reviewer has finished; null — the repository has no claude-review.yml
-     * @param int          $foreignComments        issue and PR comments without the epic marker (people, openronin)
+     * @param int          $foreignComments        issue and PR comments without the epic marker (people, coder)
      * @param bool         $issueOpen              the issue itself is open
      * @param string|null  $epicVerdict            verdict of the last epic review with the marker: APPROVED | CHANGES_REQUESTED | other; null — no epic review
      * @param string|null  $epicReviewHead         SHA the last epic review was left on
@@ -45,7 +45,7 @@ final class TaskState
      * @param bool         $behindMaster           the PR is behind master
      * @param int          $epicChangesRequested   rounds of epic REQUEST_CHANGES with the marker, counted per reviewed commit (several on one commit are one round; manual ones do not count)
      * @param list<int>    $epicChangesRequestedAt unix time each such round was submitted, one per counted commit: the latest review on it (0 — time unknown)
-     * @param bool         $executorLastWord       the last comment of a trusted openronin executor (marker + `OPENRONIN_LOGINS`) is strictly newer than every other commit, comment and review on the PR and issue
+     * @param bool         $executorLastWord       the last comment of a trusted coder executor (marker + `CODER_LOGINS`) is strictly newer than every other commit, comment and review on the PR and issue
      * @param bool         $coldSummary            the cold reviewer left its summary comment on the PR after it left draft
      */
     public function __construct(
