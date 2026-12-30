@@ -426,6 +426,16 @@ final class KeyboardTest extends TestCase
         self::assertSame('running', $this->db->epicGet('cur')['status'] ?? null);
     }
 
+    public function testBotStartsWithARunningEpicOverARoutedRepository(): void
+    {
+        $this->db->epicCreate('cur', self::CHAT, self::THREAD, [['task' => 'a#1', 'after' => []]], []);
+
+        $bot = $this->coderBot();
+
+        self::assertSame('running', $this->db->epicGet('cur')['status'] ?? null);
+        self::assertNotNull($bot);
+    }
+
     public function testGoStartsTheEpicLikeTheTextCommand(): void
     {
         $this->writePlan('demo');
