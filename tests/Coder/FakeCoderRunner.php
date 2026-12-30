@@ -59,6 +59,21 @@ final class FakeCoderRunner implements AgentRunner
                 'expired' => $expired, 'jobs' => $store->jobs(),
             ], JSON_THROW_ON_ERROR));
         }
+        if ($this->mode === 'worker_env') {
+            // Simulate a worker-side environmental failure: revoke the shared branch namespace so the
+            // worker's own `git commit` fails "Permission denied" (never an engine `RunAnswer`). The
+            // self-heal's `prepare()` skips `git worktree add` on an existing worktree and never touches
+            // `refs/heads/coder`, so the restore still succeeds and parks; the next lease then reaches
+            // the `environmental` terminal.
+            /** @var array<string, string> $environment */
+            $environment = getenv();
+            $common = Process::run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], $this->worktree, 30, $environment);
+            $commonDir = trim($common['stdout']);
+            if ($common['exit'] !== 0 || $commonDir === '' || !is_dir($commonDir.'/refs/heads/coder')) {
+                throw new \RuntimeException('The fake engine could not locate the shared coder branch namespace.');
+            }
+            chmod($commonDir.'/refs/heads/coder', 0555);
+        }
         if ($this->mode === 'dependency') {
             $composer = json_decode((string) file_get_contents($this->worktree.'/composer.json'), true, 512, JSON_THROW_ON_ERROR);
             $composer['require']['example/package'] = '^1.0';
