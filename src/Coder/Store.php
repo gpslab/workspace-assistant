@@ -1197,11 +1197,17 @@ final class Store
     /**
      * Controller-owned recovery of a merge-conflict `awaiting_action` job whose pull request head has
      * advanced past the stored `current_head` (a human resolved the conflict and pushed) and is no
-     * longer conflicted. The state and the new head are written in a single atomic UPDATE, so the next
-     * CI and review poll read the same head a later fix run requests: `requestFixRun(head=H_new)` then captures
-     * `fix_run_base_head = current_head = H_new`, and `assignFixRun()`'s stale-head guard sees
-     * `fix_run_head === fix_run_base_head` instead of silently dropping the run and looping. The
-     * transition is cancellation-safe and the head is stored lowercased, matching every other write.
+     * longer conflicted. The state and the new head are written atomically with a reset of the job's
+     * merge-conflict attempt counters, so the next CI and review poll read the same head a later fix run
+     * requests: `requestFixRun(head=H_new)` then captures `fix_run_base_head = current_head = H_new`, and
+     * `assignFixRun()`'s stale-head guard sees `fix_run_head === fix_run_base_head` instead of silently
+     * dropping the run and looping. The transition is cancellation-safe and the head is stored
+     * lowercased, matching every other write.
+     *
+     * The attempt and fetch-failure counters are cleared in the same transaction because a human
+     * resolution starts a fresh conflict history: without it, a job that conflicts again on the new head
+     * (the base moved again) would be pre-ceiling'd by the pre-recovery attempts and never get a single
+     * attempt for the new conflict.
      */
     public function recoverConflictResolution(int $jobId, int $workerId, string $controllerToken, string $head, ?int $now = null): bool
     {
@@ -1209,23 +1215,32 @@ final class Store
             throw new \InvalidArgumentException('A conflict-resolution recovery needs the new head.');
         }
         $now ??= time();
-        $stmt = $this->connection()->prepare(
-            <<<'SQL'
-            UPDATE coder_jobs SET state = 'waiting_ci_review', current_head = :head, updated_at = :now
-             WHERE id = :job AND state = 'awaiting_action'
-               AND controller_worker_id = :worker AND controller_lease_token = :token
-               AND cancellation_requested = 0
-            SQL
-        );
-        $stmt->execute([
-            'head' => strtolower($head),
-            'now' => $now,
-            'job' => $jobId,
-            'worker' => $workerId,
-            'token' => $controllerToken,
-        ]);
 
-        return $stmt->rowCount() === 1;
+        return $this->transaction(function (\PDO $pdo) use ($jobId, $workerId, $controllerToken, $head, $now): bool {
+            $stmt = $pdo->prepare(
+                <<<'SQL'
+                UPDATE coder_jobs SET state = 'waiting_ci_review', current_head = :head, updated_at = :now
+                 WHERE id = :job AND state = 'awaiting_action'
+                   AND controller_worker_id = :worker AND controller_lease_token = :token
+                   AND cancellation_requested = 0
+                SQL
+            );
+            $stmt->execute([
+                'head' => strtolower($head),
+                'now' => $now,
+                'job' => $jobId,
+                'worker' => $workerId,
+                'token' => $controllerToken,
+            ]);
+            if ($stmt->rowCount() !== 1) {
+                return false;
+            }
+            $pdo->prepare(
+                "DELETE FROM coder_publications WHERE job_id = :job AND action IN ('conflict_resolve', 'conflict_resolve_fetch')"
+            )->execute(['job' => $jobId]);
+
+            return true;
+        });
     }
 
     /**
