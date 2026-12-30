@@ -515,9 +515,6 @@ final class Worker
         $carry = ($previous['class'] ?? null) === $failure->class ? $previous : [];
         $action = $this->failures->action($failure, $this->config->engine, ($this->clock)(), $carry);
         $diagnostics['failure'] = array_merge(['class' => $failure->class], $action->state);
-        if ($action->reason !== null) {
-            $diagnostics['failure']['reason'] = $action->reason;
-        }
 
         if ($action->kind === FailureAction::DIAGNOSE) {
             return $this->handleDiagnosableFailure($job, $lease, $diagnostics, $failure, $errorText ?? '', $runId, $branch, $path, $head, $sessionId, $tick);
@@ -779,7 +776,12 @@ final class Worker
         if ($action->notifyKind !== null) {
             $this->store->recordNotification($jobId, $action->notifyKind, $this->notificationText($job, $action->notifyKind), ($this->clock)());
         }
-        if ($this->store->fail($jobId, $this->workerId, $lease['lease_token'], (string) $action->reason, $diagnostics, ($this->clock)())) {
+        // The machine token stays the stable identifier in `diagnostics.failure.reason`; `last_error` is
+        // the human-readable sentence (falling back to the token when no phrase was supplied).
+        if ($action->reason !== null) {
+            $diagnostics['failure']['reason'] = $action->reason;
+        }
+        if ($this->store->fail($jobId, $this->workerId, $lease['lease_token'], (string) ($action->humanReason ?? $action->reason), $diagnostics, ($this->clock)())) {
             $this->scheduleCleanup($jobId, $this->worktreePath($jobId));
 
             return new LocalResult(LocalResult::FAILED, $jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
@@ -836,7 +838,7 @@ final class Worker
         if (($diagnostics['failure']['self_healed'] ?? false) === true) {
             return $this->terminalFailure(
                 $job, $lease, $diagnostics,
-                new FailureAction(FailureAction::TERMINAL, reason: 'environmental', notifyKind: Failure::ENVIRONMENTAL),
+                new FailureAction(FailureAction::TERMINAL, reason: 'environmental', humanReason: 'Could not self-heal the environment after a restore.', notifyKind: Failure::ENVIRONMENTAL),
                 $runId, $branch, $path, $head, $sessionId,
             );
         }
@@ -851,7 +853,7 @@ final class Worker
 
             return $this->terminalFailure(
                 $job, $lease, $diagnostics,
-                new FailureAction(FailureAction::TERMINAL, reason: 'self_heal_failed', notifyKind: Failure::ENVIRONMENTAL),
+                new FailureAction(FailureAction::TERMINAL, reason: 'self_heal_failed', humanReason: 'Could not self-heal the environment: '.$e->getMessage(), notifyKind: Failure::ENVIRONMENTAL),
                 $runId, $branch, $path, $head, $sessionId,
             );
         }

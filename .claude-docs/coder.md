@@ -794,6 +794,17 @@ classes:
   attempt's signature, class, reason and attempt number are stored per job in `coder_job_attempts`, so
   the comparison reads durable state and survives a process restart.
 
+A terminal stop carries two reasons. `diagnostics.failure.reason` stays the machine token
+(`budget_exhausted`, `long_term_limit`, `window_exhausted`, `rate_limit_exhausted`,
+`forge_failure_exhausted`, `environmental`, `self_heal_failed`, …) — the stable identifier read by the
+diagnosis/retry logic and asserted by the tests. `last_error`, which the label reconciler posts to
+GitHub as "The `coder:do-it` task failed: …", is the human-readable sentence. The rule layer and the
+self-heal terminal set both: `FailureAction::$reason` keeps the token and `FailureAction::$humanReason`
+the sentence; `Worker::terminalFailure()` centralizes the `diagnostics.failure.reason` write and uses
+`humanReason ?? reason` as `last_error`, so a terminal stop that carries no phrase (a diagnosed
+`code`/`unknown` stop) still posts its machine reason. The Telegram notification (`notificationText()`)
+is a separate, fuller proactive sentence and is deliberately not reconciled with `last_error`.
+
 The diagnosis runs in an empty scratch directory (never the job worktree) and read-only: Claude runs
 under `--permission-mode plan`, and every engine carries the `WORKSPACE_ASSISTANT_DIAGNOSIS` marker,
 which makes the OpenCode plugin and the Kimi gate shim deny every tool call. A prompt-injected tool
