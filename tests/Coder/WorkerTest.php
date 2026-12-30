@@ -535,6 +535,7 @@ final class WorkerTest extends TestCase
         self::assertSame(Store::FAILED, $job['state']);
         self::assertSame('quota', $job['diagnostics']['failure']['class'] ?? null);
         self::assertSame('budget_exhausted', $job['diagnostics']['failure']['reason'] ?? null);
+        self::assertSame('Provider quota/budget exhausted — top up the balance to resume.', $job['last_error']);
         self::assertSame(0, $job['retry_count'], 'A quota failure is never retried.');
         self::assertNotNull($job['cleanup_scheduled_at'], 'The terminal quota path schedules cleanup.');
         $notifications = $this->store->unsentNotifications();
@@ -546,9 +547,13 @@ final class WorkerTest extends TestCase
     public function testEnvironmentalTerminalStoresAHumanReadableReason(): void
     {
         // The `environmental` terminal is the second self-heal attempt: `selfHealFailure` short-circuits
-        // to it when the job was already self-healed once. Drive it directly so the terminal's
-        // `last_error` (a human-readable reason) and its `diagnostics.failure.reason` (the machine token)
-        // are both asserted without relying on the engine-failure classification loop.
+        // to it when the job was already self-healed once. The real loop cannot reach it yet, because
+        // both `handleEngineFailure()` (Worker.php) and the worker-side catch rebuild `diagnostics.failure`
+        // and drop `failure.self_healed`, so an environmental failure self-heals forever instead of
+        // terminating — a separate, pre-existing gap tracked for a follow-up issue. Drive the terminal
+        // directly so its `last_error` (human-readable) and its `diagnostics.failure.reason` (the machine
+        // token) are still asserted; once the carry is fixed, rewrite this test as two `runNext()` calls
+        // with the `env` mode.
         $id = $this->enqueue();
         mkdir($this->worktreeDir, 0700, true);
         $workerId = $this->store->registerWorker(now: time());
@@ -796,6 +801,8 @@ final class WorkerTest extends TestCase
         self::assertNotNull($job);
         self::assertSame(Store::FAILED, $job['state'], 'The same signature twice in a row stops.');
         self::assertSame('plateau', $job['diagnostics']['failure']['reason'] ?? null);
+        // The diagnosed plateau carries no human phrase, so `last_error` falls back to the machine token.
+        self::assertSame('plateau', $job['last_error']);
         self::assertSame(2, $this->store->attemptCount($id));
 
         $notifications = $this->store->unsentNotifications();
