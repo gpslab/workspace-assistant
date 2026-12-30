@@ -604,7 +604,7 @@ final class WorkerTest extends TestCase
         self::assertSame(Store::FAILED, $job['state'], 'A second environmental failure after a restore is terminal.');
         self::assertSame('environmental', $job['diagnostics']['failure']['class'] ?? null);
         self::assertTrue($job['diagnostics']['failure']['self_healed'] ?? false, 'The carried self-heal marker reaches the terminal branch.');
-        self::assertSame('environmental', $job['last_error'] ?? null);
+        self::assertArrayNotHasKey('self_heal_error', $job['diagnostics']['failure'], 'The second pass reaches the environmental terminal, never a failed restore.');
         $notifications = $this->store->unsentNotifications();
         self::assertCount(1, $notifications);
         self::assertSame('environmental', $notifications[0]['kind']);
