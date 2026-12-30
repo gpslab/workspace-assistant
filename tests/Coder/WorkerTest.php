@@ -605,6 +605,9 @@ final class WorkerTest extends TestCase
         self::assertSame('environmental', $job['diagnostics']['failure']['class'] ?? null);
         self::assertTrue($job['diagnostics']['failure']['self_healed'] ?? false, 'The carried self-heal marker reaches the terminal branch.');
         self::assertArrayNotHasKey('self_heal_error', $job['diagnostics']['failure'], 'The second pass reaches the environmental terminal, never a failed restore.');
+        // The terminal records a human-visible reason. Its exact wording differs between this branch
+        // (the machine token) and master (a human sentence added later), so assert only that one is set.
+        self::assertNotSame('', (string) ($job['last_error'] ?? ''), 'The environmental terminal records a reason.');
         $notifications = $this->store->unsentNotifications();
         self::assertCount(1, $notifications);
         self::assertSame('environmental', $notifications[0]['kind']);
@@ -641,6 +644,9 @@ final class WorkerTest extends TestCase
         self::assertSame('environmental', $job['diagnostics']['failure']['class'] ?? null);
         self::assertTrue($job['diagnostics']['failure']['self_healed'] ?? false, 'The carried self-heal marker reaches the terminal branch.');
         self::assertArrayNotHasKey('self_heal_error', $job['diagnostics']['failure'], 'The second pass reaches the environmental terminal, never a failed restore.');
+        // The terminal records a human-visible reason. Its exact wording differs between this branch
+        // (the machine token) and master (a human sentence added later), so assert only that one is set.
+        self::assertNotSame('', (string) ($job['last_error'] ?? ''), 'The environmental terminal records a reason.');
         $notifications = $this->store->unsentNotifications();
         self::assertCount(1, $notifications);
         self::assertSame('environmental', $notifications[0]['kind']);
