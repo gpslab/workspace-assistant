@@ -118,9 +118,11 @@ a restart crash loop. The guard rejects new epic plans containing a coder-routed
 `in-progress`, `awaiting-answer`, `awaiting-action`). When deploying this change, rename those labels
 on GitHub and re-attach them to every open issue and pull request — including active coder jobs still
 `running`/`queued` in `coder-state` — in the same window as the bot restart: otherwise intake queries
-`labels=coder%3Ado-it` and silently drops every in-flight `openronin:do-it` issue. The same change also
-renames the `openronin:*` HTML comment markers to `coder:*`, drops the Openronin executor value
-(routing is `coder`-only) and renames `OPENRONIN_LOGINS` to `CODER_LOGINS`.
+`labels=coder%3Ado-it` and silently drops every in-flight `openronin:do-it` issue. Upgrading from a version
+that used the `openronin:*` names: comments and reviews posted with the old `openronin:*` markers are no
+longer recognized (let in-flight jobs finish first); `REPOSITORY_EXECUTORS` accepts only `coder`, so
+replace any `:Openronin` entry before restarting or startup fails; `OPENRONIN_LOGINS` is read as a
+deprecated alias of `CODER_LOGINS`.
 
 ## Migrations and identities
 
