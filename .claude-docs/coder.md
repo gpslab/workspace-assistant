@@ -794,6 +794,16 @@ classes:
   attempt's signature, class, reason and attempt number are stored per job in `coder_job_attempts`, so
   the comparison reads durable state and survives a process restart.
 
+Every classified terminal stop stores two distinct fields: `diagnostics.failure.reason` stays the
+machine token (`budget_exhausted`, `not_retryable`, `diagnosis_failed`, `plateau`, `ceiling`, …) as the
+stable identifier written centrally by `Worker::terminalFailure()`, while `last_error` carries the
+human-readable sentence shown to the author — the LLM's one-line `Reason` for a `not_retryable` /
+plateau / ceiling stop, or the failure the diagnosis could not make sense of for a `diagnosis_failed`
+stop. `last_error` is therefore the sentence `LabelReconciler::dropReason()` posts and `Coder\Status`
+reports; nothing keys on its value, and the machine token never reaches the author. When no human
+sentence is set (or it is empty), `terminalFailure()` falls back to the machine token so `last_error`
+is never empty.
+
 The diagnosis runs in an empty scratch directory (never the job worktree) and read-only: Claude runs
 under `--permission-mode plan`, and every engine carries the `WORKSPACE_ASSISTANT_DIAGNOSIS` marker,
 which makes the OpenCode plugin and the Kimi gate shim deny every tool call. A prompt-injected tool

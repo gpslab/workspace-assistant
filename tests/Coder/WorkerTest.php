@@ -650,11 +650,89 @@ final class WorkerTest extends TestCase
 
         self::assertNotNull($result);
         self::assertSame(LocalResult::FAILED, $result->status);
-        self::assertSame(Store::FAILED, $this->store->job($id)['state'] ?? null);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state']);
+        self::assertSame('cannot be fixed', $job['last_error'], 'The reconciler posts the LLM reason, not the machine token.');
+        self::assertSame('not_retryable', $job['diagnostics']['failure']['reason'] ?? null, 'The machine token stays in diagnostics.failure.reason.');
         $notifications = $this->store->unsentNotifications();
         self::assertCount(1, $notifications);
         self::assertSame('code', $notifications[0]['kind']);
         self::assertStringContainsString('cannot be fixed', $notifications[0]['text']);
+    }
+
+    public function testDiagnosisFailureStoresTheHumanReasonAndTheMachineToken(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = fn (string $worktree): AgentRunner => new RecordingDiagnosisRunner(
+            $this->logDir,
+            new RunAnswer(true, 'The diagnosis engine crashed.', null, errorText: 'diagnosis crashed'),
+        );
+
+        $result = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state']);
+        self::assertSame('diagnosis crashed', $job['last_error'], 'The diagnosis failure stores the human reason, not the token.');
+        self::assertSame('diagnosis_failed', $job['diagnostics']['failure']['reason'] ?? null, 'The machine token is written centrally in terminalFailure.');
+    }
+
+    public function testUnparseableDiagnosisStoresTheEngineErrorAsTheHumanReason(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = fn (string $worktree): AgentRunner => new RecordingDiagnosisRunner(
+            $this->logDir,
+            new RunAnswer(false, 'not a diagnosis', null),
+        );
+
+        $result = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state']);
+        self::assertSame('The coder engine failed.', $job['last_error'], 'An unparseable diagnosis stores the engine error, not the token.');
+        self::assertSame('diagnosis_failed', $job['diagnostics']['failure']['reason'] ?? null, 'The machine token is written centrally in terminalFailure.');
+    }
+
+    public function testUnknownFailureWithNoErrorTextFallsBackToTheMachineToken(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = fn (string $worktree): AgentRunner => new RecordingDiagnosisRunner(
+            $this->logDir,
+            new RunAnswer(false, 'not a diagnosis', null),
+        );
+
+        $result = $this->worker(mode: 'unknown', diagnosis: $diagnosis)->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state']);
+        self::assertSame('diagnosis_failed', $job['last_error'], 'An empty human reason falls back to the machine token, never an empty last_error.');
+        self::assertSame('diagnosis_failed', $job['diagnostics']['failure']['reason'] ?? null);
+    }
+
+    public function testEveryDiagnosisTerminalFailureActionCarriesAHumanReason(): void
+    {
+        $source = $this->methodSource(Worker::class, 'handleDiagnosableFailure')
+            ."\n".$this->methodSource(Worker::class, 'applyRuleAction');
+        $normalized = (string) preg_replace('/\s+/', '', $source);
+        $needle = 'newFailureAction(FailureAction::TERMINAL,';
+        $sites = 0;
+        $offset = 0;
+        while (($pos = strpos($normalized, $needle, $offset)) !== false) {
+            ++$sites;
+            $open = $pos + strpos($needle, '(');
+            self::assertTrue($this->carriesHumanReason($normalized, $open), 'Every diagnosis-path terminal FailureAction must carry a human reason.');
+            $offset = $pos + strlen($needle);
+        }
+        self::assertGreaterThanOrEqual(5, $sites, 'The enumeration must cover every diagnosis terminalFailure call-site.');
     }
 
     public function testNotRetryableVerdictWithAConcreteFixIsRetriedAndPreservesTheOriginalVerdict(): void
@@ -742,6 +820,7 @@ final class WorkerTest extends TestCase
         self::assertNotNull($job);
         self::assertSame(Store::FAILED, $job['state'], 'The same signature twice in a row stops.');
         self::assertSame('plateau', $job['diagnostics']['failure']['reason'] ?? null);
+        self::assertSame('a missing import', $job['last_error'] ?? null, 'The plateau stores the attempt reason, not the machine token.');
         self::assertSame(2, $this->store->attemptCount($id));
 
         $notifications = $this->store->unsentNotifications();
@@ -798,6 +877,7 @@ final class WorkerTest extends TestCase
         self::assertNotNull($job);
         self::assertSame(Store::FAILED, $job['state']);
         self::assertSame('ceiling', $job['diagnostics']['failure']['reason'] ?? null);
+        self::assertSame('a missing import', $job['last_error'] ?? null, 'The ceiling stores the attempt reason, not the machine token.');
         self::assertSame(4, $this->store->attemptCount($id));
 
         $notifications = $this->store->unsentNotifications();
@@ -3046,6 +3126,39 @@ final class WorkerTest extends TestCase
             $this->logDir,
             new RunAnswer(false, "Reason: {$reason}\nVerdict: retryable\nFix: add the import\n", null),
         );
+    }
+
+    /** @param class-string $class */
+    private function methodSource(string $class, string $method): string
+    {
+        $reflection = new \ReflectionMethod($class, $method);
+        $lines = file((string) $reflection->getFileName());
+        if ($lines === false) {
+            return '';
+        }
+        $start = $reflection->getStartLine() - 1;
+        $length = $reflection->getEndLine() - $reflection->getStartLine() + 1;
+
+        return implode('', array_slice($lines, $start, $length));
+    }
+
+    /** Whether the constructor call opening at `$open` carries a `humanReason:` argument. */
+    private function carriesHumanReason(string $source, int $open): bool
+    {
+        $depth = 0;
+        $length = strlen($source);
+        for ($i = $open; $i < $length; ++$i) {
+            if ($source[$i] === '(') {
+                ++$depth;
+            } elseif ($source[$i] === ')') {
+                --$depth;
+                if ($depth === 0) {
+                    return str_contains(substr($source, $open + 1, $i - $open - 1), 'humanReason:');
+                }
+            }
+        }
+
+        return false;
     }
 
     private function enqueueIssue(): int
