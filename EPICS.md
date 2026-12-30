@@ -1,6 +1,6 @@
 # Epics
 
-An epic is an author-approved set of GitHub tasks (openronin issues) with an execution order. The
+An epic is an author-approved set of GitHub tasks (coder issues) with an execution order. The
 bot stores the epic, parses its plan and queues **isolated Claude runs** with a signal; the
 `Orchestrator` decides when a run is needed and performs the deterministic steps itself. The bot
 stays thin: judgement calls (review, answers, follow-up tasks, forks, the final report) are made by
@@ -24,7 +24,7 @@ flowchart LR
 
   subgraph NIGHT["2 · Unattended: the Orchestrator"]
     direction TB
-    D["do-it label<br/>in after order"] --> O["openronin<br/>opens a PR"]
+    D["do-it label<br/>in after order"] --> O["coder<br/>opens a PR"]
     O --> CR["Cold review<br/>(CI, optional)"]
     CR --> HR["Hot review<br/>(epic run)"]
     HR -- "PR comments" --> O
@@ -99,14 +99,14 @@ flowchart LR
 Green — merged, blue — in progress (review, CI), grey — waiting for dependencies.
 
 Before the bot merges a pull request of an epic, it goes through the hot review with the epic's context; if a
-cold CI reviewer is set up, its findings come first and the hot review gives each of them a verdict. openronin
+cold CI reviewer is set up, its findings come first and the hot review gives each of them a verdict. coder
 answers the findings and pushes fixes:
 
 <p align="center">
   <img src="docs/assets/screenshot-review.jpg" width="400"
-       alt="A pull request timeline on GitHub: the cold CI reviewer leaves a recommendation, openronin answers it and pushes a fix, then the hot review with the epic's context requests changes">
+       alt="A pull request timeline on GitHub: the cold CI reviewer leaves a recommendation, coder answers it and pushes a fix, then the hot review with the epic's context requests changes">
   <br>
-  <em>Cold review recommendation → openronin's fix → hot review with the epic's context.</em>
+  <em>Cold review recommendation → coder's fix → hot review with the epic's context.</em>
 </p>
 
 ## GitHub owners
@@ -128,8 +128,8 @@ owner's repository in `hold` or `after` is no longer rejected: it is rewritten t
 ## Marker authors
 
 The epic marker `<!-- epic:<slug> -->` counts only when it comes from the `gh` account the bot runs
-as (the login is read from `gh api user` once per process). The `<!-- openronin:bot -->` marker
-counts only from logins listed in `OPENRONIN_LOGINS` (comma-separated, case-insensitive). When the
+as (the login is read from `gh api user` once per process). The `<!-- coder:bot -->` marker
+counts only from logins listed in `CODER_LOGINS` (comma-separated, case-insensitive). When the
 variable is unset, the marker is accepted from any author and the bot logs one warning at startup.
 A comment or review carrying a marker from any other author is treated as a foreign action.
 
@@ -162,7 +162,7 @@ arrive as separate messages with sound and are not folded into the card.
 
 The card shows: the epic status; the time of the last successful GitHub poll (a sign the bot is
 alive; refreshed in the text at most once per 5 minutes); one line per task (plan + `added`) with its
-stage (waiting for `after`, `hold`, openronin working, waiting for an answer, draft / CI, review,
+stage (waiting for `after`, `hold`, coder working, waiting for an answer, draft / CI, review,
 changes after review, approved, merged, `blocked`); the last entry of the "Timeline" section of the
 journal `<EPICS_DIR>/<slug>.journal.md` (up to ~300 characters; no journal, section or items — "the
 journal is still empty"); and the next timer tick time (for `running`). Stages are computed from the
@@ -214,7 +214,7 @@ runs in `review`. They are queued by `QueueScheduler::enqueueEpicRun($slug, $run
 
 **Input** is the prompt: `slug`, plan path, journal path, absolute runbook path, outbox path, run
 kind and the **epic marker** `<!-- epic:<slug> -->`, which goes into the review body (hot review) or
-into every issue/PR comment the run publishes (tick, including the comment answering an openronin
+into every issue/PR comment the run publishes (tick, including the comment answering an coder
 clarification). The marker distinguishes epic actions from the author's manual actions — both work
 under one GitHub account.
 
@@ -262,14 +262,14 @@ than by the model's memory:
 1. **Collection** (`GhClient::coldFindings`, REST only, paginated). Before queueing a `review` run
    the bot collects everything `claude[bot]` left: `pulls/{n}/comments` (inline, with file and
    line), non-empty bodies of `pulls/{n}/reviews`, and `issues/{n}/comments`. Comments of humans and
-   openronin are excluded. Findings get ids `C1…CN`. The list together with the head the review runs
+   coder are excluded. Findings get ids `C1…CN`. The list together with the head the review runs
    on is written to `state/epics/<slug>/cold-<repo>-<n>.json`; signal handling reads this file and
    nothing is re-collected at the end.
 2. **Prompt.** The `review` run prompt contains the findings with ids and texts and requires a
    report on each; with no findings it says explicitly "no cold reviewer findings".
 3. **Signal.** `verdict` is the published verdict (`approve` | `request_changes`); `cold_findings`
    is a verdict per id: `fixed` (`where` is the place in the diff, verified against the code and not
-   against openronin's "addressed" reply), `open` (not fixed), `refuted` (refuted by the run's own verification).
+   against coder's "addressed" reply), `open` (not fixed), `refuted` (refuted by the run's own verification).
 4. **Coverage check.** The run fails when at least one id from the saved list has no verdict, when
    `verdict` is `approve` while at least one finding is `open`, or when `verdict` is missing. On full
    coverage the bot writes the task counter `coverage_head` = the head from the saved file.
@@ -374,8 +374,8 @@ needed:
 - **Deploy**: the orchestrator comes alive only after a manual restart (`bin/ctl.sh restart`).
 - **Timer tick** is a safety net, every `EPIC_TICK_MINUTES`; a stall is `EPIC_STALL_TICKS` such ticks
   in a row without progress. While a task carries `coder:in-progress`, the timer queues no tick
-  and the stall does not grow (openronin is working, nothing to judge). But if `in-progress` stays
-  without GitHub activity longer than `EPIC_TICK_MINUTES × EPIC_STALL_TICKS` (openronin crashed and
+  and the stall does not grow (coder is working, nothing to judge). But if `in-progress` stays
+  without GitHub activity longer than `EPIC_TICK_MINUTES × EPIC_STALL_TICKS` (coder crashed and
   left the label), the epic becomes `blocked`. At most one epic run is in the queue or running.
 - **Without a tick** the bot itself: puts `coder:do-it` on a task whose `after` are merged, that
   is not in `hold`, and that has no PR and no `coder:*` labels yet; marks a draft ready
@@ -388,8 +388,8 @@ needed:
   `APPROVED`, nothing came after the approval, and the head equals `coverage_head` or differs from it
   only by a master merge, the same conditions as steps 2 to 4 of the "Merge gate" below): such a PR is merged by the merge
   gate without a new review; plus either no commits or
-  comments younger than T, or the event path: the last comment of a trusted openronin executor (marker
-  `<!-- openronin:bot -->`, author in `OPENRONIN_LOGINS`; with the list empty any author is trusted) is strictly newer than every other commit,
+  comments younger than T, or the event path: the last comment of a trusted coder executor (marker
+  `<!-- coder:bot -->`, author in `CODER_LOGINS`; with the list empty any author is trusted) is strictly newer than every other commit,
   comment and review on the PR and issue (epic comments and people included), the checks are green, the PR
   is not `CONFLICTING`, the cold reviewer (if there is one) has left its summary comment on the PR after it
   left draft, and at least a minute has passed since the last activity.
@@ -409,7 +409,7 @@ needed:
 |-------------------------------|---------|---------|
 | `EPIC_TICK_MINUTES`           | 30      | timer tick interval |
 | `EPIC_STALL_TICKS`            | 6       | stall, K timer ticks in a row |
-| `EPIC_QUIET_MINUTES`          | 10      | PR "quiet" time, T; the safety net for the event path (openronin's last word) |
+| `EPIC_QUIET_MINUTES`          | 10      | PR "quiet" time, T; the safety net for the event path (coder's last word) |
 | `EPIC_ANSWER_TIMEOUT_MINUTES` | 120     | `awaiting-answer` since the last marker comment |
 | `EPIC_MASTER_RED_HOURS`       | 6       | hours a confirmed red `master` is tolerated before `blocked` |
 
@@ -427,7 +427,7 @@ first unmet one the bot waits):
 
 1. The PR is open and not a draft.
    Right after: the task's issue has neither `coder:awaiting-answer` nor `coder:in-progress`
-   (the issue labels the bot already reads; PR labels are not requested). An openronin question
+   (the issue labels the bot already reads; PR labels are not requested). A coder question
    starts with its marker and is not seen by the "comments after the approval" check, so the labels
    are what holds the merge until the answer is handled.
 2. The last epic review (a review with the epic marker in the body) is `APPROVED`. Reviews without

@@ -17,7 +17,7 @@ final class ReviewMarkerTest extends TestCase
     {
         $marker = ReviewMarker::produce('run-1', self::SHA);
 
-        self::assertSame('<!-- openronin:review run=run-1 sha='.self::SHA.' -->', $marker);
+        self::assertSame('<!-- coder:review run=run-1 sha='.self::SHA.' -->', $marker);
         self::assertSame(['run' => 'run-1', 'sha' => self::SHA], ReviewMarker::parse("Some body\n{$marker}\n"));
     }
 
@@ -47,7 +47,7 @@ final class ReviewMarkerTest extends TestCase
     {
         self::assertNull(ReviewMarker::parse('no marker'));
         self::assertNull(ReviewMarker::parse(ReviewMarker::produce('a', self::SHA).' '.ReviewMarker::produce('b', self::SHA)));
-        self::assertNull(ReviewMarker::parse('<!-- openronin:review run=x sha=not-a-sha -->'));
+        self::assertNull(ReviewMarker::parse('<!-- coder:review run=x sha=not-a-sha -->'));
     }
 
     public function testMarkerOnlyIsNotEnoughWithoutMatchingRunAndSha(): void

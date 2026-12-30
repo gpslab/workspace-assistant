@@ -20,7 +20,7 @@ final class GhClient implements Forge, IntakeApi
     private const string COLD_REVIEWER = 'claude[bot]';
     /** The cold reviewer's login in GraphQL (`__typename: Bot`); REST reports {@see COLD_REVIEWER}. */
     private const string COLD_REVIEWER_GRAPHQL = 'claude';
-    private const string EXECUTOR_MARKER = '<!-- openronin:bot -->';
+    private const string EXECUTOR_MARKER = '<!-- coder:bot -->';
     private const int PAGE_SIZE = 100;
     private const int MAX_PAGES = 20;
 
@@ -77,8 +77,8 @@ final class GhClient implements Forge, IntakeApi
         private readonly int $timeout = 15,
         private readonly ?\Closure $runner = null,
         private readonly ?\Closure $clock = null,
-        /** @var list<string> logins trusted to carry the openronin marker; empty — any author */
-        private readonly array $openroninLogins = [],
+        /** @var list<string> logins trusted to carry the coder marker; empty — any author */
+        private readonly array $coderLogins = [],
     ) {
     }
 
@@ -323,8 +323,8 @@ final class GhClient implements Forge, IntakeApi
         $reviewAt = $last === null ? null : self::ts($last['submittedAt'] ?? null);
         $changedAfter = false;
         if ($reviewAt !== null) {
-            // Epic comments (marker from the gh account), bot comments (cold reviewer, CI) and openronin
-            // service replies (body starts with its marker, author in OPENRONIN_LOGINS) do not require a re-review.
+            // Epic comments (marker from the gh account), bot comments (cold reviewer, CI) and coder
+            // service replies (body starts with its marker, author in CODER_LOGINS) do not require a re-review.
             foreach ([...($issue['comments']['nodes'] ?? []), ...($pr['comments']['nodes'] ?? [])] as $comment) {
                 $body = (string) ($comment['body'] ?? '');
                 if (!$this->isEpicMarked($comment, $marker) && !($this->isTrustedExecutor($comment) && str_starts_with(ltrim($body), self::EXECUTOR_MARKER)) && ($comment['author']['__typename'] ?? '') !== 'Bot') {
@@ -453,16 +453,16 @@ final class GhClient implements Forge, IntakeApi
     }
 
     /**
-     * The openronin marker counts only from `OPENRONIN_LOGINS`; without the list any author is accepted.
+     * The coder marker counts only from `CODER_LOGINS`; without the list any author is accepted.
      *
      * @param array<string, mixed> $node
      */
     private function isTrustedExecutor(array $node): bool
     {
-        if ($this->openroninLogins === []) {
+        if ($this->coderLogins === []) {
             return true;
         }
-        foreach ($this->openroninLogins as $login) {
+        foreach ($this->coderLogins as $login) {
             if (self::sameLogin($node, $login)) {
                 return true;
             }

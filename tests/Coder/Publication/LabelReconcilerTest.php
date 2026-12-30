@@ -41,7 +41,7 @@ final class LabelReconcilerTest extends PublicationTestCase
         self::assertCount(1, $comments, 'The drop reason is posted exactly once through the coder identity.');
         self::assertSame('coder', $comments[0]['user']['login'], 'The comment is posted by the coder identity.');
         $body = (string) $comments[0]['body'];
-        self::assertStringContainsString('<!-- openronin:do-it-reconcile:'.$id.' -->', $body, 'The comment carries the deterministic per-job marker.');
+        self::assertStringContainsString('<!-- coder:do-it-reconcile:'.$id.' -->', $body, 'The comment carries the deterministic per-job marker.');
         self::assertStringContainsString(PublicationController::BOT_MARKER, $body, 'The comment carries the coder compatibility marker.');
     }
 
@@ -126,7 +126,9 @@ final class LabelReconcilerTest extends PublicationTestCase
         // A prior pass already posted the comment but crashed before removing the label.
         $this->transport->comments['acme/repo#7'] = [[
             'id' => 1,
-            'body' => PublicationController::BOT_MARKER."\n<!-- openronin:do-it-reconcile:{$id} -->\nThe `coder:do-it` task failed: crash",
+            'body' => PublicationController::BOT_MARKER."
+<!-- coder:do-it-reconcile:{$id} -->
+The `coder:do-it` task failed: crash",
             'user' => ['login' => 'coder'],
         ]];
 
@@ -142,7 +144,7 @@ final class LabelReconcilerTest extends PublicationTestCase
         $id = $this->terminalJob(Store::FAILED, '9001', [['name' => PublicationController::DO_IT]], [self::labeledEvent(9001)]);
         // An attacker pre-posts the predictable marker; it must not suppress the coder's real comment.
         $this->transport->comments['acme/repo#7'] = [[
-            'id' => 999, 'body' => "forged\n<!-- openronin:do-it-reconcile:{$id} -->", 'user' => ['login' => 'attacker'],
+            'id' => 999, 'body' => "forged\n<!-- coder:do-it-reconcile:{$id} -->", 'user' => ['login' => 'attacker'],
         ]];
 
         $this->reconciler()->reconcile($this->readJob($id));

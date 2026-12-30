@@ -31,7 +31,7 @@ final class Installer
         'KIMI_EXTRA_ARGS',
         'BOT_LOCALE',
         'TIMEZONE',
-        'OPENRONIN_LOGINS',
+        'CODER_LOGINS',
         'CLAUDE_EXTRA_ARGS',
     ];
 
@@ -39,6 +39,7 @@ final class Installer
     private const LEGACY_KEYS = [
         'GITHUB_OWNERS' => 'FORGE_OWNERS',
         'GITHUB_REPO' => 'FORGE_REPO',
+        'OPENRONIN_LOGINS' => 'CODER_LOGINS',
     ];
 
     private const REQUIRED_EXTENSIONS = ['curl', 'pdo_sqlite', 'pcntl', 'posix'];

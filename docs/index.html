@@ -94,7 +94,7 @@
       <li><strong>Architect</strong><span>Claude in the <code>pm</code> mode designs the change, runs it
         through cold critique, verification, editing and a scope check, and opens the issues.</span></li>
       <li><strong>Author</strong><span>re-reads the tasks and sends <code>/epic start</code>.</span></li>
-      <li><strong>Implementer</strong><span><a href="https://github.com/openronin/openronin">openronin</a>
+      <li><strong>Implementer</strong><span><a href="https://github.com/gpslab/workspace-assistant/blob/master/.claude-docs/coder.md">coder</a>
         writes the code and opens pull requests; independent tasks run in parallel.</span></li>
       <li><strong>Review</strong><span>an optional cold CI review, then a hot review against the intent of
         the task and the epic plan.</span></li>
@@ -103,7 +103,7 @@
       <li><strong>Final check</strong><span>verifies the whole epic and writes the report for the
         author.</span></li>
     </ol>
-    <p class="note">Epics rely on openronin as the external executor. Regular chat with the bot does not
+    <p class="note">Epics rely on the built-in coder. Regular chat with the bot does not
       need it.</p>
     <div class="gallery">
       <figure class="phone">
@@ -113,8 +113,8 @@
       </figure>
       <figure class="phone">
         <img src="assets/screenshot-review.jpg" width="800" height="1843" loading="lazy"
-             alt="A pull request timeline on GitHub: the cold CI reviewer leaves a recommendation, openronin answers it and pushes a fix, then the hot review with the epic's context requests changes">
-        <figcaption>Cold review recommendation → openronin's fix → hot review with the epic's context.</figcaption>
+             alt="A pull request timeline on GitHub: the cold CI reviewer leaves a recommendation, the coder answers it and pushes a fix, then the hot review with the epic's context requests changes">
+        <figcaption>Cold review recommendation → the coder's fix → hot review with the epic's context.</figcaption>
       </figure>
     </div>
   </section>

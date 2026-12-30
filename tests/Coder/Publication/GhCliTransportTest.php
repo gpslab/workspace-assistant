@@ -133,7 +133,7 @@ final class GhCliTransportTest extends TestCase
             for ($id = 1; $id <= 100; ++$id) {
                 $older[] = ['id' => $id, 'body' => 'Older comment '.$id];
             }
-            $pages = [$older, [['id' => 101, 'body' => '<!-- openronin:response:marker -->']]];
+            $pages = [$older, [['id' => 101, 'body' => '<!-- coder:response:marker -->']]];
             $paginated = in_array('--paginate', $argv, true) && in_array('--slurp', $argv, true);
             echo json_encode($paginated ? $pages : $older, JSON_THROW_ON_ERROR);
             PHP;
@@ -149,7 +149,7 @@ final class GhCliTransportTest extends TestCase
         $comments = $this->transport()->call('comments', 'acme/right', ['number' => 7], $environment, 30);
 
         self::assertCount(101, $comments);
-        self::assertSame('<!-- openronin:response:marker -->', $comments[100]['body']);
+        self::assertSame('<!-- coder:response:marker -->', $comments[100]['body']);
         $arguments = (string) file_get_contents($this->root.'/gh-arguments');
         self::assertStringContainsString("--paginate\n--slurp\n", $arguments);
         self::assertStringContainsString('comments?per_page=100', $arguments);

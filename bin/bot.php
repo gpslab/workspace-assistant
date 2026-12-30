@@ -27,7 +27,7 @@ try {
     $tg = new TelegramClient($config->botToken, $locale);
     $git = new GitManager($config->repoPath, $config->gitTimeout, $locale, $config->forge, $config->forgeHost, $config->secretScanExclude);
     $sessionFiles = new SessionFiles();
-    $github = $config->epicsAvailable() ? new GhClient($config->forgeOwners, openroninLogins: $config->openroninLogins) : null;
+    $github = $config->epicsAvailable() ? new GhClient($config->forgeOwners, coderLogins: $config->coderLogins) : null;
     $coderStateDir = Config::resolvePath((string) $env->get('CODER_STATE_DIR', dirname($config->stateDir).'/coder-state'), dirname(__DIR__));
     $coderIntake = null;
     if ($github !== null && $config->coderIntake->routing->coderRepositories() !== []) {

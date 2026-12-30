@@ -12,7 +12,7 @@ use GpsLab\WorkspaceAssistant\ForgeOwners;
  * All fields are optional; a missing field means "no change":
  *  - added   — [{"task": "repo#N", "after": ["repo#M"]}], extra tasks and tails;
  *  - hold    — ["repo#N"], the FULL current list of tasks that must not be handed to
- *              openronin (an empty list clears all holds);
+ *              the coder (an empty list clears all holds);
  *  - message — text to the author (a question or a fork);
  *  - blocked — the reason, if the whole epic is stuck;
  *  - done    — true: the final check is passed, the report is in the outbox;

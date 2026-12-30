@@ -73,10 +73,9 @@ GitHub gotchas, relevant only to the optional hardening above:
 
 `Coder\IntakeController`, composed into `Bot`, is the only standalone polling component. With the
 default empty `REPOSITORY_EXECUTORS` map it is not wired, performs no request and starts no worker.
-The map assigns each listed repository exactly one executor, `openronin` or `coder`; only the
+The map assigns each listed repository exactly one executor, `coder`; the
 `coder` entries form the intake allowlist. Duplicate assignments and unknown executors fail
-configuration validation. This map drives Workspace Assistant guards only: it does not reconfigure
-or drain the external Openronin service.
+configuration validation. This map drives Workspace Assistant guards only.
 
 A scheduled `poll()` examines only open issues in coder-routed repositories through read-only issue,
 issue-event and GraphQL content-metadata APIs. An issue is admitted only when its current
@@ -119,9 +118,11 @@ a restart crash loop. The guard rejects new epic plans containing a coder-routed
 `in-progress`, `awaiting-answer`, `awaiting-action`). When deploying this change, rename those labels
 on GitHub and re-attach them to every open issue and pull request — including active coder jobs still
 `running`/`queued` in `coder-state` — in the same window as the bot restart: otherwise intake queries
-`labels=coder%3Ado-it` and silently drops every in-flight `openronin:do-it` issue. The `openronin:*`
-HTML comment markers (`<!-- openronin:bot -->`, `<!-- openronin:review -->`, …) are markers, not
-labels, and do not change.
+`labels=coder%3Ado-it` and silently drops every in-flight `openronin:do-it` issue. Upgrading from a version
+that used the `openronin:*` names: comments and reviews posted with the old `openronin:*` markers are no
+longer recognized (let in-flight jobs finish first); `REPOSITORY_EXECUTORS` accepts only `coder`, so
+replace any `:Openronin` entry before restarting or startup fails; `OPENRONIN_LOGINS` is read as a
+deprecated alias of `CODER_LOGINS`.
 
 ## Migrations and identities
 
@@ -270,7 +271,7 @@ and coder comments always select the coder. Reviewer actions always select the r
 branch deletion use an explicit HTTPS URL built from the validated repository, never the worktree
 `origin`. The coder's git credential is scoped to that exact URL and stored credential helpers are
 disabled. Branch deletion uses `git push --force-with-lease` with the expected remote head. Coder
-comments begin with the compatibility marker `<!-- openronin:bot -->`.
+comments begin with the compatibility marker `<!-- coder:bot -->`.
 
 Each `NamedGithubClient` has its own expected login, credential provider and `selfLogin` cache.
 `GhCliTransport` supplies `GH_TOKEN` and `GH_CONFIG_DIR` only in the child-process environment; no
@@ -637,13 +638,13 @@ act as the trusted intake author. A machine finding is accepted from either of t
 reviewer `claude[bot]` (`ReviewTrust::COLD_REVIEWER`, the single public source of truth, posted by the
 `claude-review.yml` `anthropics/claude-code-action` workflow) or the reviewer service user. A manual
 Assistant review is accepted only when published by the reviewer service user with the authenticated
-marker `Coder\Review\ReviewMarker` (`<!-- openronin:review run=<run-id> sha=<sha> -->`), validated
+marker `Coder\Review\ReviewMarker` (`<!-- coder:review run=<run-id> sha=<sha> -->`), validated
 against the actual reviewer login and bound to the actual review run id and reviewed SHA; a copied or
 marker-only body is rejected. This marker binding is checked only when the intake passes the review body
 (the manual-review path in `ReviewController::collect()`); a `Finding` records no which-intake-path
 provenance, so a finding collected without the review body carries no marker proof and is trusted on its
 author alone. A coder comment is accepted only from the repository-assigned coder login
-and must carry the compatibility `openronin:bot` marker; a login merely listed in `OPENRONIN_LOGINS` is
+and must carry the compatibility `coder:bot` marker; a login merely listed in `CODER_LOGINS` is
 not sufficient for standalone routing, and reviewer/coder identities cannot substitute for each other.
 Trusted humans, if enabled, are explicitly allowlisted (`CODER_REVIEW_TRUSTED_HUMANS`, empty by
 default); arbitrary comments remain untrusted.
@@ -726,7 +727,7 @@ pass over `Store::jobs(FAILED)`/`jobs(CANCELLED)` (never `done`) that removes th
 latest `labeled` event still equals the job's `label_event_id` and the read labels still contain it,
 then records a durable once-per-job marker (`coder_jobs.do_it_label_resolved_at`, migration v11). Before
 removing the label or marking the job resolved it posts one masked, idempotent comment through the coder
-identity (`<!-- openronin:do-it-reconcile:<jobId> -->`, deduplicated by marker and coder author, never a
+identity (`<!-- coder:do-it-reconcile:<jobId> -->`, deduplicated by marker and coder author, never a
 message hash) stating `last_error` for a failed job or `diagnostics.cancellation.reason` (falling back to
 the process cleanup `reconciliation_error`) for a cancelled job, so the author can still see why the task
 was dropped. The reason is masked, capped to a byte budget below GitHub's body limit with a truncation

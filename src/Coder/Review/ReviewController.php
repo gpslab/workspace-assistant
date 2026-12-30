@@ -58,7 +58,7 @@ final readonly class ReviewController
      * The immutable ids are kept, so a later response still references the same finding.
      *
      * A manual Assistant review additionally proves its authenticated marker: `$reviewBody` carries
-     * `<!-- openronin:review run=… sha=… -->`, validated against `$runId` and the reviewed SHA (the
+     * `<!-- coder:review run=… sha=… -->`, validated against `$runId` and the reviewed SHA (the
      * collected head). Machine findings from the cold reviewer or the reviewer service user carry no
      * marker and pass `$reviewBody` as null.
      *

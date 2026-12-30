@@ -34,9 +34,9 @@ final class SubRepoSync
      * the upstream.
      *
      * If a clone's branch is deleted on the remote (a common case: the clone stayed
-     * on an openronin branch, the PR is merged and the branch deleted) — and it is
+     * on a coder branch, the PR is merged and the branch deleted) — and it is
      * fully merged into the default branch (all its commits are already there →
-     * openronin is finished, nothing to lose), the clone is automatically switched
+     * the coder is finished, nothing to lose), the clone is automatically switched
      * to the default branch and "from which to which" is reported. If the branch is
      * NOT merged (an abandoned/unpushed PR, local WIP) — it is left alone and a
      * note is issued for manual review: silently moving away from unmerged work is
