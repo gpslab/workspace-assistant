@@ -2140,8 +2140,8 @@ final class Store
     }
 
     /**
-     * True while the issue has an active `source=epic` job. Intake uses this to stay out of an issue
-     * the epic orchestrator already owns through its own job — a source invariant, not an author gate.
+     * True while the issue has an active `source=epic` job. The epic orchestrator uses this to keep a
+     * failed label write (or a later label removal) from enqueueing a second epic job for the issue.
      */
     public function hasActiveEpicJob(string $repository, int $issueNumber): bool
     {

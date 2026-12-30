@@ -249,6 +249,9 @@ final class Orchestrator
             $this->external[$slug] = $snap['external'];
         }
         $acted = $this->act($slug, $states, $now, $busy);
+        if ($acted === 'routing') {
+            return $states;
+        }
         if ($acted === 'review') {
             $busy = true;
         }
@@ -343,7 +346,8 @@ final class Orchestrator
      *
      * @param array<string, TaskState> $states mutated: reflects our actions
      *
-     * @return string|null 'review' — hot review enqueued, 'other' — another action, null — nothing
+     * @return string|null 'review' — hot review enqueued, 'routing' — a coder-routed task was stopped,
+     *                     'other' — another action, null — nothing
      */
     private function act(string $slug, array &$states, int $now, bool $busy): ?string
     {
@@ -359,10 +363,18 @@ final class Orchestrator
                 && $this->afterMerged($task['after'], $states)) {
                 $repository = $this->owners->slug($task['task']);
                 $coderRouted = $this->coderRouting?->isCoderRouted($repository) ?? false;
-                if ($coderRouted && $this->multiRepoReady && $this->coderStore !== null) {
+                if ($coderRouted) {
+                    if (!$this->multiRepoReady || $this->coderStore === null) {
+                        // The epic dispatch is off: keep the loud stop instead of labelling an issue
+                        // into duplicate ownership (intake would otherwise admit it as standalone work).
+                        $reason = "Stopped {$task['task']}: {$repository} is routed to the standalone coder but the epic dispatch is off (CODER_MULTI_REPO_READY); refusing to apply ".self::LABEL_DO_IT.'.';
+                        $this->db->epicSetTaskStatus($slug, $task['task'], 'blocked');
+                        ($this->block)($slug, $reason);
+
+                        return 'routing';
+                    }
                     // The epic job must be durable before the labels: when intake next polls the
-                    // labelled issue, hasActiveEpicJob() already returns true and no duplicate
-                    // standalone job is enqueued.
+                    // labelled issue, it already sees an epic job and enqueues no duplicate standalone job.
                     $this->enqueueEpicJob($slug, $task['task'], $repository, $now);
                 }
                 $this->github->addLabel($task['task'], self::LABEL_DO_IT);
@@ -403,13 +415,17 @@ final class Orchestrator
     }
 
     /**
-     * Enqueue the durable `source=epic` coder job for a ready task in a coder-routed repository. The
-     * branch and diagnostics carry the issue number, the epic slug and the task reference; execution
-     * semantics for epic jobs arrive in later tasks.
+     * Enqueue the durable `source=epic` coder job for a ready task in a coder-routed repository, once.
+     * The branch and diagnostics carry the issue number, the epic slug and the task reference; execution
+     * semantics for epic jobs arrive in later tasks. The active-job check keeps a failed label write
+     * (or a later label removal) from enqueueing a second job for the same issue.
      */
     private function enqueueEpicJob(string $slug, string $task, string $repository, int $now): void
     {
         $number = $this->owners->parse($task)[2];
+        if ($number === null || $this->coderStore?->hasActiveEpicJob($repository, $number) === true) {
+            return;
+        }
         $this->coderStore?->enqueue(
             repository: $repository,
             branch: "coder/issue-{$number}",

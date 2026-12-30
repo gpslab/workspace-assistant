@@ -461,12 +461,14 @@ migration for stable polling cursors; no manual SQL is needed. Intake transactio
 active job per repository and issue.
 
 Each repository can have only one executor assignment, and the map is the standalone-intake allowlist
-only: it is not used to route epics. A coder-routed repository no longer blocks an epic. When a task
-in a coder-routed repository becomes ready and `CODER_MULTI_REPO_READY` is on, the epic orchestrator
-enqueues a durable `source=epic` coder job (branch `coder/issue-{N}`) before it applies `coder:do-it`
-and `coder:in-progress` itself; while the flag is off (the default) no epic job is enqueued. Intake
-skips an issue that already has an active `source=epic` job, so the orchestrator's own labels never
-admit a duplicate standalone job. The map does not disable or drain an external Openronin service.
+only: it is not used to route epics. When a task in a coder-routed repository becomes ready and
+`CODER_MULTI_REPO_READY` is on, the epic orchestrator enqueues a durable `source=epic` coder job
+(branch `coder/issue-{N}`) before it applies `coder:do-it` and `coder:in-progress` itself; while the
+flag is off (the default) it blocks the task with a clear reason and applies no labels, so a partial
+deploy neither spawns jobs the single-repository worker cannot yet run nor labels an issue into
+duplicate ownership. Intake skips any issue whose latest job is `source=epic` — even after that job has
+ended — so the orchestrator's own labels never admit (or retry) the issue as standalone work. The map
+does not disable or drain an external Openronin service.
 
 **Migration.** The four `openronin:*` machine labels were renamed to `coder:*` (`do-it`,
 `in-progress`, `awaiting-answer`, `awaiting-action`). When deploying this change, rename those labels

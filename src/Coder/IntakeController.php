@@ -168,11 +168,12 @@ final class IntakeController
             return;
         }
         $number = (int) $number;
-        // The epic orchestrator owns this issue through its own `source=epic` job: intake must never
-        // enqueue a duplicate standalone job for it, even when the orchestrator's `coder:do-it` label
-        // event is trusted (the bot applies labels under the identity that coincides with
-        // CODER_INTAKE_AUTHOR). This is a source invariant, not an author gate.
-        if ($this->store->hasActiveEpicJob($repository, $number)) {
+        $previous = $this->store->latestIssueJob($repository, $number);
+        if ($previous !== null && ($previous['source'] ?? null) === Store::SOURCE_EPIC) {
+            // The issue is owned by an epic through its own `source=epic` job. Intake must never admit
+            // it — or turn a terminal epic job into a standalone retry — even after that job has ended:
+            // the orchestrator applies `coder:do-it` under the identity that coincides with
+            // CODER_INTAKE_AUTHOR. This is a source invariant, not an author gate.
             return;
         }
         $events = $this->github->issueEvents($repository, $number, $this->requestTimeout($deadline));
@@ -201,7 +202,6 @@ final class IntakeController
             'label_event_id' => (string) $eventId,
             'approved_by' => $this->config->trustedAuthor,
         ];
-        $previous = $this->store->latestIssueJob($repository, $number);
         $created = false;
         if ($previous !== null && in_array($previous['state'], [Store::CANCELLED, Store::FAILED, Store::DONE], true)) {
             // A fresh trusted label event is an explicit author retry, never revival of processed keys.

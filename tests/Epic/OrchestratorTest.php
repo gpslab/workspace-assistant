@@ -164,8 +164,14 @@ final class FakeGitHub implements Forge
         $this->reran[] = $repo.' '.$id;
     }
 
+    /** @var \Closure(string, string): void|null invoked before an added label is recorded; a throw simulates a failed write */
+    public ?\Closure $onAddLabel = null;
+
     public function addLabel(string $task, string $label): void
     {
+        if ($this->onAddLabel !== null) {
+            ($this->onAddLabel)($task, $label);
+        }
         $this->labelled[] = $task.' '.$label;
         $s = $this->states[$task] ?? new TaskState($task);
         $this->states[$task] = $s->withLabel($label);
@@ -729,6 +735,12 @@ final class OrchestratorTest extends TestCase
     {
         $this->gh->states['a#1'] = $this->pr('a#1', 'merged');
         $store = $this->coderStore();
+        $jobsAtDoIt = null;
+        $this->gh->onAddLabel = function (string $task, string $label) use ($store, &$jobsAtDoIt): void {
+            if ($label === Orchestrator::LABEL_DO_IT) {
+                $jobsAtDoIt = count($store->jobs());
+            }
+        };
 
         $this->orchestrator(
             coderRouting: new Routing(['anime-db/b' => 'coder']),
@@ -737,6 +749,7 @@ final class OrchestratorTest extends TestCase
         )->poll();
 
         self::assertSame(['b#2 coder:do-it', 'b#2 coder:in-progress'], $this->gh->labelled);
+        self::assertSame(1, $jobsAtDoIt, 'the epic job must already be durable when coder:do-it is applied');
         $jobs = $store->jobs();
         self::assertCount(1, $jobs);
         self::assertSame('epic', $jobs[0]['source']);
@@ -747,7 +760,35 @@ final class OrchestratorTest extends TestCase
         self::assertSame('b#2', $jobs[0]['diagnostics']['task']);
     }
 
-    public function testReadyTaskInCoderRepositoryIsLabelledWithoutEpicJobWhenFlagIsOff(): void
+    public function testEpicJobIsEnqueuedOnceWhenTheFirstLabelWriteFails(): void
+    {
+        $this->gh->states['a#1'] = $this->pr('a#1', 'merged');
+        $store = $this->coderStore();
+        $throwNext = true;
+        $this->gh->onAddLabel = function (string $task, string $label) use (&$throwNext): void {
+            if ($throwNext && $label === Orchestrator::LABEL_DO_IT) {
+                $throwNext = false;
+                throw new \RuntimeException('gh label add failed');
+            }
+        };
+        $c = $this->orchestrator(
+            coderRouting: new Routing(['anime-db/b' => 'coder']),
+            coderStore: $store,
+            multiRepoReady: true,
+        );
+
+        $c->poll();
+        self::assertSame([], $this->gh->labelled);
+        $jobs = $store->jobs();
+        self::assertCount(1, $jobs, 'the epic job is durable even though the first label write failed');
+        $jobId = $jobs[0]['id'];
+
+        $c->poll();
+        self::assertSame(['b#2 coder:do-it', 'b#2 coder:in-progress'], $this->gh->labelled);
+        self::assertSame([$jobId], array_column($store->jobs(), 'id'), 'a failed label write must not enqueue a second epic job');
+    }
+
+    public function testReadyTaskInCoderRepositoryIsBlockedWithoutLabelsWhenDispatchIsOff(): void
     {
         $this->gh->states['a#1'] = $this->pr('a#1', 'merged');
         $store = $this->coderStore();
@@ -758,8 +799,12 @@ final class OrchestratorTest extends TestCase
             multiRepoReady: false,
         )->poll();
 
-        self::assertSame(['b#2 coder:do-it', 'b#2 coder:in-progress'], $this->gh->labelled);
+        self::assertSame([], $this->gh->labelled);
         self::assertSame([], $store->jobs());
+        self::assertSame('blocked', $this->db->epicGet('epic')['status'] ?? null);
+        self::assertSame('blocked', $this->db->epicTasks('epic')[1]['status'] ?? null);
+        self::assertStringContainsString('routed to the standalone coder', $this->blockedReason());
+        self::assertStringContainsString('CODER_MULTI_REPO_READY', $this->blockedReason());
     }
 
     public function testDoItNotWhenAfterNotMerged(): void

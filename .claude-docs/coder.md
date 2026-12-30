@@ -109,16 +109,18 @@ issues. `Coder\Worker` only consumes leased jobs and never polls GitHub.
 cursor retained and isolated; a slow or full event page fails closed. Intake adds no GitHub write and
 no production worker start.
 
-A coder-routed repository no longer blocks an epic. When a task in a coder-routed repository becomes
-ready and `CODER_MULTI_REPO_READY` is on, `Epic\Orchestrator` first enqueues a durable `source=epic`
-`coder_jobs` row (branch `coder/issue-{N}`, diagnostics carrying the epic slug and task) and only then
-applies `coder:do-it` and `coder:in-progress` itself. The enqueue order is load-bearing: by the time
-intake polls the labelled issue, `Store::hasActiveEpicJob()` already returns true, so intake does not
-enqueue a duplicate `standalone` job. That check is a source invariant, not an author gate — the
-orchestrator applies the labels under the bot's own `gh` identity, which coincides with
-`CODER_INTAKE_AUTHOR`, so intake would otherwise admit the issue as standalone work. While
-`CODER_MULTI_REPO_READY` is off (the default) the orchestrator enqueues no epic job, so a partial
-deploy does not spawn jobs the single-repository worker cannot yet run.
+When a task in a coder-routed repository becomes ready and `CODER_MULTI_REPO_READY` is on,
+`Epic\Orchestrator` first enqueues a durable `source=epic` `coder_jobs` row (branch
+`coder/issue-{N}`, diagnostics carrying the epic slug and task) and only then applies `coder:do-it` and
+`coder:in-progress` itself. The enqueue is idempotent on the active epic job, and the order is
+load-bearing: by the time intake polls the labelled issue, the epic job already exists, so intake
+enqueues no duplicate `standalone` job. Intake skips any issue whose latest job is `source=epic` — a
+source invariant, not an author gate — because the orchestrator applies the labels under the bot's own
+`gh` identity, which coincides with `CODER_INTAKE_AUTHOR`; the exclusion holds even after the epic job
+has ended, so a terminal epic job is never turned into a standalone retry. While
+`CODER_MULTI_REPO_READY` is off (the default), the orchestrator keeps the loud stop: it blocks the
+task with a clear reason and applies no labels, so a partial deploy neither spawns jobs the
+single-repository worker cannot yet run nor labels an issue into duplicate ownership.
 
 **Label migration.** The four `openronin:*` machine labels were renamed to `coder:*` (`do-it`,
 `in-progress`, `awaiting-answer`, `awaiting-action`). When deploying this change, rename those labels
