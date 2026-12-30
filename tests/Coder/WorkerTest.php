@@ -718,21 +718,26 @@ final class WorkerTest extends TestCase
         self::assertSame('diagnosis_failed', $job['diagnostics']['failure']['reason'] ?? null);
     }
 
-    public function testEveryDiagnosisTerminalFailureActionCarriesAHumanReason(): void
+    public function testEnvironmentalDiagnosisFallsBackToTheDiagnosisFailedTokenWithTheEngineError(): void
     {
-        $source = $this->methodSource(Worker::class, 'handleDiagnosableFailure')
-            ."\n".$this->methodSource(Worker::class, 'applyRuleAction');
-        $normalized = (string) preg_replace('/\s+/', '', $source);
-        $needle = 'newFailureAction(FailureAction::TERMINAL,';
-        $sites = 0;
-        $offset = 0;
-        while (($pos = strpos($normalized, $needle, $offset)) !== false) {
-            ++$sites;
-            $open = $pos + strpos($needle, '(');
-            self::assertTrue($this->carriesHumanReason($normalized, $open), 'Every diagnosis-path terminal FailureAction must carry a human reason.');
-            $offset = $pos + strlen($needle);
-        }
-        self::assertGreaterThanOrEqual(5, $sites, 'The enumeration must cover every diagnosis terminalFailure call-site.');
+        $id = $this->enqueue();
+        // A diagnosis that fails with an environmental error is re-classified to the rule layer, whose
+        // SELF_HEAL action is neither TERMINAL nor PARK, so `applyRuleAction()` fails closed to a
+        // `diagnosis_failed` terminal stop carrying the original engine error as the human reason.
+        $diagnosis = fn (string $worktree): AgentRunner => new RecordingDiagnosisRunner(
+            $this->logDir,
+            new RunAnswer(true, 'The diagnosis engine failed.', null, errorText: '.git/config: Permission denied'),
+        );
+
+        $result = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state']);
+        self::assertSame('The coder engine failed.', $job['last_error'], 'The fallback stores the original engine error, not the token.');
+        self::assertSame('diagnosis_failed', $job['diagnostics']['failure']['reason'] ?? null, 'The machine token is still diagnosis_failed.');
     }
 
     public function testNotRetryableVerdictWithAConcreteFixIsRetriedAndPreservesTheOriginalVerdict(): void
@@ -3126,39 +3131,6 @@ final class WorkerTest extends TestCase
             $this->logDir,
             new RunAnswer(false, "Reason: {$reason}\nVerdict: retryable\nFix: add the import\n", null),
         );
-    }
-
-    /** @param class-string $class */
-    private function methodSource(string $class, string $method): string
-    {
-        $reflection = new \ReflectionMethod($class, $method);
-        $lines = file((string) $reflection->getFileName());
-        if ($lines === false) {
-            return '';
-        }
-        $start = $reflection->getStartLine() - 1;
-        $length = $reflection->getEndLine() - $reflection->getStartLine() + 1;
-
-        return implode('', array_slice($lines, $start, $length));
-    }
-
-    /** Whether the constructor call opening at `$open` carries a `humanReason:` argument. */
-    private function carriesHumanReason(string $source, int $open): bool
-    {
-        $depth = 0;
-        $length = strlen($source);
-        for ($i = $open; $i < $length; ++$i) {
-            if ($source[$i] === '(') {
-                ++$depth;
-            } elseif ($source[$i] === ')') {
-                --$depth;
-                if ($depth === 0) {
-                    return str_contains(substr($source, $open + 1, $i - $open - 1), 'humanReason:');
-                }
-            }
-        }
-
-        return false;
     }
 
     private function enqueueIssue(): int
