@@ -460,11 +460,13 @@ above). On that restart the store automatically applies the pending `CODER_STATE
 migration for stable polling cursors; no manual SQL is needed. Intake transactions enforce one
 active job per repository and issue.
 
-Each repository can have only one executor assignment. Routing a repository to `coder` is rejected
-at startup while an epic containing it is `running`; pause or complete that epic first. A blocked
-epic does not prevent startup, but resuming it with coder-routed tasks is refused. New epic plans for
-a coder-routed repository are rejected, and an existing epic stops loudly rather than applying
-`coder:do-it` there. The map does not disable or drain an external Openronin service.
+Each repository can have only one executor assignment, and the map is the standalone-intake allowlist
+only: it is not used to route epics. A coder-routed repository no longer blocks an epic. When a task
+in a coder-routed repository becomes ready and `CODER_MULTI_REPO_READY` is on, the epic orchestrator
+enqueues a durable `source=epic` coder job (branch `coder/issue-{N}`) before it applies `coder:do-it`
+and `coder:in-progress` itself; while the flag is off (the default) no epic job is enqueued. Intake
+skips an issue that already has an active `source=epic` job, so the orchestrator's own labels never
+admit a duplicate standalone job. The map does not disable or drain an external Openronin service.
 
 **Migration.** The four `openronin:*` machine labels were renamed to `coder:*` (`do-it`,
 `in-progress`, `awaiting-answer`, `awaiting-action`). When deploying this change, rename those labels

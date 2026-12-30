@@ -14,7 +14,6 @@ use GpsLab\WorkspaceAssistant\Callback\ModelHandler;
 use GpsLab\WorkspaceAssistant\Coder\ControllerDriver;
 use GpsLab\WorkspaceAssistant\Coder\IntakeApi;
 use GpsLab\WorkspaceAssistant\Coder\IntakeController;
-use GpsLab\WorkspaceAssistant\Coder\RoutingGuard;
 use GpsLab\WorkspaceAssistant\Coder\Store as CoderStore;
 use GpsLab\WorkspaceAssistant\Command\CancelCommand;
 use GpsLab\WorkspaceAssistant\Command\CoderStatusCommand;
@@ -125,8 +124,6 @@ final class Bot implements LoopControl
         ?ControllerDriver $coderController = null,
         private readonly string $coderStateDir = '',
     ) {
-        $routingGuard = new RoutingGuard($config->coderIntake->routing, $db, $config->forgeOwners);
-        $routingGuard->assertRoutingAllowed();
         $this->locale = $locale ?? Locale::fromConfig($config);
         $this->locales = new Locales($this->locale, $db);
         $this->subRepoSync = new SubRepoSync($config, $this->locale);
@@ -141,7 +138,7 @@ final class Bot implements LoopControl
         $this->kimiGate = $kimiGate ?? new KimiGateGuard($config, $this->locale);
         $this->albumBuffer = new AlbumBuffer();
         $this->epicCard = new Card($db, $tg, $config->repoPath, $config->epicsDir, $config->epicTickMinutes * 60, $this->locale);
-        $this->epicChat = new ChatSurface($db, $tg, $config, $git, $this->epicCard, $this->locale, $this->kimiGate, $routingGuard);
+        $this->epicChat = new ChatSurface($db, $tg, $config, $git, $this->epicCard, $this->locale, $this->kimiGate);
         $this->queueTexts = new QueueTexts($this->locale);
         // Memory of the instance: off unless MEMORY_3LAYER_BIN is set, and off on Claude Code whatever the
         // setting says, because that engine reads the user scope itself (Config::memoryBin()) — OpenCode
@@ -189,7 +186,11 @@ final class Bot implements LoopControl
             masterRedHours: $config->epicMasterRedHours,
             owners: $config->forgeOwners,
             locale: $this->locale,
-            routingGuard: $routingGuard,
+            coderRouting: $config->coderIntake->routing,
+            coderStore: $this->coderStateDir !== '' && $config->coderIntake->routing->coderRepositories() !== []
+                ? new CoderStore($this->coderStateDir)
+                : null,
+            multiRepoReady: $config->coderMultiRepoReady,
         );
         $this->runLifecycle = new RunLifecycle($config, $db, $git, $this->delivery, $this->locale, $this->epicCard, $notifier, $this->runResult, $this->dirtyTree, $this->orchestrator, $this->secretBlocker, $github);
         $this->compactFlow = new CompactFlow($config, $db, $tg, $git, $sessionFiles, $this->delivery, $this->locale, $this->dirtyTree, $this->runState, $this->jobRunner, $this->kimiGate);

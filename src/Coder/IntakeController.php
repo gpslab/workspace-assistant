@@ -168,6 +168,13 @@ final class IntakeController
             return;
         }
         $number = (int) $number;
+        // The epic orchestrator owns this issue through its own `source=epic` job: intake must never
+        // enqueue a duplicate standalone job for it, even when the orchestrator's `coder:do-it` label
+        // event is trusted (the bot applies labels under the identity that coincides with
+        // CODER_INTAKE_AUTHOR). This is a source invariant, not an author gate.
+        if ($this->store->hasActiveEpicJob($repository, $number)) {
+            return;
+        }
         $events = $this->github->issueEvents($repository, $number, $this->requestTimeout($deadline));
         // One bounded page is fail-closed: without later events the current label's provenance is unknown.
         if (count($events) >= 100) {

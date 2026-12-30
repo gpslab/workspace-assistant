@@ -75,7 +75,9 @@ GitHub gotchas, relevant only to the optional hardening above:
 default empty `REPOSITORY_EXECUTORS` map it is not wired, performs no request and starts no worker.
 The map assigns each listed repository exactly one executor, `coder`; the
 `coder` entries form the intake allowlist. Duplicate assignments and unknown executors fail
-configuration validation. This map drives Workspace Assistant guards only.
+configuration validation. This map is the standalone-intake allowlist only: it is not used to route
+epics (an epic task in a coder-routed repository is dispatched through a `source=epic` coder job,
+gated by `CODER_MULTI_REPO_READY`).
 
 A scheduled `poll()` examines only open issues in coder-routed repositories through read-only issue,
 issue-event and GraphQL content-metadata APIs. An issue is admitted only when its current
@@ -107,12 +109,16 @@ issues. `Coder\Worker` only consumes leased jobs and never polls GitHub.
 cursor retained and isolated; a slow or full event page fails closed. Intake adds no GitHub write and
 no production worker start.
 
-`Coder\RoutingGuard` rejects coder routing at startup while an epic containing the repository is
-`running`; `paused`, `blocked` and `done` epics permit startup. Resuming a paused or blocked epic
-whose plan contains a coder-routed repository is refused, so a routing block cannot put the Bot into
-a restart crash loop. The guard rejects new epic plans containing a coder-routed repository before
-`Database::epicCreate()`, and `Epic\Orchestrator` checks it again immediately before applying
-`coder:do-it`, blocking the task and epic with an explicit reason instead of labelling the issue.
+A coder-routed repository no longer blocks an epic. When a task in a coder-routed repository becomes
+ready and `CODER_MULTI_REPO_READY` is on, `Epic\Orchestrator` first enqueues a durable `source=epic`
+`coder_jobs` row (branch `coder/issue-{N}`, diagnostics carrying the epic slug and task) and only then
+applies `coder:do-it` and `coder:in-progress` itself. The enqueue order is load-bearing: by the time
+intake polls the labelled issue, `Store::hasActiveEpicJob()` already returns true, so intake does not
+enqueue a duplicate `standalone` job. That check is a source invariant, not an author gate — the
+orchestrator applies the labels under the bot's own `gh` identity, which coincides with
+`CODER_INTAKE_AUTHOR`, so intake would otherwise admit the issue as standalone work. While
+`CODER_MULTI_REPO_READY` is off (the default) the orchestrator enqueues no epic job, so a partial
+deploy does not spawn jobs the single-repository worker cannot yet run.
 
 **Label migration.** The four `openronin:*` machine labels were renamed to `coder:*` (`do-it`,
 `in-progress`, `awaiting-answer`, `awaiting-action`). When deploying this change, rename those labels

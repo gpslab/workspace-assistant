@@ -130,6 +130,8 @@ final class Config
         public readonly int $memory3LayerContextMaxBytes = self::DEFAULT_MEMORY_CONTEXT_MAX_BYTES,
         /** Explicit standalone coder routing and bounded read-only issue intake. */
         public readonly IntakeConfig $coderIntake = new IntakeConfig(),
+        /** Let the epic orchestrator enqueue `source=epic` coder jobs (`CODER_MULTI_REPO_READY`); off by default. */
+        public readonly bool $coderMultiRepoReady = false,
         /** Reviewer service-user login (`CODER_REVIEWER_GITHUB_LOGIN`); '' = no standalone reviewer credential. */
         public readonly string $reviewerGithubLogin = '',
         /** Reviewer service-user token (`CODER_REVIEWER_GITHUB_TOKEN`); '' = no standalone reviewer credential. */
@@ -238,6 +240,14 @@ final class Config
         }
         if (!in_array($autoCommit, ['0', '1'], true)) {
             throw new \RuntimeException("Invalid AUTO_COMMIT={$autoCommit} in .env: expected 1 or 0.");
+        }
+
+        $coderMultiRepoReady = trim((string) $env->get('CODER_MULTI_REPO_READY', '0'));
+        if ($coderMultiRepoReady === '') {
+            $coderMultiRepoReady = '0';
+        }
+        if (!in_array($coderMultiRepoReady, ['0', '1'], true)) {
+            throw new \RuntimeException("Invalid CODER_MULTI_REPO_READY={$coderMultiRepoReady} in .env: expected 1 or 0.");
         }
 
         $forge = trim((string) $env->get('FORGE', ''));
@@ -387,6 +397,7 @@ final class Config
             memory3LayerBin: $memory3LayerBin,
             memory3LayerContextMaxBytes: max(0, (int) $env->get('MEMORY_3LAYER_CONTEXT_MAX_BYTES', (string) self::DEFAULT_MEMORY_CONTEXT_MAX_BYTES)),
             coderIntake: IntakeConfig::fromEnv($env),
+            coderMultiRepoReady: $coderMultiRepoReady === '1',
             reviewerGithubLogin: trim((string) $env->get('CODER_REVIEWER_GITHUB_LOGIN', '')),
             reviewerGithubToken: trim((string) $env->get('CODER_REVIEWER_GITHUB_TOKEN', '')),
         );

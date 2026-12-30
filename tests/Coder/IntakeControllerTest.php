@@ -541,6 +541,22 @@ final class IntakeControllerTest extends TestCase
         self::assertSame([Store::CANCELLED, Store::QUEUED], array_column($this->store->jobs(), 'state'));
     }
 
+    public function testIntakeSkipsAnIssueThatAlreadyHasAnActiveEpicJob(): void
+    {
+        $this->api->issues['acme/one'] = [self::issue(1)];
+        $this->api->events['acme/one#1'] = [self::approval(9001)];
+        $this->store->enqueue('acme/one', 'coder/issue-1', 1, source: Store::SOURCE_EPIC);
+
+        self::assertSame(1, $this->controller(['acme/one' => 'coder'])->poll());
+
+        // The epic job is the only job: no standalone job, no processed intake key, and no event/content
+        // reads (the source check short-circuits admission before the approval provenance is examined).
+        self::assertCount(1, $this->store->jobs());
+        self::assertSame(Store::SOURCE_EPIC, $this->store->jobs()[0]['source']);
+        self::assertSame([], $this->store->processedEventKeys($this->store->jobs()[0]['id']));
+        self::assertSame(['issues'], array_column($this->api->calls, 'kind'));
+    }
+
     public function testWorkBudgetAndDurableRoundRobinCursorPreserveProgressAcrossRepositories(): void
     {
         foreach (['acme/a', 'acme/b', 'acme/c'] as $repository) {
