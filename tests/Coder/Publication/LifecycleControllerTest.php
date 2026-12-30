@@ -7,6 +7,7 @@ namespace GpsLab\WorkspaceAssistant\Tests\Coder\Publication;
 use GpsLab\WorkspaceAssistant\Coder\Publication\CleanupScheduler;
 use GpsLab\WorkspaceAssistant\Coder\Publication\LifecycleController;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
+use GpsLab\WorkspaceAssistant\Coder\PublicationRequest;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -180,6 +181,129 @@ final class LifecycleControllerTest extends PublicationTestCase
         $worker = $this->store->worker(1);
         self::assertNotNull($worker);
         self::assertNull($worker['active_job_id']);
+    }
+
+    public function testConflictResolutionResumesTheJobWithAnUpdatedHead(): void
+    {
+        $request = $this->job();
+        $this->controller()->publish($request, 'Title', 'Body');
+        $this->escalateToMergeConflict($request, 'merge_conflict_ceiling');
+
+        // A human merged the base, resolved the conflict and pushed a new head. The PR is no longer
+        // conflicted, so the controller resumes the CI/review loop with the new head stored.
+        $newHead = str_repeat('c', 40);
+        $this->transport->pullRequests[$this->prKey($request)]['head']['sha'] = $newHead;
+
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->lifecycle()->poll($request));
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state']);
+        self::assertSame($newHead, $job['current_head']);
+    }
+
+    public function testConflictResolutionRecoversOnAForcePushedHead(): void
+    {
+        // The predicate is SHA inequality, not git ancestry: a force-push (a new head that is not a
+        // descendant of the stored head) is a valid manual resolution and must resume the job.
+        $request = $this->job();
+        $this->controller()->publish($request, 'Title', 'Body');
+        $this->escalateToMergeConflict($request, 'merge_conflict_unresolvable');
+
+        $this->transport->pullRequests[$this->prKey($request)]['head']['sha'] = str_repeat('d', 40);
+
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->lifecycle()->poll($request));
+        self::assertSame(str_repeat('d', 40), $this->store->job($request->jobId)['current_head'] ?? null);
+    }
+
+    public function testConflictResolutionDoesNotRecoverWhileThePrIsStillConflicted(): void
+    {
+        $request = $this->job();
+        $this->controller()->publish($request, 'Title', 'Body');
+        $this->escalateToMergeConflict($request, 'merge_conflict_ceiling');
+
+        // The head advanced but the PR is still conflicted: recovery must wait for a real resolution.
+        $key = $this->prKey($request);
+        $this->transport->pullRequests[$key]['head']['sha'] = str_repeat('c', 40);
+        $this->transport->pullRequests[$key]['mergeable'] = false;
+        $this->transport->pullRequests[$key]['mergeable_state'] = 'dirty';
+
+        self::assertNull($this->lifecycle()->poll($request));
+        self::assertSame(Store::AWAITING_ACTION, $this->store->job($request->jobId)['state'] ?? null);
+    }
+
+    public function testConflictResolutionDoesNotRecoverWhileTheHeadIsUnchanged(): void
+    {
+        // A "self-clear" (the base moved back so the PR is no longer conflicted while the head is
+        // unchanged) is deliberately NOT healed: recovery triggers only on a head change.
+        $request = $this->job();
+        $this->controller()->publish($request, 'Title', 'Body');
+        $this->escalateToMergeConflict($request, 'merge_conflict_ceiling');
+
+        self::assertNull($this->lifecycle()->poll($request));
+        self::assertSame(Store::AWAITING_ACTION, $this->store->job($request->jobId)['state'] ?? null);
+    }
+
+    public function testNonConflictAwaitingActionIsNotResumed(): void
+    {
+        $request = $this->job();
+        $this->controller()->publish($request, 'Title', 'Body');
+        $this->escalateToMergeConflict($request, 'no_success');
+
+        $this->transport->pullRequests[$this->prKey($request)]['head']['sha'] = str_repeat('c', 40);
+
+        self::assertNull($this->lifecycle()->poll($request));
+        self::assertSame(Store::AWAITING_ACTION, $this->store->job($request->jobId)['state'] ?? null);
+    }
+
+    public function testResolvedThenMergedPrIsNotReopened(): void
+    {
+        $request = $this->job();
+        $this->controller()->publish($request, 'Title', 'Body');
+        $this->escalateToMergeConflict($request, 'merge_conflict_ceiling');
+
+        // The human resolved the conflict, pushed, and the PR was merged: the terminal check must win
+        // over the recovery, so the job is never re-opened.
+        $key = $this->prKey($request);
+        $this->transport->pullRequests[$key]['head']['sha'] = str_repeat('c', 40);
+        $this->transport->pullRequests[$key]['merged'] = true;
+
+        self::assertSame(Store::DONE, $this->lifecycle()->poll($request));
+        self::assertSame(Store::DONE, $this->store->job($request->jobId)['state'] ?? null);
+    }
+
+    public function testConflictResolutionRecoveryRespectsCancellation(): void
+    {
+        $request = $this->job();
+        $this->controller()->publish($request, 'Title', 'Body');
+        $this->escalateToMergeConflict($request, 'merge_conflict_ceiling');
+
+        $token = $this->store->controllerLease($request->jobId, $request->workerId)['token']
+            ?? throw new \RuntimeException('The coder job is not owned by the controller.');
+        self::assertTrue($this->store->requestCancellation($request->jobId, $request->workerId, $token, 'author cancellation', $this->now));
+
+        // Even with a new, non-conflicted head, a cancellation-requested job must never be resumed.
+        self::assertFalse($this->store->recoverConflictResolution($request->jobId, $request->workerId, $token, str_repeat('c', 40), $this->now));
+        self::assertSame(Store::AWAITING_ACTION, $this->store->job($request->jobId)['state'] ?? null);
+    }
+
+    private function prKey(PublicationRequest $request): string
+    {
+        $number = $this->store->job($request->jobId)['pull_request_number'] ?? null;
+        self::assertIsInt($number);
+
+        return 'acme/repo#'.$number;
+    }
+
+    private function escalateToMergeConflict(PublicationRequest $request, string $classification): void
+    {
+        $token = $this->store->controllerLease($request->jobId, $request->workerId)['token']
+            ?? throw new \RuntimeException('The coder job is not owned by the controller.');
+        $diagnostics = $this->store->job($request->jobId)['diagnostics'] ?? [];
+        $diagnostics['ci'] = ['classification' => $classification, 'head' => $request->head];
+        self::assertTrue($this->store->transitionWaitingCi(
+            $request->jobId, Store::AWAITING_ACTION, $request->workerId, $token, $diagnostics, 'Coder CI: '.$classification, $this->now,
+        ));
     }
 
     private function lifecycle(): LifecycleController

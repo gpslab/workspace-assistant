@@ -51,7 +51,7 @@ SHELL;
      *
      * @return array{path:string, branch:string, base_head:string, created:bool}
      */
-    public function prepare(int $jobId, int $issueNumber, ?string $storedBaseHead = null, ?\Closure $onTick = null): array
+    public function prepare(int $jobId, int $issueNumber, ?string $storedBaseHead = null, ?\Closure $onTick = null, ?string $targetHead = null): array
     {
         $path = $this->root.'/job-'.$jobId;
         $branch = self::branch($jobId);
@@ -87,7 +87,16 @@ SHELL;
             }
             $baseHead = $storedBaseHead;
         }
+        if ($targetHead !== null) {
+            // Adopt a foreign (human-pushed) head: reset the deterministic branch to it and re-scope the
+            // diff base to it, so the human's foreign commits — their resolution commit and the base
+            // commits it merged — stay below the author/subject gate and the DiffGuard, and the next fix
+            // run starts from the resolved head instead of the stale or rejected local head.
+            $this->adoptHead($path, $targetHead, $onTick);
+            $baseHead = strtolower($targetHead);
+        }
 
+        $this->makeGitDirGroupWritable($path, $onTick);
         $this->configureAuthor($path, $onTick);
         $this->configureCommitTrailers($path, $onTick);
         $this->reconcile($path, $branch, $baseHead, $issueNumber, $jobId, $onTick);
@@ -99,6 +108,37 @@ SHELL;
     public static function branch(int $jobId): string
     {
         return 'coder/job-'.$jobId;
+    }
+
+    /** The shared repository's deterministic-branch head, lowercased, or null when the branch is absent. */
+    public function branchHead(string $branch, ?\Closure $onTick = null): ?string
+    {
+        $result = Process::run(['git', 'rev-parse', '--verify', '--quiet', 'refs/heads/'.$branch], $this->repository, 30, $this->environment, $onTick);
+        if ($result['exit'] !== 0) {
+            return null;
+        }
+        $head = trim($result['stdout']);
+
+        return $head === '' ? null : strtolower($head);
+    }
+
+    /** Whether `$ancestor` is an ancestor of `$descendant` in the shared repository. */
+    public function isAncestor(string $ancestor, string $descendant, ?\Closure $onTick = null): bool
+    {
+        return Process::run(['git', 'merge-base', '--is-ancestor', $ancestor, $descendant], $this->repository, 30, $this->environment, $onTick)['exit'] === 0;
+    }
+
+    /**
+     * Reset the checked-out deterministic branch to a foreign head that the controller already fetched
+     * into the shared object store. The commit must be resolvable by its SHA; the caller re-scopes the
+     * diff base to the same head, so the foreign commits are never re-validated by reconcile().
+     *
+     * @param \Closure():void|null $onTick
+     */
+    private function adoptHead(string $path, string $targetHead, ?\Closure $onTick = null): void
+    {
+        $this->git($path, ['cat-file', '-e', $targetHead.'^{commit}'], $onTick);
+        $this->git($path, ['reset', '--hard', $targetHead], $onTick);
     }
 
     /**
@@ -264,6 +304,33 @@ SHELL;
         $result = Process::run(['git', 'merge-base', '--is-ancestor', $ancestor, $descendant], $path, 30, $this->environment, $onTick);
         if ($result['exit'] !== 0) {
             throw new MergeConflictUnresolvable("The merge conflict resolution dropped {$label}; history will not be rewritten.");
+        }
+    }
+
+    /**
+     * The controller's merge-conflict pre-fetch runs with cwd = worktree and writes the transient
+     * `FETCH_HEAD` into the worktree gitdir (`.git/worktrees/<id>`). `git worktree add` creates that
+     * directory under the worker's umask (022), so it is owner-write-only (mode 2755); the controller
+     * (a different OS user in the shared group, not the owner) then cannot write `FETCH_HEAD` there.
+     * Add the group-write bit so the fetch can create it, matching the already-group-writable
+     * `.git/worktrees` parent (2775). Symbolic `g+w` (not an absolute octal) preserves the setgid and
+     * sticky bits. The chmod is skipped when the bit is already set: only the owner (or root) may call
+     * `chmod(2)`, so a gitdir the worker does not own must not fail `prepare()` when there is nothing to
+     * change, while a worktree created before this fix is still healed on resume. The gitdir is resolved
+     * via `git rev-parse --absolute-git-dir`, not a hardcoded `.git/worktrees/<id>` path.
+     *
+     * @param \Closure():void|null $onTick
+     */
+    private function makeGitDirGroupWritable(string $path, ?\Closure $onTick = null): void
+    {
+        $gitDir = $this->git($path, ['rev-parse', '--absolute-git-dir'], $onTick);
+        $mode = fileperms($gitDir);
+        // Only the owner (or root) may chmod(2); a gitdir whose group-write bit is already set must not
+        // fail prepare() when the worker is not its owner (e.g. a worktree created under an earlier
+        // service user or by hand). Skip the chmod when there is nothing to change.
+        if ($mode === false || (($mode & 0020) === 0 && !@chmod($gitDir, $mode | 0020))) {
+            $error = error_get_last();
+            throw new \RuntimeException('Unable to make the worktree gitdir group-writable: '.$gitDir.($error !== null ? ' ('.$error['message'].')' : ''));
         }
     }
 

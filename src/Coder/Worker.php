@@ -203,7 +203,12 @@ final class Worker
                 $diagnostics = $this->resetForFixRun($job, $diagnostics);
             }
             $baseHead = $this->fixRunResumeBaseHead($job, self::nullableString($diagnostics['base_head'] ?? null), $tick);
-            $prepared = $this->worktrees->prepare($jobId, $issueNumber, $baseHead, $tick);
+            // A recovered merge-conflict job resumes from the human's pushed head, not the stale local
+            // branch: reset the branch to the stored head and scope the run to it, so the human's
+            // foreign commits stay below the author/subject gate and the DiffGuard, and the follow-up
+            // fix run can actually publish (the pushed head is then an ancestor of its new head).
+            $targetHead = $this->recoveredHead($job);
+            $prepared = $this->worktrees->prepare($jobId, $issueNumber, $targetHead ?? $baseHead, $tick, $targetHead);
             $path = $prepared['path'];
             $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
             $diagnostics = array_merge($diagnostics, $prepared, [
@@ -971,6 +976,38 @@ final class Worker
         $advanced = $this->worktrees->advancedMergeBase($branch, $preMergeHead, $storedBaseHead, $this->config->baseBranch, $onTick);
 
         return $advanced['base_head'] ?? $storedBaseHead;
+    }
+
+    /**
+     * The head a recovered fix run must adopt. A merge-conflict job that a human unblocked by pushing a
+     * new head keeps its worktree branch on the stale (or engine-rejected) local head, so the stored
+     * `current_head` has advanced past the branch. Detected by SHA inequality between the stored head and
+     * the shared repository's branch head; the controller fetched the stored head into the object store,
+     * so the caller can reset the branch to it and scope the run to it.
+     *
+     * @param array<string, mixed> $job
+     */
+    private function recoveredHead(array $job): ?string
+    {
+        if (!($job['fix_run_requested'] ?? false)) {
+            return null;
+        }
+        $current = self::nullableString($job['current_head']);
+        if ($current === null || $current === '') {
+            return null;
+        }
+        $branchHead = $this->worktrees->branchHead(Worktree::branch((int) $job['id']));
+        if ($branchHead === null || hash_equals(strtolower($current), $branchHead)) {
+            return null;
+        }
+        // A branch that is ahead of the stored head (an engine merge or fix commit interrupted before it
+        // was persisted) is resumed by the base-advance path, never reset backwards. Only a stale branch
+        // that is behind — or diverged from — the stored head is a recovered conflict the worker adopts.
+        if ($this->worktrees->isAncestor(strtolower($current), $branchHead)) {
+            return null;
+        }
+
+        return strtolower($current);
     }
 
     /**

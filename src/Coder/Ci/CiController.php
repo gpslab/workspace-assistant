@@ -7,6 +7,7 @@ namespace GpsLab\WorkspaceAssistant\Coder\Ci;
 use GpsLab\WorkspaceAssistant\Coder\Github\GithubClient;
 use GpsLab\WorkspaceAssistant\Coder\Github\GithubHttpException;
 use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
+use GpsLab\WorkspaceAssistant\Coder\Github\PullRequestMergeability;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 use GpsLab\WorkspaceAssistant\Coder\PublicationRequest;
 use GpsLab\WorkspaceAssistant\Coder\Store;
@@ -163,7 +164,7 @@ final class CiController
         }
         // A definitively conflicted PR never gets CI for its head (GitHub creates no check runs for a
         // conflicting head), so it would otherwise wait out the full pending ceiling. Escalate now.
-        if (self::isConflicted($pr)) {
+        if (PullRequestMergeability::isConflicted($pr)) {
             return $this->mergeConflict($request, $repository, $head, $base, $pr);
         }
 
@@ -296,7 +297,7 @@ final class CiController
         if ($current === null || !hash_equals($head, $current)) {
             return null;
         }
-        if ($pr !== null && self::isConflicted($pr)) {
+        if ($pr !== null && PullRequestMergeability::isConflicted($pr)) {
             // A base move between the first fetch and this ready write can turn the PR conflicted; do
             // not mark a now-conflicted PR ready. The next poll escalates it via doPoll().
             return null;
@@ -840,19 +841,6 @@ final class CiController
     private static function sha(mixed $value): ?string
     {
         return is_string($value) && $value !== '' ? strtolower($value) : null;
-    }
-
-    /**
-     * A definitively conflicted pull request. `mergeable === null` / `mergeable_state === 'unknown'`
-     * (GitHub has not computed it yet) and `blocked`/`unstable` are deliberately NOT conflicts, so a
-     * fresh push or a PR waiting on required checks cannot be misread as one.
-     *
-     * @param array<string, mixed> $pr
-     */
-    private static function isConflicted(array $pr): bool
-    {
-        return ($pr['mergeable'] ?? null) === false
-            || ($pr['mergeable_state'] ?? null) === 'dirty';
     }
 
     private static function nullableInt(mixed $value): ?int

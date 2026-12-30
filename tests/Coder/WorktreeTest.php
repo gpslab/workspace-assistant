@@ -700,6 +700,44 @@ final class WorktreeTest extends TestCase
         self::assertCount(1, $reconciled['commits'], 'The verbatim metacharacter trailer must pass verification.');
     }
 
+    public function testPrepareMakesTheWorktreeGitDirGroupWritableOnCreate(): void
+    {
+        $previousUmask = umask(022);
+        try {
+            $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+            $prepared = $worktrees->prepare(70, 701);
+            $path = $prepared['path'];
+            self::assertTrue($prepared['created']);
+
+            $gitDir = $this->git($path, ['rev-parse', '--absolute-git-dir']);
+            self::assertDirectoryExists($gitDir);
+            self::assertNotSame(0, fileperms($gitDir) & 0020, 'The worktree gitdir must be group-writable after prepare.');
+        } finally {
+            umask($previousUmask);
+        }
+    }
+
+    public function testPrepareHealsTheWorktreeGitDirGroupWriteOnResume(): void
+    {
+        $previousUmask = umask(022);
+        try {
+            $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+            $prepared = $worktrees->prepare(71, 711);
+            $path = $prepared['path'];
+            $gitDir = $this->git($path, ['rev-parse', '--absolute-git-dir']);
+
+            // Simulate a worktree created before this fix: strip the group-write bit the chmod adds.
+            $mode = fileperms($gitDir);
+            chmod($gitDir, $mode & ~0020);
+
+            $resumed = $worktrees->prepare(71, 711, $prepared['base_head']);
+            self::assertFalse($resumed['created']);
+            self::assertNotSame(0, fileperms($gitDir) & 0020, 'Resume must heal a pre-fix worktree gitdir to group-writable.');
+        } finally {
+            umask($previousUmask);
+        }
+    }
+
     /** @param list<string> $arguments */
     private function git(string $cwd, array $arguments): string
     {

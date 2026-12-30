@@ -431,6 +431,58 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertSame(Store::DONE, $job['state'], 'The escalated job reaches done after the PR is merged.');
     }
 
+    public function testMergeConflictRecoveryStartsTheFixRunForALaterReview(): void
+    {
+        $request = $this->job();
+        $driver = $this->driver();
+        $driver->poll(); // publish -> waiting_ci_review with an associated pull request
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        $number = $job['pull_request_number'];
+        self::assertIsInt($number);
+
+        // Escalate to awaiting_action with a merge-conflict classification (the ceiling path).
+        $token = $this->store->controllerLease($request->jobId, $request->workerId)['token'] ?? null;
+        self::assertNotNull($token);
+        $diagnostics = $this->store->job($request->jobId)['diagnostics'] ?? [];
+        $diagnostics['ci'] = ['classification' => 'merge_conflict_ceiling', 'head' => $request->head];
+        self::assertTrue($this->store->transitionWaitingCi(
+            $request->jobId, Store::AWAITING_ACTION, $request->workerId, $token, $diagnostics, 'Coder CI: merge_conflict_ceiling', $this->now,
+        ));
+
+        // A human resolved the conflict, pushed a new head and marked the PR ready for review; CI is
+        // green and a trusted reviewer left a changes_requested review on that new head. (A review can
+        // only land on a non-draft PR, so the PR is non-draft here.)
+        $newHead = str_repeat('c', 40);
+        $this->transport->pullRequests['acme/repo#'.$number]['head']['sha'] = $newHead;
+        $this->transport->pullRequests['acme/repo#'.$number]['draft'] = false;
+        $this->transport->checkRuns['acme/repo:'.$newHead] = [self::checkRun(100, 'success')];
+        $this->transport->workflowRuns['acme/repo:'.$newHead] = [self::workflowRun(10, 500, 'success')];
+        $this->transport->reviews['acme/repo#'.$number] = [[
+            'id' => 42, 'user' => ['login' => 'reviewer'], 'body' => 'Fix this.', 'commit_id' => $newHead, 'state' => 'changes_requested',
+        ]];
+
+        // First pass recovers the job to waiting_ci_review with the new head stored.
+        $this->now = 110;
+        $driver->poll();
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state'], 'Recovery must return the job to the CI/review loop.');
+        self::assertSame($newHead, $job['current_head'], 'Recovery must store the new head so a later fix run is not dropped as stale.');
+
+        // Second pass runs CI (ready) then review, which requests a fix run that must actually start —
+        // not be silently dropped by assignFixRun's stale-head guard (which would loop request->drop).
+        $this->now = 120;
+        $driver->poll();
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::RUNNING, $job['state'], 'The fix run must start after recovery.');
+        self::assertSame('finding', $job['fix_run_evidence']['kind'] ?? null);
+        self::assertSame($newHead, $job['fix_run_head'] ?? null);
+        self::assertSame($newHead, $job['fix_run_base_head'] ?? null);
+        self::assertNotNull($this->store->assignFixRun($request->workerId, 300, $this->now), 'assignFixRun must lease the requested run, not consume it as stale.');
+    }
+
     public function testPollsCiForAWaitingCiReviewJob(): void
     {
         $request = $this->job();
