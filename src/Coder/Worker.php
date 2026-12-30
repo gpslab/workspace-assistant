@@ -185,6 +185,7 @@ final class Worker
         $diagnostics = $job['diagnostics'];
         $isFixRun = (bool) ($job['fix_run_requested'] ?? false);
         $fixRunKind = $job['fix_run_evidence']['kind'] ?? null;
+        $isMergeConflictRun = $isFixRun && $fixRunKind === FixRunPrompt::KIND_MERGE_CONFLICT;
         $path = $this->config->worktreeDir.'/job-'.$jobId;
         $branch = Worktree::branch($jobId);
         $sessionId = self::nullableString($job['session_id']);
@@ -226,10 +227,23 @@ final class Worker
 
             $contract = CheckContract::forRepository($path, $diagnostics, $tick);
             $runDirectory = $this->config->stateDir.'/coder-runs/'.$runId;
+            // Whether the engine ran in this execution: a fresh run runs it, while a resume honours the
+            // completion markers (`engine_complete`, `checks`, `local_commit`) of its own interrupted
+            // attempt. Only a run that actually executed the engine re-runs the full final checks.
+            $ranEngine = false;
             if (($diagnostics['engine_complete'] ?? false) !== true) {
+                $ranEngine = true;
                 $prompt = $diagnostics['prompt'] ?? null;
                 if (!is_string($prompt) || trim($prompt) === '') {
                     throw new \RuntimeException('A leased fixture job must carry a non-empty diagnostics.prompt.');
+                }
+                // The worker owns the deterministic merge for a merge-conflict fix run: it brings the
+                // branch up to the already-fetched `origin/<base>` before the engine runs, so the engine
+                // receives an already-merged worktree and only resolves conflict markers. This also
+                // aborts and re-runs a stale in-progress merge left by a crash between the merge and the
+                // commit, so a retry cannot wedge on `fatal: You have not concluded your merge`.
+                if ($isMergeConflictRun) {
+                    $this->worktrees->mergeBaseNoCommit($path, self::mergeConflictEvidence($job)['base_ref'], $tick);
                 }
                 $implementationChecks = ImplementationChecks::start(
                     $contract['targeted'],
@@ -280,32 +294,25 @@ final class Worker
                 if ($sessionId === null) {
                     throw new \RuntimeException('The coder engine returned no resumable session id.');
                 }
-                // A fix run whose engine merged the base into the branch must advance the diff scope
-                // to the merged base head before the author/subject gate runs, so reconcile(),
-                // changedFiles() and DiffGuard diff only the coder's own commits plus the merge commit
-                // — never the foreign base commits the merge brought in. The topology guard verifies
-                // both sides survive the merge; the advanced base head is persisted immediately, so a
-                // restart or lease expiry after the engine committed the merge resumes over the advanced
-                // scope instead of re-reconciling the foreign base commits.
-                if ($isFixRun && $fixRunKind === FixRunPrompt::KIND_MERGE_CONFLICT) {
-                    // The pre-merge head is the stored conflicted head (never the current worktree HEAD).
-                    $evidence = $job['fix_run_evidence'] ?? [];
-                    $mergeBase = $evidence['base'] ?? null;
-                    $preMergeHead = $evidence['head'] ?? null;
-                    $baseRef = $evidence['base_ref'] ?? null;
-                    if (!is_string($mergeBase) || $mergeBase === '') {
-                        throw new \RuntimeException('A merge-conflict fix run requires the recorded base head.');
-                    }
-                    if (!is_string($preMergeHead) || $preMergeHead === '') {
-                        throw new \RuntimeException('A merge-conflict fix run requires the recorded conflicted head.');
-                    }
-                    if (!is_string($baseRef) || $baseRef === '') {
-                        throw new \RuntimeException('A merge-conflict fix run requires the recorded base branch ref.');
-                    }
+                // A merge-conflict fix run leaves the merge to the worker end to end: the worker merged
+                // the base before the engine, the engine resolved the markers and staged them, and now
+                // the worker commits the merge with the deterministic subject (skipping the secret scan,
+                // which would scan the whole base delta and false-positive a base-commit token-like
+                // string), then runs the topology guard and advances the diff scope to the merged base
+                // head so reconcile(), changedFiles() and DiffGuard diff only the coder's own commits
+                // plus the merge commit — never the foreign base commits the merge brought in.
+                if ($isMergeConflictRun) {
+                    // The worker owns the commit; the engine only resolved and staged. The secret scan is
+                    // skipped for the merge commit: its staged diff is the whole base delta, which was
+                    // already scanned when the base's commits were published.
+                    $mergeEvidence = self::mergeConflictEvidence($job);
+                    $mergeCommit = $this->worktrees->commit($path, '#'.$issueNumber.': resolve merge conflict with '.$mergeEvidence['base_ref'], $tick, skipSecretScan: true);
+                    $head = $mergeCommit['head'];
+                    $diagnostics['local_commit'] = $mergeCommit;
                     try {
-                        $merge = $this->worktrees->verifyMergeConflictResolution($path, $preMergeHead, $mergeBase, $baseRef, 'HEAD', $tick);
+                        $merge = $this->worktrees->verifyMergeConflictResolution($path, $mergeEvidence['head'], $mergeEvidence['base'], $mergeEvidence['base_ref'], 'HEAD', $tick);
                     } catch (MergeConflictUnresolvable $e) {
-                        // A conflict the engine cannot resolve without dropping a side (or a rebase)
+                        // A conflict the engine cannot resolve without dropping a side (or a rebase/reset)
                         // falls back to `awaiting_action`; only there does a human decide. A transient git
                         // failure is a plain RuntimeException and propagates to the retry path, never here.
                         return $this->escalateUnresolvableMerge($lease, $diagnostics, $e->getMessage(), $runId, $branch, $path, $head, $sessionId, $jobId);
@@ -315,7 +322,7 @@ final class Worker
                     $diagnostics['merge_conflict'] = [
                         'merge_commit' => $merge['merge_commit'],
                         'base_head' => $merge['base_head'],
-                        'pre_merge_head' => $preMergeHead,
+                        'pre_merge_head' => $mergeEvidence['head'],
                     ];
                     // Persist the advanced scope immediately, so a crash between here and the next
                     // reconcile cannot leave a resumed run reconciling over the foreign base commits.
@@ -362,7 +369,7 @@ final class Worker
                 $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Coder engine finished');
             }
 
-            if (!isset($diagnostics['local_commit'])) {
+            if ($ranEngine) {
                 if (!isset($diagnostics['checks']['targeted'])) {
                     throw new \RuntimeException('The completed engine run has no targeted implementation check report.');
                 }
@@ -393,16 +400,21 @@ final class Worker
                     $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Full final checks recorded');
                     $this->assertFullChecksPassed($diagnostics['checks']['full']);
                 }
-                $tick();
-                $diagnostics['phase'] = 'commit';
-                $commit = $this->worktrees->commit($path, self::fallbackSubject($job, $diagnostics), $tick);
-                $head = $commit['head'];
-                $diagnostics['local_commit'] = $commit;
-                $diagnostics['phase'] = 'committed';
-                $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Local commit created');
-            } else {
-                $head = self::nullableString($job['current_head']) ?? $head;
+                if (!isset($diagnostics['local_commit'])) {
+                    $tick();
+                    $diagnostics['phase'] = 'commit';
+                    $commit = $this->worktrees->commit($path, self::fallbackSubject($job, $diagnostics), $tick);
+                    $head = $commit['head'];
+                    $diagnostics['local_commit'] = $commit;
+                    $diagnostics['phase'] = 'committed';
+                    $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Local commit created');
+                }
             }
+            // When `local_commit` is already present (a merge-conflict run commits inside the engine
+            // block, or a resume honours an earlier attempt's commit), `$head` is already the committed
+            // head — reconcile() read it from the worktree, or the merge block set it. Never fall back to
+            // the stale `$job['current_head']` captured before this execution, which would clobber a
+            // freshly created merge head.
 
             if ($sessionId === null) {
                 throw new \RuntimeException('A publication request requires a session and a local head.');
@@ -1374,6 +1386,34 @@ final class Worker
         }
 
         return $issue;
+    }
+
+    /**
+     * The immutable evidence a merge-conflict fix run needs to run its deterministic merge and verify
+     * the resolution. The base ref (the PR's actual base branch) is what the worker merges against and
+     * what the topology guard verifies; the recorded base head and conflicted head anchor the guard.
+     *
+     * @param array<string, mixed> $job
+     *
+     * @return array{base:string, head:string, base_ref:string}
+     */
+    private static function mergeConflictEvidence(array $job): array
+    {
+        $evidence = $job['fix_run_evidence'] ?? [];
+        $base = $evidence['base'] ?? null;
+        $head = $evidence['head'] ?? null;
+        $baseRef = $evidence['base_ref'] ?? null;
+        if (!is_string($base) || $base === '') {
+            throw new \RuntimeException('A merge-conflict fix run requires the recorded base head.');
+        }
+        if (!is_string($head) || $head === '') {
+            throw new \RuntimeException('A merge-conflict fix run requires the recorded conflicted head.');
+        }
+        if (!is_string($baseRef) || $baseRef === '') {
+            throw new \RuntimeException('A merge-conflict fix run requires the recorded base branch ref.');
+        }
+
+        return ['base' => $base, 'head' => $head, 'base_ref' => $baseRef];
     }
 
     /**

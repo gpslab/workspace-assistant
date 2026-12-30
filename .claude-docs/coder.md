@@ -510,20 +510,27 @@ the first fetch and the ready publication cannot mark a now-conflicted PR ready.
 
 The conflict-resolution fix run reuses the existing fix-run slot and idempotency
 (`fix_run_requested` / `fix_run_head` / `fix_run_base_head` / `fix_run_base_generation` /
-`fix_run_evidence`), so a crash mid-merge resumes without a duplicate. In the job's worktree the run
-merges the already-fetched base (the controller pre-fetched `origin/<base_ref>` over HTTPS with the
-coder token before requesting the fix run; the sanitized worker has no SSH key), using `git merge`,
-never rebase — rebasing violates the coder's
-no-rebase hygiene), discovers the conflicting files itself via a merge dry-run (`git merge
---no-commit` / `git merge-tree`; the REST PR object carries no conflicting-files list), resolves each
-conflict by reading both the job's own change and the conflicting base change, and commits the merge
-(preferring the explicit `#<N>: resolve merge conflict with <base>` subject; the default "Merge branch …"
-subject is also accepted — a merge commit is exempt from the subject gate). The run advances the stored
+`fix_run_evidence`), so a crash mid-merge resumes without a duplicate. The merge is split between the
+worker (mechanics) and the engine (semantics). The worker deterministically runs
+`git merge origin/<base_ref> --no-commit` before the engine (the controller pre-fetched
+`origin/<base_ref>` over HTTPS with the coder token; the sanitized worker has no SSH key), so a clean
+merge is left staged and a conflict leaves conflict markers; the worker never resolves anything. On
+`execute()` entry the worker also detects an unfinished merge (`git rev-parse --verify MERGE_HEAD`) and,
+when present, aborts it (`git merge --abort`) and re-runs the deterministic merge, so a crash between the
+merge and the commit cannot wedge the run in a `fatal: You have not concluded your merge` retry loop.
+The engine receives the already-merged worktree and only resolves the conflict markers (read both the
+job's own change and the conflicting base change, decide which side to keep, edit the files, `git add`);
+it must not run `git merge`/`rebase`/`squash`/`reset`. The worker then commits the merge with the coder
+identity and Co-authored-by trailers, subject `#<N>: resolve merge conflict with <base>`, skipping the
+secret scan (the merge's staged diff is the whole base delta, already scanned when the base's commits
+were published), and runs the topology guard. The run advances the stored
 `base_head` to the merged base head before the next `reconcile()`, so the author/subject gate and the
 `changedFiles()` / `DiffGuard` diff scope apply to the coder's own commits plus the merge commit, never
-the foreign base commits the merge brought in. The same base-head advancement and topology guard apply
-to any fix run whose engine merged the base (a finding or CI fix run that merges `origin/master` to
-reference a tool or resolve a conflict): the controller pre-fetches `origin/<base>` before those fix runs
+the foreign base commits the merge brought in. A finding/CI fix run never updates the branch: its prompt
+forbids merging/rebase/squash/reset, so a behind-but-mergeable PR is left as-is and GitHub merges it.
+The same base-head advancement and topology guard stay as a backstop for any fix run whose engine still
+merged the base (a finding or CI fix run that merges `origin/master` to reference a tool or resolve a
+conflict, despite the prompt): the controller pre-fetches `origin/<base>` before those fix runs
 too (best-effort, since the merge is optional), the merge is found by a first-parent walk over
 `base_head..HEAD`, its second parent is verified against the fetched base lineage
 (`CODER_BASE_BRANCH`, default `master`),

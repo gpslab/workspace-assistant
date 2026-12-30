@@ -189,6 +189,32 @@ SHELL;
     }
 
     /**
+     * Deterministically bring the branch up to `origin/<baseRef>` with a no-commit merge, so the merge
+     * state (a staged clean merge, or conflict markers) is already in the worktree before the engine
+     * runs. The worker never resolves anything. A stale in-progress merge (a crash between the merge and
+     * the commit) is aborted first, so a retry re-runs the deterministic merge instead of dying with a
+     * `fatal: You have not concluded your merge` loop. Returns whether the merge produced conflicts.
+     *
+     * @param \Closure():void|null $onTick
+     */
+    public function mergeBaseNoCommit(string $path, string $baseRef, ?\Closure $onTick = null): bool
+    {
+        // A crash between `git merge --no-commit` and the commit leaves `MERGE_HEAD` set; abort it so a
+        // retry re-runs the deterministic merge rather than wedging on the in-progress merge.
+        if (Process::run(['git', 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], $path, 30, $this->environment, $onTick)['exit'] === 0) {
+            $this->git($path, ['merge', '--abort'], $onTick);
+        }
+        // `git merge --no-commit` exits 1 when it leaves conflict markers for the engine, 0 on a clean
+        // staged merge; any other exit is a plain git failure and propagates as such.
+        $result = Process::run(['git', 'merge', 'origin/'.$baseRef, '--no-commit'], $path, 30, $this->environment, $onTick);
+        if ($result['exit'] !== 0 && $result['exit'] !== 1) {
+            throw new \RuntimeException('Local git operation failed: '.trim($result['stderr']."\n".$result['stdout']));
+        }
+
+        return $result['exit'] === 1;
+    }
+
+    /**
      * Verify a base merge after the engine merged the base. The controller (not the engine, not the
      * worker) fetched the base ref from origin over HTTPS into the shared `.git`, and this requires the
      * merged base to lie on that already-fetched lineage, so an engine-authored commit smuggled in as the
@@ -339,7 +365,7 @@ SHELL;
      *
      * @return array{head:string, committed:bool}
      */
-    public function commit(string $path, string $subject, ?\Closure $onTick = null): array
+    public function commit(string $path, string $subject, ?\Closure $onTick = null, bool $skipSecretScan = false): array
     {
         // This is deliberately repeated on resume and immediately before committing. No amend,
         // rebase, filter-branch or other history rewrite exists in this component.
@@ -355,11 +381,18 @@ SHELL;
             throw new \RuntimeException('Coder commit-trailer hook configuration did not stick.');
         }
         $this->git($path, ['add', '-A'], $onTick);
-        $patch = $this->git($path, ['diff', '--cached', '-p', '-U0', '--no-color', '--no-ext-diff', '--no-textconv'], $onTick);
-        $findings = (new PatchSecrets())->scan($patch, false);
-        if ($findings !== []) {
-            $this->git($path, ['reset', '-q'], $onTick);
-            throw new SecretFoundException($findings);
+        // A merge commit's staged diff is the whole base delta against the first parent. That delta was
+        // already secret-scanned when the base's commits were published, and the conflict resolution
+        // recombines existing lines rather than introducing new content, so scanning it again would
+        // false-positive a token-like string already in a base commit and `git reset -q` would destroy
+        // the merge. The worker's merge commit skips the scan for exactly that reason.
+        if (!$skipSecretScan) {
+            $patch = $this->git($path, ['diff', '--cached', '-p', '-U0', '--no-color', '--no-ext-diff', '--no-textconv'], $onTick);
+            $findings = (new PatchSecrets())->scan($patch, false);
+            if ($findings !== []) {
+                $this->git($path, ['reset', '-q'], $onTick);
+                throw new SecretFoundException($findings);
+            }
         }
         $committed = Process::run(['git', 'diff', '--cached', '--quiet'], $path, 30, $this->environment, $onTick)['exit'] !== 0;
         if ($committed) {
