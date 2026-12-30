@@ -1738,12 +1738,18 @@ final class WorkerTest extends TestCase
         self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
         self::assertSame('merge_conflict', $this->store->job($id)['fix_run_evidence']['kind'] ?? null);
 
-        $second = $this->worker(mode: 'merge', clock: $clock)->runNext();
+        // The engine resolves (a clean merge leaves nothing to resolve and never runs `git merge`); the
+        // worker performs the merge and commits it. The 'resolve' mode never merges, so a merge commit
+        // here proves the worker did the merge.
+        $second = $this->worker(mode: 'resolve', clock: $clock)->runNext();
 
         self::assertNotNull($second);
         self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
         self::assertNotSame($first->head, $second->head, 'The fix run must produce a new merge head.');
-        self::assertSame('#7: resolve merge conflict with master', $this->git($this->worktreeDir.'/job-'.$id, ['log', '-1', '--format=%s']));
+        $path = $this->worktreeDir.'/job-'.$id;
+        self::assertSame('#7: resolve merge conflict with master', $this->git($path, ['log', '-1', '--format=%s']));
+        self::assertSame($base, $this->git($path, ['rev-parse', 'HEAD^2']), 'A clean merge commits a two-parent merge commit with the base as its second parent.');
+
         $job = $this->store->job($id);
         self::assertNotNull($job);
         self::assertSame(Store::AWAITING_ACTION, $job['state'], 'The job returns to controller ownership after the fix run.');
@@ -1784,8 +1790,9 @@ final class WorkerTest extends TestCase
         $this->transport->pullRequests['example/repo#70']['mergeable_state'] = 'dirty';
         self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
 
-        // The engine rebases instead of merging: the worker must escalate to awaiting_action (a human
-        // decision) and leave the rebased head unpublished.
+        // The engine resets the branch to the base instead of leaving the worker's merge: HEAD becomes
+        // a linear commit with no second parent, so the worker's topology guard must escalate the
+        // resolution as unresolvable (a human decision) and leave the reset head unpublished.
         $second = $this->worker(mode: 'rebase', clock: $clock)->runNext();
 
         self::assertNotNull($second);
@@ -1796,6 +1803,135 @@ final class WorkerTest extends TestCase
         self::assertSame('merge_conflict_unresolvable', $job['diagnostics']['ci']['classification'] ?? null);
         self::assertNull($job['worker_id'], 'The worker slot is released by the escalation.');
         self::assertNotNull($job['controller_worker_id'], 'A fresh controller lease is established.');
+    }
+
+    public function testMergeConflictFixRunResolvesTheWorkerConflictMarkersAndPublishes(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        // The base changes the same file the coder added, so the worker's no-commit merge leaves real
+        // conflict markers for the engine to resolve (an add/add conflict on coder.txt).
+        file_put_contents($this->repository.'/coder.txt', "base change\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base changes coder.txt']);
+        $this->pushOriginMaster();
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->transport->pullRequests['example/repo#70']['base']['sha'] = $base;
+        $this->transport->pullRequests['example/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['example/repo#70']['mergeable_state'] = 'dirty';
+        self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
+
+        // The worker merges (leaving markers), the engine resolves them (mode 'resolve' rewrites the
+        // conflicted file and stages it), and the worker commits the two-parent merge.
+        $second = $this->worker(mode: 'resolve', clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
+        $path = $this->worktreeDir.'/job-'.$id;
+        self::assertSame('#7: resolve merge conflict with master', $this->git($path, ['log', '-1', '--format=%s']));
+        self::assertSame("resolved\n", file_get_contents($path.'/coder.txt'), 'The engine resolved the worker-produced conflict markers.');
+        self::assertSame($base, $this->git($path, ['rev-parse', 'HEAD^2']), 'The resolution is committed as a two-parent merge.');
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state'], 'The job returns to controller ownership after the fix run.');
+    }
+
+    public function testMergeConflictFixRunRecoversFromAnUnfinishedMerge(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+        $base = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->transport->pullRequests['example/repo#70']['base']['sha'] = $base;
+        $this->transport->pullRequests['example/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['example/repo#70']['mergeable_state'] = 'dirty';
+        self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
+
+        // Simulate a crash between the worker's merge and the commit: MERGE_HEAD is left set.
+        $path = $this->worktreeDir.'/job-'.$id;
+        $this->git($path, ['merge', '--no-commit', 'origin/master']);
+
+        // A fresh worker resumes: it must abort the stale merge and re-merge deterministically, then the
+        // engine resolves and the worker commits the merge — never a "you have not concluded your merge"
+        // retry loop.
+        $second = $this->worker(mode: 'resolve', clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, 'The resume must recover the unfinished merge: '.($second->details['error'] ?? ''));
+        self::assertSame('#7: resolve merge conflict with master', $this->git($path, ['log', '-1', '--format=%s']));
+    }
+
+    public function testBehindButMergeableFindingFixRunIsLeftUntouchedAndPublishes(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        // The base moves forward on a different file: the branch is behind but mergeable (no conflict),
+        // so no merge-conflict fix run is requested — only a finding fix run.
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+
+        // A trusted finding requests a fix run; the engine fixes the finding without rebasing/merging.
+        $sha = str_repeat('a', 40);
+        $this->store->recordFindings($id, [
+            Finding::fromGitHub(Finding::SOURCE_REVIEW, '42', 'reviewer', 'The loop condition is inverted.', 'src/loop.php', 3, $sha, $sha, $sha),
+        ]);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['review'] = ['classification' => 'accepted_findings', 'head' => $request->head, 'finding_ids' => ['review:42']];
+        $controller = $this->store->controllerLease($id, $first->workerId);
+        self::assertNotNull($controller);
+        self::assertTrue($this->store->requestFixRun(
+            $id, $first->workerId, $controller['token'], $request->head,
+            ['kind' => FixRunPrompt::KIND_FINDING, 'finding_ids' => ['review:42']],
+            $diagnostics, now: $now,
+        ));
+
+        // The engine (default 'write' mode) fixes the finding without updating the branch: the behind-
+        // but-mergeable branch is left as-is, so the run publishes and GitHub merges it cleanly.
+        $now += 400;
+        $second = $this->worker(clock: $clock)->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame($this->baseHead, $job['diagnostics']['base_head'] ?? null, 'A behind-but-mergeable branch is left as-is: the stored base head does not advance.');
     }
 
     public function testRecoveredConflictFixRunStartsFromTheHumanHeadAndPublishes(): void
@@ -1880,8 +2016,8 @@ final class WorkerTest extends TestCase
     public function testMergeConflictFixRunFailsOnGitFailureInsteadOfEscalating(): void
     {
         // No origin is seeded and the controller never pre-fetched `origin/master`: the worker's
-        // `rev-parse origin/master` in verifyMergeConflictResolution() fails with a plain git error,
-        // which must fail the run as retryable — never escalate it as an unresolvable conflict.
+        // deterministic `git merge origin/master --no-commit` fails with a plain git error, which must
+        // fail the run as retryable — never escalate it as an unresolvable conflict.
         $now = time();
         $clock = static function () use (&$now): int { return $now; };
         $worker = $this->worker(clock: $clock);
@@ -1901,10 +2037,10 @@ final class WorkerTest extends TestCase
         $this->transport->pullRequests['example/repo#70']['mergeable_state'] = 'dirty';
         self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
 
-        // The engine merges the base, but the worker's `rev-parse origin/master` fails (the controller
-        // never pre-fetched it): the run must fail as a retryable git error, not escalate to
-        // awaiting_action with a misleading "unresolvable" comment.
-        $second = $this->worker(mode: 'merge', clock: $clock)->runNext();
+        // The worker's `git merge origin/master --no-commit` fails (the controller never pre-fetched
+        // `origin/master`): the run must fail as a retryable git error, not escalate to awaiting_action
+        // with a misleading "unresolvable" comment.
+        $second = $this->worker(mode: 'resolve', clock: $clock)->runNext();
 
         self::assertNotNull($second);
         self::assertSame(LocalResult::FAILED, $second->status, (string) ($second->details['error'] ?? ''));
@@ -1914,7 +2050,7 @@ final class WorkerTest extends TestCase
         self::assertNotSame('merge_conflict_unresolvable', $job['diagnostics']['ci']['classification'] ?? null);
     }
 
-    public function testMergeConflictFixRunResumesAfterTheEngineCommittedTheMerge(): void
+    public function testMergeConflictFixRunResumesAfterTheMergeWasCommitted(): void
     {
         $this->seedOrigin();
         $now = time();
@@ -1937,14 +2073,14 @@ final class WorkerTest extends TestCase
         $this->transport->pullRequests['example/repo#70']['mergeable_state'] = 'dirty';
         self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
 
-        // Simulate the engine merging the base and then a crash: the merge commit is in the worktree but
-        // the advanced base head was never persisted.
+        // Simulate the worker having committed the merge (or a human-pushed resolution) and then a
+        // crash: the merge commit is in the worktree but the advanced base head was never persisted.
         $path = $this->worktreeDir.'/job-'.$id;
         $this->git($path, ['merge', '-m', '#7: resolve merge conflict with master', 'master']);
 
         // A fresh worker resumes the interrupted run. It must detect the already-committed merge and
         // advance the base head, never re-reconcile the foreign base commits as an unexpected author.
-        $second = $this->worker(clock: $clock)->runNext();
+        $second = $this->worker(mode: 'resolve', clock: $clock)->runNext();
 
         self::assertNotNull($second);
         self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, 'The resume must not fail with an unexpected author: '.($second->details['error'] ?? ''));
@@ -1973,9 +2109,9 @@ final class WorkerTest extends TestCase
         $this->transport->pullRequests['example/repo#70']['mergeable_state'] = 'dirty';
         self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
 
-        // Simulate the engine merging the base and then a crash whose cleanup removed the worktree
-        // directory; the branch ref survives in the shared `.git` and the advanced base head was never
-        // persisted.
+        // Simulate the worker having committed the merge and then a crash whose cleanup removed the
+        // worktree directory; the branch ref survives in the shared `.git` and the advanced base head
+        // was never persisted.
         $path = $this->worktreeDir.'/job-'.$id;
         $this->git($path, ['merge', '-m', '#7: resolve merge conflict with master', 'master']);
         $this->remove($path);
@@ -1983,7 +2119,7 @@ final class WorkerTest extends TestCase
         // A fresh worker resumes the interrupted run over the shared `.git`'s branch ref, not the (now
         // absent) worktree directory. It must detect the already-committed merge and advance the base
         // head, never re-reconcile the foreign base commits as an unexpected author.
-        $second = $this->worker(clock: $clock)->runNext();
+        $second = $this->worker(mode: 'resolve', clock: $clock)->runNext();
 
         self::assertNotNull($second);
         self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, 'The resume must not fail with an unexpected author: '.($second->details['error'] ?? ''));

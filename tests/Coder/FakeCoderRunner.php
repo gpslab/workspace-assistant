@@ -63,13 +63,15 @@ final class FakeCoderRunner implements AgentRunner
             $composer = json_decode((string) file_get_contents($this->worktree.'/composer.json'), true, 512, JSON_THROW_ON_ERROR);
             $composer['require']['example/package'] = '^1.0';
             file_put_contents($this->worktree.'/composer.json', json_encode($composer, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR)."\n");
-        } elseif ($this->mode === 'merge') {
-            // Simulate the engine resolving a merge conflict: merge the shared repository's moved
-            // `master` into the branch with the explicit `#<N>: resolve merge conflict with <base>`
-            // subject the prompt requires (never the default "Merge branch …" subject).
-            preg_match('/issue number is (\d+)/', $prompt, $match);
-            $issue = $match[1] ?? '7';
-            $this->git(['merge', '-m', '#'.$issue.': resolve merge conflict with master', 'master']);
+        } elseif ($this->mode === 'resolve') {
+            // Simulate the engine resolving the worker-produced conflict markers (never merging,
+            // rebasing, squashing or resetting): when the worker's no-commit merge left conflict markers
+            // in `coder.txt`, write a resolved content and stage it. A clean merge leaves nothing to do.
+            $conflict = is_file($this->worktree.'/coder.txt') ? (string) file_get_contents($this->worktree.'/coder.txt') : '';
+            if (str_contains($conflict, '<<<<<<<')) {
+                file_put_contents($this->worktree.'/coder.txt', "resolved\n");
+                $this->git(['add', 'coder.txt']);
+            }
         } elseif ($this->mode === 'merge_default') {
             // Simulate the engine merging the base with the default "Merge …" subject (no `#<N>:` prefix)
             // — the merge-commit subject-gate exemption every fix run must honour.
@@ -89,9 +91,10 @@ final class FakeCoderRunner implements AgentRunner
             $this->git(['switch', '-q', '-']);
             $this->git(['merge', '-m', 'Merge smuggled', 'evil']);
         } elseif ($this->mode === 'rebase') {
-            // Simulate the engine rebasing instead of merging: HEAD becomes a linear commit with no second
-            // parent, so the worker's topology guard must escalate the resolution to unresolvable.
-            $this->git(['rebase', 'master']);
+            // Simulate the engine resetting the branch to the base instead of leaving the worker's merge
+            // (the engine's old rebase escape hatch): HEAD becomes a linear commit with no second parent,
+            // so the worker's topology guard must escalate the resolution as unresolvable.
+            $this->git(['reset', '--hard', 'master']);
         } elseif ($this->mode === 'tamper') {
             $composer = json_decode((string) file_get_contents($this->worktree.'/composer.json'), true, 512, JSON_THROW_ON_ERROR);
             $composer['scripts']['test'] = 'true';
