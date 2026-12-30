@@ -5,12 +5,26 @@ declare(strict_types=1);
 namespace GpsLab\WorkspaceAssistant\Coder\Publication;
 
 use GpsLab\WorkspaceAssistant\Coder\Github\IdentityRouter;
+use GpsLab\WorkspaceAssistant\Coder\Github\PullRequestMergeability;
 use GpsLab\WorkspaceAssistant\Coder\PublicationRequest;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 
-/** Remote terminal reconciliation and author cancellation for standalone coder jobs. */
+/** Remote terminal reconciliation, conflict recovery and author cancellation for standalone coder jobs. */
 final readonly class LifecycleController
 {
+    /**
+     * The CI classifications that park a job in `awaiting_action` until a human resolves a merge
+     * conflict and pushes a new head. Only these are auto-resumed; other `awaiting_action` causes
+     * (e.g. `no_success`) need a human decision and are never resumed here.
+     *
+     * @var list<string>
+     */
+    private const array MERGE_CONFLICT_CLASSIFICATIONS = [
+        'merge_conflict_fetch_failed',
+        'merge_conflict_unresolvable',
+        'merge_conflict_ceiling',
+    ];
+
     /** @var \Closure():int */
     private \Closure $clock;
 
@@ -63,6 +77,13 @@ final readonly class LifecycleController
         if (($issue['state'] ?? 'open') === 'closed') {
             return $this->finish($request, Store::CANCELLED, 'issue closed');
         }
+        // A merge-conflict `awaiting_action` job whose pull request head advanced (a human resolved the
+        // conflict and pushed a new head) and is no longer conflicted resumes the CI/review loop. This
+        // runs after the terminal checks, so a resolved-then-merged/closed PR is never re-opened.
+        if ($job['state'] === Store::AWAITING_ACTION && $pr !== null
+            && $this->recoverConflictResolution($request, $job, $pr)) {
+            return Store::WAITING_CI_REVIEW;
+        }
 
         return null;
     }
@@ -94,5 +115,44 @@ final readonly class LifecycleController
     {
         return $this->store->controllerLease($request->jobId, $request->workerId)['token']
             ?? throw new \RuntimeException('The coder job is not owned by the controller.');
+    }
+
+    /**
+     * Resume a merge-conflict `awaiting_action` job whose pull request head advanced past the stored
+     * `current_head` (SHA inequality, not git ancestry — a force-push after a manual resolution is a
+     * valid new head) and is no longer conflicted. The transition is a single atomic write of both the
+     * state and the new head, so a subsequent fix run's stale-head guard sees a consistent base head.
+     *
+     * @param array<string, mixed> $job
+     * @param array<string, mixed> $pr
+     */
+    private function recoverConflictResolution(PublicationRequest $request, array $job, array $pr): bool
+    {
+        if (!in_array((string) ($job['diagnostics']['ci']['classification'] ?? null), self::MERGE_CONFLICT_CLASSIFICATIONS, true)) {
+            return false;
+        }
+        $head = self::sha($pr['head']['sha'] ?? null);
+        $current = self::sha($job['current_head'] ?? null);
+        if ($head === null || $current === null || hash_equals($current, $head)) {
+            return false;
+        }
+        if (PullRequestMergeability::isConflicted($pr)) {
+            return false;
+        }
+        // Fetch the human's pushed head into the shared object store before the transition, so the
+        // worker's first fix run after recovery can reset the stale branch to it. A transient fetch
+        // failure leaves the recovery incomplete and is retried on the next poll, never half-applied.
+        try {
+            $this->clients->forAction(IdentityRouter::FETCH)->fetch((string) $job['repository'], $request->branch, $request->worktree);
+        } catch (\Throwable) {
+            return false;
+        }
+
+        return $this->store->recoverConflictResolution($request->jobId, $request->workerId, $this->controllerToken($request), $head, ($this->clock)());
+    }
+
+    private static function sha(mixed $value): ?string
+    {
+        return is_string($value) && $value !== '' ? strtolower($value) : null;
     }
 }

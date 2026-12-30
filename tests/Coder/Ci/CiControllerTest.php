@@ -668,6 +668,38 @@ final class CiControllerTest extends PublicationTestCase
         self::assertFalse($job['fix_run_requested']);
     }
 
+    public function testRecoveryResetsTheConflictAttemptCountForANewConflict(): void
+    {
+        $request = $this->publishedJob();
+        $config = new CiConfig(conflictResolveAttempts: 1);
+
+        // A prior conflict-resolution attempt already exhausted the ceiling for this job, so the first
+        // conflict escalates straight to awaiting_action with the "attempt limit" message.
+        $prior = str_repeat('a', 40);
+        $this->store->beginPublication('acme/repo', 'ci-conflict-resolve:'.$request->jobId.':'.$prior, $request->jobId, 'conflict_resolve', ['head' => $prior], $this->now);
+        $this->store->confirmPublication('acme/repo', 'ci-conflict-resolve:'.$request->jobId.':'.$prior, ['head' => $prior], $this->now);
+        $this->transport->pullRequests['acme/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'dirty';
+        self::assertSame(Store::AWAITING_ACTION, $this->ci($config)->poll($request));
+        self::assertSame('merge_conflict_ceiling', $this->store->job($request->jobId)['diagnostics']['ci']['classification'] ?? null);
+
+        // A human resolves the conflict and pushes a new head; recovery resets the attempt counter.
+        $newHead = str_repeat('c', 40);
+        $this->transport->pullRequests['acme/repo#70']['head']['sha'] = $newHead;
+        $this->transport->pullRequests['acme/repo#70']['mergeable'] = true;
+        $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'blocked';
+        $token = $this->store->controllerLease($request->jobId, $request->workerId)['token'] ?? null;
+        self::assertNotNull($token);
+        self::assertTrue($this->store->recoverConflictResolution($request->jobId, $request->workerId, $token, $newHead, $this->now));
+
+        // A new conflict on the recovered head gets a fresh attempt instead of being pre-ceiling'd.
+        $this->transport->pullRequests['acme/repo#70']['mergeable'] = false;
+        $this->transport->pullRequests['acme/repo#70']['mergeable_state'] = 'dirty';
+        self::assertSame(Store::RUNNING, $this->ci($config)->poll($request));
+        self::assertSame('merge_conflict', $this->store->job($request->jobId)['diagnostics']['ci']['classification'] ?? null);
+        self::assertTrue($this->store->job($request->jobId)['fix_run_requested'] ?? false);
+    }
+
     public function testMarkReadyRechecksMergeabilityAgainstBaseMove(): void
     {
         $request = $this->publishedJob();
