@@ -215,6 +215,31 @@ SHELL;
     }
 
     /**
+     * Fail closed when the merge the engine was supposed to resolve is not fully resolved. The topology
+     * guard ({@see verifyMergeConflictResolution()}) checks only parents, never content, so without this
+     * the worker would commit the `<<<<<<<`/`=======`/`>>>>>>>` markers verbatim when the engine exits
+     * `done` without resolving a file (or `git add`s an unresolved file). An unmerged path — or a staged
+     * leftover conflict marker — is a deterministic violation, escalated to `awaiting_action`, never a
+     * transient git failure.
+     *
+     * @param \Closure():void|null $onTick
+     */
+    public function assertMergeResolved(string $path, ?\Closure $onTick = null): void
+    {
+        // A conflicted file the engine never `git add`ed stays unmerged in the index.
+        $unmerged = Process::run(['git', 'diff', '--name-only', '--diff-filter=U'], $path, 30, $this->environment, $onTick);
+        if ($unmerged['exit'] !== 0 || trim($unmerged['stdout']) !== '') {
+            throw new MergeConflictUnresolvable('The merge conflict was not resolved: unmerged paths remain; history will not be committed with conflict markers.');
+        }
+        // A conflicted file the engine `git add`ed without editing keeps its markers; `git diff --check`
+        // reports them as "leftover conflict marker" (exit 2, not a git fatal).
+        $check = Process::run(['git', 'diff', '--cached', '--check'], $path, 30, $this->environment, $onTick);
+        if (str_contains($check['stdout'], 'leftover conflict marker')) {
+            throw new MergeConflictUnresolvable('The merge conflict was not resolved: a leftover conflict marker remains in the staged merge; history will not be committed with conflict markers.');
+        }
+    }
+
+    /**
      * Verify a base merge after the engine merged the base. The controller (not the engine, not the
      * worker) fetched the base ref from origin over HTTPS into the shared `.git`, and this requires the
      * merged base to lie on that already-fetched lineage, so an engine-authored commit smuggled in as the

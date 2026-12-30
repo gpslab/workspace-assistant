@@ -72,6 +72,9 @@ final class FakeCoderRunner implements AgentRunner
                 file_put_contents($this->worktree.'/coder.txt', "resolved\n");
                 $this->git(['add', 'coder.txt']);
             }
+        } elseif ($this->mode === 'unresolved') {
+            // Simulate the engine exiting `done` without resolving a conflict: it leaves the worker's
+            // conflict markers untouched, so the worker must fail closed instead of committing them.
         } elseif ($this->mode === 'merge_default') {
             // Simulate the engine merging the base with the default "Merge …" subject (no `#<N>:` prefix)
             // — the merge-commit subject-gate exemption every fix run must honour.

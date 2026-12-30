@@ -227,12 +227,7 @@ final class Worker
 
             $contract = CheckContract::forRepository($path, $diagnostics, $tick);
             $runDirectory = $this->config->stateDir.'/coder-runs/'.$runId;
-            // Whether the engine ran in this execution: a fresh run runs it, while a resume honours the
-            // completion markers (`engine_complete`, `checks`, `local_commit`) of its own interrupted
-            // attempt. Only a run that actually executed the engine re-runs the full final checks.
-            $ranEngine = false;
             if (($diagnostics['engine_complete'] ?? false) !== true) {
-                $ranEngine = true;
                 $prompt = $diagnostics['prompt'] ?? null;
                 if (!is_string($prompt) || trim($prompt) === '') {
                     throw new \RuntimeException('A leased fixture job must carry a non-empty diagnostics.prompt.');
@@ -302,19 +297,23 @@ final class Worker
                 // head so reconcile(), changedFiles() and DiffGuard diff only the coder's own commits
                 // plus the merge commit — never the foreign base commits the merge brought in.
                 if ($isMergeConflictRun) {
-                    // The worker owns the commit; the engine only resolved and staged. The secret scan is
-                    // skipped for the merge commit: its staged diff is the whole base delta, which was
-                    // already scanned when the base's commits were published.
+                    // The worker owns the commit; the engine only resolved and staged. Fail closed
+                    // first: an unresolved conflict (an unmerged path or a staged leftover marker) must
+                    // never be committed verbatim — the topology guard below checks parents, not content.
                     $mergeEvidence = self::mergeConflictEvidence($job);
-                    $mergeCommit = $this->worktrees->commit($path, '#'.$issueNumber.': resolve merge conflict with '.$mergeEvidence['base_ref'], $tick, skipSecretScan: true);
-                    $head = $mergeCommit['head'];
-                    $diagnostics['local_commit'] = $mergeCommit;
                     try {
+                        $this->worktrees->assertMergeResolved($path, $tick);
+                        // The secret scan is skipped for the merge commit: its staged diff is the whole
+                        // base delta, which was already scanned when the base's commits were published.
+                        $mergeCommit = $this->worktrees->commit($path, '#'.$issueNumber.': resolve merge conflict with '.$mergeEvidence['base_ref'], $tick, skipSecretScan: true);
+                        $head = $mergeCommit['head'];
+                        $diagnostics['local_commit'] = $mergeCommit;
                         $merge = $this->worktrees->verifyMergeConflictResolution($path, $mergeEvidence['head'], $mergeEvidence['base'], $mergeEvidence['base_ref'], 'HEAD', $tick);
                     } catch (MergeConflictUnresolvable $e) {
-                        // A conflict the engine cannot resolve without dropping a side (or a rebase/reset)
-                        // falls back to `awaiting_action`; only there does a human decide. A transient git
-                        // failure is a plain RuntimeException and propagates to the retry path, never here.
+                        // A conflict the engine cannot resolve without dropping a side (or a rebase/reset,
+                        // or a leftover marker) falls back to `awaiting_action`; only there does a human
+                        // decide. A transient git failure is a plain RuntimeException and propagates to the
+                        // retry path, never here.
                         return $this->escalateUnresolvableMerge($lease, $diagnostics, $e->getMessage(), $runId, $branch, $path, $head, $sessionId, $jobId);
                     }
                     $prepared['base_head'] = $merge['base_head'];
@@ -371,14 +370,13 @@ final class Worker
 
             // A commit is needed when the engine left its changes uncommitted (a fresh run, or a crash
             // between the engine and the commit that a resume must finish). The full final checks run
-            // whenever the engine ran in this execution or a commit is still needed, so a merge-conflict
-            // run (which commits inside the engine block) still runs them, and a resume that already
-            // committed and recorded them skips both.
-            $runFullChecks = !isset($diagnostics['checks']['full']) && (!isset($diagnostics['local_commit']) || $ranEngine);
+            // whenever they have not yet been recorded, so a merge-conflict run (which commits inside the
+            // engine block) and a resume that committed before recording them both still run them; a
+            // resume that already committed and recorded them skips both. The guards are idempotent.
             if (!isset($diagnostics['local_commit']) && !isset($diagnostics['checks']['targeted'])) {
                 throw new \RuntimeException('The completed engine run has no targeted implementation check report.');
             }
-            if ($runFullChecks) {
+            if (!isset($diagnostics['checks']['full'])) {
                 $diagnostics['phase'] = 'full_checks';
                 $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Running full final checks');
                 $fullGroup = 0;

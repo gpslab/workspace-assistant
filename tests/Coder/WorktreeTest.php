@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Tests\Coder;
 
+use GpsLab\WorkspaceAssistant\Coder\MergeConflictUnresolvable;
 use GpsLab\WorkspaceAssistant\Coder\Process;
 use GpsLab\WorkspaceAssistant\Coder\Worktree;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -11,6 +12,7 @@ use PHPUnit\Framework\TestCase;
 
 #[CoversClass(Worktree::class)]
 #[CoversClass(Process::class)]
+#[CoversClass(MergeConflictUnresolvable::class)]
 final class WorktreeTest extends TestCase
 {
     private string $root;
@@ -734,6 +736,47 @@ final class WorktreeTest extends TestCase
 
         self::assertTrue($commit['committed'], 'A base-commit token-like string must not false-positive the merge commit.');
         self::assertSame($this->git($path, ['rev-parse', 'origin/master']), $this->git($path, ['rev-parse', 'HEAD^2']));
+    }
+
+    public function testAssertMergeResolvedRejectsAnUnmergedPath(): void
+    {
+        $this->seedOrigin();
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(68, 680);
+        $path = $prepared['path'];
+        file_put_contents($path.'/coder.txt', "coder\n");
+        $worktrees->commit($path, '#680: implement');
+        file_put_contents($this->repository.'/coder.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base changes coder.txt']);
+        $this->pushOriginMaster();
+
+        // The worker merges (conflict) and the engine leaves the file unmerged, never `git add`ing it.
+        self::assertTrue($worktrees->mergeBaseNoCommit($path, 'master'), 'The merge must conflict.');
+        $this->expectException(MergeConflictUnresolvable::class);
+        $this->expectExceptionMessage('unmerged paths remain');
+        $worktrees->assertMergeResolved($path);
+    }
+
+    public function testAssertMergeResolvedRejectsAStagedConflictMarker(): void
+    {
+        $this->seedOrigin();
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(69, 690);
+        $path = $prepared['path'];
+        file_put_contents($path.'/coder.txt', "coder\n");
+        $worktrees->commit($path, '#690: implement');
+        file_put_contents($this->repository.'/coder.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base changes coder.txt']);
+        $this->pushOriginMaster();
+
+        // The engine `git add`s the conflicted file without editing it, staging the markers verbatim.
+        self::assertTrue($worktrees->mergeBaseNoCommit($path, 'master'), 'The merge must conflict.');
+        $this->git($path, ['add', 'coder.txt']);
+        $this->expectException(MergeConflictUnresolvable::class);
+        $this->expectExceptionMessage('leftover conflict marker');
+        $worktrees->assertMergeResolved($path);
     }
 
     public function testTrailerWithShellMetacharactersLandsVerbatimAndIsNotExecuted(): void
