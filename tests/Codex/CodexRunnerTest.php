@@ -158,8 +158,9 @@ final class CodexRunnerTest extends TestCase
         $homes = glob($this->root.'/state/codex-*') ?: [];
         self::assertCount(1, $homes);
         $home = $homes[0].'/home';
+        // The home is under STATE_DIR (never a temp-directory fallback); the renderer test pins the
+        // "never /tmp" path itself, since this test's STATE_DIR lives under sys_get_temp_dir().
         self::assertStringStartsWith($this->root.'/state/codex-', $home);
-        self::assertStringNotContainsString('/tmp', $home);
         self::assertFileExists($home.'/config.toml');
         self::assertFileExists($home.'/instructions.md');
         self::assertFileExists($home.'/agents/critic.toml');
