@@ -796,15 +796,17 @@ classes:
   the comparison reads durable state and survives a process restart.
 
 Every classified terminal stop stores two distinct fields: `diagnostics.failure.reason` stays the
-machine token (`budget_exhausted`, `not_retryable`, `diagnosis_failed`, `plateau`, `ceiling`, …) as the
-stable identifier written centrally by `Worker::terminalFailure()`, while `last_error` carries the
-human-readable sentence shown to the author. A diagnosed stop stores the LLM's one-line `Reason` for a
-`not_retryable` / plateau / ceiling stop, or the failure the diagnosis could not make sense of for a
-`diagnosis_failed` stop. `last_error` is what `LabelReconciler::dropReason()` posts and `Coder\Status`
-reports; nothing keys on its value. For a diagnosed stop the author sees the sentence, but the
-rule-layer and self-heal stops (`budget_exhausted`, `long_term_limit`, `environmental`,
-`self_heal_failed`) carry no `humanReason`, and an empty sentence falls back to the machine token, so
-those still show the token.
+machine token (`budget_exhausted`, `not_retryable`, `diagnosis_failed`, `plateau`, `ceiling`,
+`environmental`, `self_heal_failed`, …) as the stable identifier written centrally by
+`Worker::terminalFailure()`, while `last_error` carries the human-readable sentence shown to the author.
+A diagnosed stop stores the LLM's one-line `Reason` for a `not_retryable` / plateau / ceiling stop, or
+the failure the diagnosis could not make sense of for a `diagnosis_failed` stop; the rule layer
+(`budget_exhausted`, `long_term_limit`, `window_exhausted`, `rate_limit_exhausted`,
+`forge_failure_exhausted`) and the self-heal terminals (`environmental`, `self_heal_failed`) store a
+fixed `FailureAction::$humanReason` sentence. `last_error` is what `LabelReconciler::dropReason()` posts
+and `Coder\Status` reports; nothing keys on its value. When no sentence is set (or it is empty), the
+machine token is used, so `last_error` is never empty. The Telegram notification (`notificationText()`)
+is a separate, fuller proactive sentence and is deliberately not reconciled with `last_error`.
 
 The diagnosis runs in an empty scratch directory (never the job worktree) and read-only: Claude runs
 under `--permission-mode plan`, and every engine carries the `WORKSPACE_ASSISTANT_DIAGNOSIS` marker,

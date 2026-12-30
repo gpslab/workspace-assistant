@@ -107,7 +107,14 @@ final class FakeCoderRunner implements AgentRunner
         } elseif ($this->mode === 'php') {
             mkdir($this->worktree.'/src', 0700, true);
             file_put_contents($this->worktree.'/src/Fixture.php', "<?php\nfinal class Fixture {}\n");
-        } elseif (!in_array($this->mode, ['block', 'crash', 'quota', 'rate', 'env', 'claude', 'timeout', 'code', 'unknown'], true)) {
+        } elseif ($this->mode === 'env_break') {
+            // Simulate a self-heal whose restore cannot succeed: the engine removes the worktree's gitdir
+            // link before reporting the environmental error, so the worker's self-heal `prepare()` fails
+            // closed and the job reaches the `self_heal_failed` terminal.
+            if (is_file($this->worktree.'/.git')) {
+                unlink($this->worktree.'/.git');
+            }
+        } elseif (!in_array($this->mode, ['block', 'crash', 'quota', 'rate', 'env', 'env_break', 'claude', 'timeout', 'code', 'unknown'], true)) {
             file_put_contents($this->worktree.'/coder.txt', $prompt."\n");
         }
 
@@ -122,7 +129,7 @@ final class FakeCoderRunner implements AgentRunner
 
         if ($this->mode === 'forge_checks') {
             $this->forgeTargetedCheckReport($prompt);
-        } elseif ($this->mode !== 'skip_checks' && !in_array($this->mode, ['expire', 'block', 'crash', 'quota', 'rate', 'env', 'claude', 'timeout', 'code', 'unknown'], true)) {
+        } elseif ($this->mode !== 'skip_checks' && !in_array($this->mode, ['expire', 'block', 'crash', 'quota', 'rate', 'env', 'env_break', 'claude', 'timeout', 'code', 'unknown'], true)) {
             $this->runTargetedChecks($prompt, $this->mode === 'tolerate_targeted_failure');
             $checkLog = getenv('CODER_TEST_CHECK_LOG');
             if (is_string($checkLog) && $checkLog !== '') {
@@ -250,6 +257,7 @@ final class FakeCoderRunner implements AgentRunner
             'quota' => new RunAnswer(true, 'Engine finished.', 'coder-session-1', limitClass: 'quota', errorText: 'You exceeded your current quota.'),
             'rate' => new RunAnswer(true, 'Engine finished.', 'coder-session-1', limitClass: 'rate', errorText: 'Rate limit reached, please retry later.'),
             'env' => new RunAnswer(true, 'Engine finished.', 'coder-session-1', errorText: '.git/config: Permission denied'),
+            'env_break' => new RunAnswer(true, 'Engine finished.', 'coder-session-1', errorText: '.git/config: Permission denied'),
             // The default Claude engine's real failure shape: `isError` with only `text`, no
             // `errorText`/`limitClass`/`errorClass` (RunAnswer::fromJson() never sets them).
             'claude' => new RunAnswer(true, "You've hit your session limit · resets 3pm (UTC)", 'coder-session-1'),

@@ -515,9 +515,6 @@ final class Worker
         $carry = ($previous['class'] ?? null) === $failure->class ? $previous : [];
         $action = $this->failures->action($failure, $this->config->engine, ($this->clock)(), $carry);
         $diagnostics['failure'] = array_merge(['class' => $failure->class], $action->state);
-        if ($action->reason !== null) {
-            $diagnostics['failure']['reason'] = $action->reason;
-        }
 
         if ($action->kind === FailureAction::DIAGNOSE) {
             return $this->handleDiagnosableFailure($job, $lease, $diagnostics, $failure, $errorText ?? '', $runId, $branch, $path, $head, $sessionId, $tick);
@@ -846,7 +843,7 @@ final class Worker
         if (($diagnostics['failure']['self_healed'] ?? false) === true) {
             return $this->terminalFailure(
                 $job, $lease, $diagnostics,
-                new FailureAction(FailureAction::TERMINAL, reason: 'environmental', notifyKind: Failure::ENVIRONMENTAL),
+                new FailureAction(FailureAction::TERMINAL, reason: 'environmental', humanReason: 'Could not self-heal the environment after a restore.', notifyKind: Failure::ENVIRONMENTAL),
                 $runId, $branch, $path, $head, $sessionId,
             );
         }
@@ -861,7 +858,7 @@ final class Worker
 
             return $this->terminalFailure(
                 $job, $lease, $diagnostics,
-                new FailureAction(FailureAction::TERMINAL, reason: 'self_heal_failed', notifyKind: Failure::ENVIRONMENTAL),
+                new FailureAction(FailureAction::TERMINAL, reason: 'self_heal_failed', humanReason: 'Could not self-heal the environment: '.$e->getMessage(), notifyKind: Failure::ENVIRONMENTAL),
                 $runId, $branch, $path, $head, $sessionId,
             );
         }

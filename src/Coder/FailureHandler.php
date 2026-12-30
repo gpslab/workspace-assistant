@@ -49,11 +49,13 @@ final class FailureHandler
             Failure::QUOTA => new FailureAction(
                 FailureAction::TERMINAL,
                 reason: 'budget_exhausted',
+                humanReason: 'Provider quota/budget exhausted — top up the balance to resume.',
                 notifyKind: Failure::QUOTA,
             ),
             Failure::LONG_LIMIT => new FailureAction(
                 FailureAction::TERMINAL,
                 reason: 'long_term_limit',
+                humanReason: 'Long-term provider limit exhausted (weekly/monthly).',
                 notifyKind: Failure::LONG_LIMIT,
             ),
             Failure::WINDOW => $this->windowAction($failure, $engine, $now, $state),
@@ -86,6 +88,7 @@ final class FailureHandler
             return new FailureAction(
                 FailureAction::TERMINAL,
                 reason: 'window_exhausted',
+                humanReason: 'Rolling usage window did not reset in time.',
                 notifyKind: Failure::WINDOW,
             );
         }
@@ -109,6 +112,7 @@ final class FailureHandler
             return new FailureAction(
                 FailureAction::TERMINAL,
                 reason: 'rate_limit_exhausted',
+                humanReason: 'Repeatedly rate-limited (HTTP 429).',
                 notifyKind: Failure::RATE,
             );
         }
@@ -134,6 +138,7 @@ final class FailureHandler
             return new FailureAction(
                 FailureAction::TERMINAL,
                 reason: 'forge_failure_exhausted',
+                humanReason: 'Could not authenticate to the forge after repeated retries.',
                 notifyKind: Failure::FORGE,
             );
         }
