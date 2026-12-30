@@ -650,11 +650,94 @@ final class WorkerTest extends TestCase
 
         self::assertNotNull($result);
         self::assertSame(LocalResult::FAILED, $result->status);
-        self::assertSame(Store::FAILED, $this->store->job($id)['state'] ?? null);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state']);
+        self::assertSame('cannot be fixed', $job['last_error'], 'The reconciler posts the LLM reason, not the machine token.');
+        self::assertSame('not_retryable', $job['diagnostics']['failure']['reason'] ?? null, 'The machine token stays in diagnostics.failure.reason.');
         $notifications = $this->store->unsentNotifications();
         self::assertCount(1, $notifications);
         self::assertSame('code', $notifications[0]['kind']);
         self::assertStringContainsString('cannot be fixed', $notifications[0]['text']);
+    }
+
+    public function testDiagnosisFailureStoresTheHumanReasonAndTheMachineToken(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = fn (string $worktree): AgentRunner => new RecordingDiagnosisRunner(
+            $this->logDir,
+            new RunAnswer(true, 'The diagnosis engine crashed.', null, errorText: 'diagnosis crashed'),
+        );
+
+        $result = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state']);
+        self::assertSame('diagnosis crashed', $job['last_error'], 'The diagnosis failure stores the human reason, not the token.');
+        self::assertSame('diagnosis_failed', $job['diagnostics']['failure']['reason'] ?? null, 'The machine token is written centrally in terminalFailure.');
+    }
+
+    public function testUnparseableDiagnosisStoresTheEngineErrorAsTheHumanReason(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = fn (string $worktree): AgentRunner => new RecordingDiagnosisRunner(
+            $this->logDir,
+            new RunAnswer(false, 'not a diagnosis', null),
+        );
+
+        $result = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state']);
+        self::assertSame('The coder engine failed.', $job['last_error'], 'An unparseable diagnosis stores the engine error, not the token.');
+        self::assertSame('diagnosis_failed', $job['diagnostics']['failure']['reason'] ?? null, 'The machine token is written centrally in terminalFailure.');
+    }
+
+    public function testUnknownFailureWithNoErrorTextFallsBackToTheMachineToken(): void
+    {
+        $id = $this->enqueue();
+        $diagnosis = fn (string $worktree): AgentRunner => new RecordingDiagnosisRunner(
+            $this->logDir,
+            new RunAnswer(false, 'not a diagnosis', null),
+        );
+
+        $result = $this->worker(mode: 'unknown', diagnosis: $diagnosis)->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state']);
+        self::assertSame('diagnosis_failed', $job['last_error'], 'An empty human reason falls back to the machine token, never an empty last_error.');
+        self::assertSame('diagnosis_failed', $job['diagnostics']['failure']['reason'] ?? null);
+    }
+
+    public function testEnvironmentalDiagnosisFallsBackToTheDiagnosisFailedTokenWithTheEngineError(): void
+    {
+        $id = $this->enqueue();
+        // A diagnosis that fails with an environmental error is re-classified to the rule layer, whose
+        // SELF_HEAL action is neither TERMINAL nor PARK, so `applyRuleAction()` fails closed to a
+        // `diagnosis_failed` terminal stop carrying the original engine error as the human reason.
+        $diagnosis = fn (string $worktree): AgentRunner => new RecordingDiagnosisRunner(
+            $this->logDir,
+            new RunAnswer(true, 'The diagnosis engine failed.', null, errorText: '.git/config: Permission denied'),
+        );
+
+        $result = $this->worker(mode: 'code', diagnosis: $diagnosis)->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state']);
+        self::assertSame('The coder engine failed.', $job['last_error'], 'The fallback stores the original engine error, not the token.');
+        self::assertSame('diagnosis_failed', $job['diagnostics']['failure']['reason'] ?? null, 'The machine token is still diagnosis_failed.');
     }
 
     public function testNotRetryableVerdictWithAConcreteFixIsRetriedAndPreservesTheOriginalVerdict(): void
@@ -742,6 +825,7 @@ final class WorkerTest extends TestCase
         self::assertNotNull($job);
         self::assertSame(Store::FAILED, $job['state'], 'The same signature twice in a row stops.');
         self::assertSame('plateau', $job['diagnostics']['failure']['reason'] ?? null);
+        self::assertSame('a missing import', $job['last_error'] ?? null, 'The plateau stores the attempt reason, not the machine token.');
         self::assertSame(2, $this->store->attemptCount($id));
 
         $notifications = $this->store->unsentNotifications();
@@ -798,6 +882,7 @@ final class WorkerTest extends TestCase
         self::assertNotNull($job);
         self::assertSame(Store::FAILED, $job['state']);
         self::assertSame('ceiling', $job['diagnostics']['failure']['reason'] ?? null);
+        self::assertSame('a missing import', $job['last_error'] ?? null, 'The ceiling stores the attempt reason, not the machine token.');
         self::assertSame(4, $this->store->attemptCount($id));
 
         $notifications = $this->store->unsentNotifications();
