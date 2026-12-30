@@ -91,7 +91,7 @@ visible in the next run of another. Sub-repositories under `SUBREPOS_DIR` are st
 
 Besides chatting with a repository, the bot can carry work from an idea to a merged pull request. Claude
 handles the steps that need judgement, the `Orchestrator` (the bot's own code) handles the
-deterministic ones, an external executor ([coder](https://github.com/openronin/openronin)) writes
+deterministic ones, the built-in coder ([coder](.claude-docs/coder.md)) writes
 the code, and the author keeps the decisions that must stay human.
 
 ```
@@ -218,7 +218,7 @@ against Kimi Code **2.7.2** (its `wire.jsonl` protocol version `1.5`).
 
 ### Recommended
 
-- [coder](https://github.com/openronin/openronin) — the implementer that [epics](EPICS.md) hand tasks to:
+- [coder](.claude-docs/coder.md) — the implementer that [epics](EPICS.md) hand tasks to:
   it picks up issues labelled `coder:do-it`, asks clarifying questions, opens pull requests and
   answers review comments. Epics rely on it; regular chat with the bot does not.
 - [claude-memory-3layer](https://github.com/openronin/claude-memory-3layer) — in-repo memory for Claude
