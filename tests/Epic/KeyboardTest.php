@@ -430,10 +430,11 @@ final class KeyboardTest extends TestCase
     {
         $this->db->epicCreate('cur', self::CHAT, self::THREAD, [['task' => 'a#1', 'after' => []]], []);
 
-        $bot = $this->coderBot();
+        // Constructing the Bot with the routing configured must not throw even though a running epic
+        // contains the coder-routed repository.
+        $this->coderBot();
 
         self::assertSame('running', $this->db->epicGet('cur')['status'] ?? null);
-        self::assertNotNull($bot);
     }
 
     public function testGoStartsTheEpicLikeTheTextCommand(): void
