@@ -88,6 +88,7 @@ SHELL;
             $baseHead = $storedBaseHead;
         }
 
+        $this->makeGitDirGroupWritable($path, $onTick);
         $this->configureAuthor($path, $onTick);
         $this->configureCommitTrailers($path, $onTick);
         $this->reconcile($path, $branch, $baseHead, $issueNumber, $jobId, $onTick);
@@ -264,6 +265,33 @@ SHELL;
         $result = Process::run(['git', 'merge-base', '--is-ancestor', $ancestor, $descendant], $path, 30, $this->environment, $onTick);
         if ($result['exit'] !== 0) {
             throw new MergeConflictUnresolvable("The merge conflict resolution dropped {$label}; history will not be rewritten.");
+        }
+    }
+
+    /**
+     * The controller's merge-conflict pre-fetch runs with cwd = worktree and writes the transient
+     * `FETCH_HEAD` into the worktree gitdir (`.git/worktrees/<id>`). `git worktree add` creates that
+     * directory under the worker's umask (022), so it is owner-write-only (mode 2755); the controller
+     * (a different OS user in the shared group, not the owner) then cannot write `FETCH_HEAD` there.
+     * Add the group-write bit so the fetch can create it, matching the already-group-writable
+     * `.git/worktrees` parent (2775). Symbolic `g+w` (not an absolute octal) preserves the setgid and
+     * sticky bits. The chmod is skipped when the bit is already set: only the owner (or root) may call
+     * `chmod(2)`, so a gitdir the worker does not own must not fail `prepare()` when there is nothing to
+     * change, while a worktree created before this fix is still healed on resume. The gitdir is resolved
+     * via `git rev-parse --absolute-git-dir`, not a hardcoded `.git/worktrees/<id>` path.
+     *
+     * @param \Closure():void|null $onTick
+     */
+    private function makeGitDirGroupWritable(string $path, ?\Closure $onTick = null): void
+    {
+        $gitDir = $this->git($path, ['rev-parse', '--absolute-git-dir'], $onTick);
+        $mode = fileperms($gitDir);
+        // Only the owner (or root) may chmod(2); a gitdir whose group-write bit is already set must not
+        // fail prepare() when the worker is not its owner (e.g. a worktree created under an earlier
+        // service user or by hand). Skip the chmod when there is nothing to change.
+        if ($mode === false || (($mode & 0020) === 0 && !@chmod($gitDir, $mode | 0020))) {
+            $error = error_get_last();
+            throw new \RuntimeException('Unable to make the worktree gitdir group-writable: '.$gitDir.($error !== null ? ' ('.$error['message'].')' : ''));
         }
     }
 
