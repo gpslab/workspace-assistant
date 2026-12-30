@@ -21,8 +21,10 @@ use GpsLab\WorkspaceAssistant\Coder\ImplementationChecks;
 use GpsLab\WorkspaceAssistant\Coder\LocalResult;
 use GpsLab\WorkspaceAssistant\Coder\Process;
 use GpsLab\WorkspaceAssistant\Coder\ProcessSupervisor;
+use GpsLab\WorkspaceAssistant\Coder\Publication\CleanupScheduler;
 use GpsLab\WorkspaceAssistant\Coder\Publication\Config as PublicationConfig;
 use GpsLab\WorkspaceAssistant\Coder\Publication\DiffGuard;
+use GpsLab\WorkspaceAssistant\Coder\Publication\LifecycleController;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 use GpsLab\WorkspaceAssistant\Coder\PublicationRequest;
 use GpsLab\WorkspaceAssistant\Coder\Review\Config as ReviewConfig;
@@ -1796,6 +1798,85 @@ final class WorkerTest extends TestCase
         self::assertNotNull($job['controller_worker_id'], 'A fresh controller lease is established.');
     }
 
+    public function testRecoveredConflictFixRunStartsFromTheHumanHeadAndPublishes(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(clock: $clock);
+        $id = $this->enqueueIssue();
+        $first = $worker->runNext();
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $first->status, (string) ($first->details['error'] ?? ''));
+        $request = $first->publicationRequest();
+        self::assertNotNull($request);
+        $this->publicationController($clock)->publish($request, 'Title', 'Body');
+
+        // Escalate to awaiting_action with a merge-conflict classification, leaving the worktree branch
+        // on the coder's original head.
+        $token = $this->store->controllerLease($id, $first->workerId)['token'] ?? null;
+        self::assertNotNull($token);
+        $diagnostics = $this->store->job($id)['diagnostics'] ?? [];
+        $diagnostics['ci'] = ['classification' => 'merge_conflict_ceiling', 'head' => $first->head];
+        self::assertTrue($this->store->transitionWaitingCi(
+            $id, Store::AWAITING_ACTION, $first->workerId, $token, $diagnostics, 'Coder CI: merge_conflict_ceiling', $now,
+        ));
+
+        // The coder branch is pushed to the bare origin, then the base moves and the human merges it into
+        // the branch in their own clone (a foreign author), resolving the conflict and pushing a new head.
+        $this->git($this->repository, ['push', '-q', 'origin', 'coder/job-'.$id]);
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base move']);
+        $this->pushOriginMaster();
+        $human = $this->root.'/human';
+        $this->git($this->root, ['clone', '-q', $this->root.'/origin.git', $human]);
+        $this->git($human, ['checkout', '-q', 'coder/job-'.$id]);
+        $this->git($human, ['-c', 'user.name=Human', '-c', 'user.email=human@example.test', 'merge', '-m', 'Resolve conflict', 'master']);
+        $mergeHead = $this->git($human, ['rev-parse', 'HEAD']);
+        $this->git($human, ['push', '-q', 'origin', 'coder/job-'.$id]);
+
+        // Mirror the human's push in the fake forge and let the recovery fetch actually reach it.
+        $this->transport->branches['example/repo:coder/job-'.$id] = $mergeHead;
+        $this->transport->pullRequests['example/repo#70']['head']['sha'] = $mergeHead;
+        $this->transport->fetchRemote = $this->root.'/origin.git';
+
+        // The lifecycle controller recovers: it fetches the human head and returns the job to CI review.
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->lifecycleController($clock)->poll($request));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state']);
+        self::assertSame($mergeHead, $job['current_head']);
+
+        // CI is red on the human head, so the controller requests a fix run on it.
+        $this->setChecks('example/repo', $mergeHead, [self::checkRun(100, 'failure')], [self::workflowRun(10, 500, 'failure')]);
+        self::assertSame(Store::RUNNING, $this->ciController($clock)->poll($request));
+        self::assertTrue($this->store->job($id)['fix_run_requested'] ?? false);
+
+        // The worker runs the fix run: it must reset the stale branch to the human head (the recovery
+        // fetch made it available), commit on top, and hand back a publishable head.
+        $second = $worker->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
+        self::assertIsString($second->head);
+        self::assertNotSame($first->head, $second->head, 'The fix run must produce a new head.');
+        $path = $this->worktreeDir.'/job-'.$id;
+        self::assertSame(
+            0,
+            Process::run(['git', 'merge-base', '--is-ancestor', $mergeHead, $second->head], $path, 30, getenv())['exit'],
+            'The fix run must start from the human head, not the stale branch.',
+        );
+
+        // The controller can actually publish the new head: the pushed head is an ancestor, so the
+        // push gate passes instead of rejecting the foreign remote head.
+        $publishedRequest = $second->publicationRequest();
+        self::assertNotNull($publishedRequest);
+        $published = $this->publicationController($clock)->publish($publishedRequest, 'Title', 'Body');
+        self::assertSame(70, $published['pull_request']['number']);
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($id)['state'] ?? null);
+    }
+
     public function testMergeConflictFixRunFailsOnGitFailureInsteadOfEscalating(): void
     {
         // No origin is seeded and the controller never pre-fetched `origin/master`: the worker's
@@ -2763,6 +2844,15 @@ final class WorkerTest extends TestCase
     {
         return new ReviewController(
             $this->store, $this->clients, $this->publicationController($clock), new ReviewTrust('human', $this->clients), new ReviewConfig(),
+            $clock ?? time(...),
+        );
+    }
+
+    private function lifecycleController(?\Closure $clock = null): LifecycleController
+    {
+        return new LifecycleController(
+            $this->store, $this->clients, $this->publicationController($clock),
+            new CleanupScheduler($this->store, $this->repository, $this->worktreeDir),
             $clock ?? time(...),
         );
     }
