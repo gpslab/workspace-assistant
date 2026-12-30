@@ -29,6 +29,9 @@ final readonly class ModelChoice
     /** What `/stats` and `/model` show instead of an empty KIMI_MODEL: Kimi takes the model of its own config. */
     private const string KIMI_DEFAULT_MODEL = 'default model of Kimi';
 
+    /** What `/stats` and `/model` show instead of an empty CODEX_MODEL: Codex takes the model of its own config. */
+    private const string CODEX_DEFAULT_MODEL = 'default model of Codex';
+
     /** The source phrase of the pin for `model.level_pinned` on a Claude instance (a `--model` in CLAUDE_EXTRA_ARGS). */
     private const string SOURCE_LEVEL_EXTRA_ARGS = 'CLAUDE_EXTRA_ARGS';
 
@@ -37,6 +40,9 @@ final readonly class ModelChoice
 
     /** The source of the pin on a Kimi instance. */
     private const string SOURCE_KIMI = 'KIMI_MODEL';
+
+    /** The source of the pin on a Codex instance. */
+    private const string SOURCE_CODEX = 'CODEX_MODEL';
 
     public function __construct(private Config $config, private Database $db)
     {
@@ -204,6 +210,9 @@ final readonly class ModelChoice
         if ($this->config->isKimi()) {
             return $this->config->kimiModel !== '' ? $this->config->kimiModel : self::KIMI_DEFAULT_MODEL;
         }
+        if ($this->config->isCodex()) {
+            return $this->config->codexModel !== '' ? $this->config->codexModel : self::CODEX_DEFAULT_MODEL;
+        }
 
         return $this->config->opencodeModel !== '' ? $this->config->opencodeModel : self::OPENCODE_DEFAULT_MODEL;
     }
@@ -211,13 +220,15 @@ final readonly class ModelChoice
     /**
      * The model variable that pins this instance, or null when the pin comes from a `--model` in
      * CLAUDE_EXTRA_ARGS instead. The variable name is language-neutral, so the text around it stays
-     * translated: `KIMI_MODEL` is passed to the texts exactly like `OPENCODE_MODEL`.
+     * translated: `KIMI_MODEL` and `CODEX_MODEL` are passed to the texts exactly like
+     * `OPENCODE_MODEL`.
      */
     private function pinnedSource(): ?string
     {
         return match (true) {
             $this->config->isOpencode() => self::SOURCE_OPENCODE,
             $this->config->isKimi() => self::SOURCE_KIMI,
+            $this->config->isCodex() => self::SOURCE_CODEX,
             default => null,
         };
     }

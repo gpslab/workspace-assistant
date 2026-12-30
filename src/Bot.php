@@ -16,6 +16,7 @@ use GpsLab\WorkspaceAssistant\Coder\IntakeApi;
 use GpsLab\WorkspaceAssistant\Coder\IntakeController;
 use GpsLab\WorkspaceAssistant\Coder\RoutingGuard;
 use GpsLab\WorkspaceAssistant\Coder\Store as CoderStore;
+use GpsLab\WorkspaceAssistant\Codex\CodexRunner;
 use GpsLab\WorkspaceAssistant\Command\CancelCommand;
 use GpsLab\WorkspaceAssistant\Command\CoderStatusCommand;
 use GpsLab\WorkspaceAssistant\Command\CompactCommand;
@@ -246,6 +247,7 @@ final class Bot implements LoopControl
         ClaudeRunner::purgeRunFiles($this->config->stateDir);
         OpencodeRunner::purgeRunDirs($this->config->stateDir);
         KimiRunner::purgeRunHomes($this->config->stateDir);
+        CodexRunner::purgeRunHomes($this->config->stateDir);
         $this->commandMenu->register();
         $this->recoverQueueOnStart();
         Log::line('started, listening to Telegram...');

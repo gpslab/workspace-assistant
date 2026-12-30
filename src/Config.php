@@ -30,13 +30,16 @@ final class Config
     /** Engine name of an instance that runs Kimi Code instead of Claude Code. */
     public const string ENGINE_KIMI = 'kimi';
 
+    /** Engine name of an instance that runs Codex instead of Claude Code. */
+    public const string ENGINE_CODEX = 'codex';
+
     /**
      * Every value `ENGINE` accepts. The order is the one the startup error and the installer name them
      * in; anything else fails the start ({@see self::fromEnv()}).
      *
      * @var list<string>
      */
-    public const array ENGINES = [self::DEFAULT_ENGINE_FINGERPRINT, self::ENGINE_OPENCODE, self::ENGINE_KIMI];
+    public const array ENGINES = [self::DEFAULT_ENGINE_FINGERPRINT, self::ENGINE_OPENCODE, self::ENGINE_KIMI, self::ENGINE_CODEX];
 
     /**
      * Ceiling of the memory context injected into one system prompt, per file (`MEMORY_3LAYER_CONTEXT_MAX_BYTES`).
@@ -103,6 +106,14 @@ final class Config
         public readonly string $kimiModel = '',
         /** @var list<string> extra argv for the Kimi runner (`KIMI_EXTRA_ARGS`) */
         public readonly array $kimiExtraArgs = [],
+        /** Path to the `codex` binary (`CODEX_BIN`). */
+        public readonly string $codexBin = 'codex',
+        /** Login home of the Codex CLI (`CODEX_HOME`); the run home links `auth.json` from it; '' = the default home. */
+        public readonly string $codexHome = '',
+        /** Model of a Codex run (`CODEX_MODEL`, passed as `-m`); '' = the model the engine picks. */
+        public readonly string $codexModel = '',
+        /** @var list<string> extra argv for the Codex runner (`CODEX_EXTRA_ARGS`) */
+        public readonly array $codexExtraArgs = [],
         public readonly array $configWarnings = [],
         /** @var list<string> models selectable with /model, passed to `claude --model` as they are */
         public readonly array $claudeModels = self::DEFAULT_CLAUDE_MODELS,
@@ -287,6 +298,14 @@ final class Config
         $kimiHome = trim((string) $env->get('KIMI_HOME', ''));
         self::assertAbsoluteKimiHome($engine, $kimiHome, '.env');
 
+        // Home of the logged-in Codex CLI, which the run links `auth.json` from. The same rule as
+        // KIMI_HOME: a relative symlink target resolves against the link's own directory, so the link
+        // would dangle. Rejected outright on Codex through the shared check.
+        $codexHome = trim((string) $env->get('CODEX_HOME', ''));
+        if ($engine === self::ENGINE_CODEX) {
+            self::assertAbsoluteLoginHome($codexHome, 'CODEX_HOME', '.env');
+        }
+
         $claudeExtraArgs = $env->list('CLAUDE_EXTRA_ARGS', '--dangerously-skip-permissions');
         $claudeModels = array_values(array_unique($env->list('CLAUDE_MODELS', implode(',', self::DEFAULT_CLAUDE_MODELS))));
         $claudeModelsSet = trim((string) $env->get('CLAUDE_MODELS', '')) !== '';
@@ -328,6 +347,16 @@ final class Config
                 $configWarnings[] = self::joinKeys($ignoredKeys)
                     .(count($ignoredKeys) === 1 ? ' is not applied on Kimi' : ' are not applied on Kimi')
                     .': /model is read-only and the model of every run comes from KIMI_MODEL.';
+            }
+        } elseif ($engine === self::ENGINE_CODEX) {
+            $ignoredKeys = $setEpicModelKeys;
+            if ($claudeModelsSet) {
+                $ignoredKeys[] = 'CLAUDE_MODELS';
+            }
+            if ($ignoredKeys !== []) {
+                $configWarnings[] = self::joinKeys($ignoredKeys)
+                    .(count($ignoredKeys) === 1 ? ' is not applied on Codex' : ' are not applied on Codex')
+                    .': /model is read-only and the model of every run comes from CODEX_MODEL.';
             }
         } elseif ($setEpicModelKeys !== [] && ClaudeRunner::modelFromArgs($claudeExtraArgs) !== null) {
             $configWarnings[] = 'MODEL_EPIC_TICK, MODEL_EPIC_FINAL and MODEL_EPIC_REVIEW are ignored: a --model in CLAUDE_EXTRA_ARGS pins the model for every run.';
@@ -373,6 +402,10 @@ final class Config
             kimiHome: $kimiHome,
             kimiModel: trim((string) $env->get('KIMI_MODEL', '')),
             kimiExtraArgs: array_values($env->list('KIMI_EXTRA_ARGS')),
+            codexBin: trim((string) $env->get('CODEX_BIN', 'codex')) ?: 'codex',
+            codexHome: $codexHome,
+            codexModel: trim((string) $env->get('CODEX_MODEL', '')),
+            codexExtraArgs: array_values($env->list('CODEX_EXTRA_ARGS')),
             configWarnings: $configWarnings,
             claudeModels: $claudeModels,
             modelEpicTick: $modelEpicTick,
@@ -393,8 +426,9 @@ final class Config
     }
 
     /**
-     * The accepted `ENGINE` values as one phrase — `claude, opencode or kimi`. The startup error and the
-     * installer name the same list from here, so it cannot drift from {@see self::ENGINES}.
+     * The accepted `ENGINE` values as one phrase — `claude, opencode, kimi or codex`. The startup
+     * error and the installer name the same list from here, so it cannot drift from
+     * {@see self::ENGINES}.
      */
     public static function engineListText(): string
     {
@@ -412,8 +446,21 @@ final class Config
      */
     public static function assertAbsoluteKimiHome(string $engine, string $kimiHome, string $source): void
     {
-        if ($engine === self::ENGINE_KIMI && $kimiHome !== '' && !str_starts_with($kimiHome, '/')) {
-            throw new \RuntimeException("KIMI_HOME={$kimiHome} in {$source} must be an absolute path: a relative home never works.");
+        if ($engine === self::ENGINE_KIMI) {
+            self::assertAbsoluteLoginHome($kimiHome, 'KIMI_HOME', $source);
+        }
+    }
+
+    /**
+     * Reject a relative login home: a relative symlink target resolves against the link's own
+     * directory, so the link into the run home dangles. Kimi (`KIMI_HOME`) and Codex (`CODEX_HOME`)
+     * share this rule, so the two checks cannot drift apart. `$source` names where the value came
+     * from in the error.
+     */
+    public static function assertAbsoluteLoginHome(string $home, string $key, string $source): void
+    {
+        if ($home !== '' && !str_starts_with($home, '/')) {
+            throw new \RuntimeException("{$key}={$home} in {$source} must be an absolute path: a relative home never works.");
         }
     }
 
@@ -490,6 +537,10 @@ final class Config
      * `kimi:<KIMI_MODEL>`, or `kimi:default` when the key is empty (the model the engine picks itself).
      * Changing `KIMI_MODEL` therefore starts a new session with the {@see Locale} notice, like
      * changing the engine.
+     *
+     * A Codex instance is the same: the model is pinned by `CODEX_MODEL`, so the fingerprint is
+     * `codex:<CODEX_MODEL>`, or `codex:default` when the key is empty (the model the engine picks
+     * itself). Changing `CODEX_MODEL` therefore starts a new session, like changing the engine.
      */
     public function engineFingerprint(?string $model = null): string
     {
@@ -502,6 +553,11 @@ final class Config
             return $this->kimiModel !== ''
                 ? self::ENGINE_KIMI.':'.$this->kimiModel
                 : self::ENGINE_KIMI.':default';
+        }
+        if ($this->isCodex()) {
+            return $this->codexModel !== ''
+                ? self::ENGINE_CODEX.':'.$this->codexModel
+                : self::ENGINE_CODEX.':default';
         }
 
         $host = $this->anthropicBaseHost();
@@ -578,25 +634,36 @@ final class Config
     }
 
     /**
+     * Whether the instance runs Codex ({@see self::ENGINE_CODEX}): `/model` is read-only, the model of
+     * every run comes from `CODEX_MODEL` (passed as `-m`), and the run is approved automatically under
+     * the argv's bypass flags.
+     */
+    public function isCodex(): bool
+    {
+        return $this->engine === self::ENGINE_CODEX;
+    }
+
+    /**
      * Whether the engine has a Stop hook that can continue a turn: Claude Code's Stop hook blocks and
      * continues a review turn until its status is set. OpenCode's plugin hook and Kimi's Stop hook
      * cannot continue a `-p` turn (an exiting hook starts no continuation), so on those engines the
-     * Bot takes the same decision after the run ({@see JobRunner::repeatReviewRun()}).
+     * Bot takes the same decision after the run ({@see JobRunner::repeatReviewRun()}). Codex has no
+     * Stop hook either.
      */
     public function hasContinuableStopHook(): bool
     {
-        return !$this->isOpencode() && !$this->isKimi();
+        return !$this->isOpencode() && !$this->isKimi() && !$this->isCodex();
     }
 
     /**
      * Whether the engine reads no user scope, i.e. the bot itself has to deliver the memory of the
-     * instance: `opencode` and `kimi` run without the `~/.claude/CLAUDE.md` and the hooks a Claude Code
-     * run reads, so neither reaches the memory of the deployment on its own. Claude Code does read that
-     * scope, which is why `MEMORY_3LAYER_BIN` changes nothing there.
+     * instance: `opencode`, `kimi` and `codex` run without the `~/.claude/CLAUDE.md` and the hooks a
+     * Claude Code run reads, so neither reaches the memory of the deployment on its own. Claude Code
+     * does read that scope, which is why `MEMORY_3LAYER_BIN` changes nothing there.
      */
     public function readsNoUserScope(): bool
     {
-        return $this->isOpencode() || $this->isKimi();
+        return $this->isOpencode() || $this->isKimi() || $this->isCodex();
     }
 
     /**

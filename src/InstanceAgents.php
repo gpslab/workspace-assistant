@@ -17,8 +17,9 @@ namespace GpsLab\WorkspaceAssistant;
  * ({@see directories()}): Claude Code loads `.claude/agents` and `~/.claude/agents` itself and
  * never reads `.agents/agents`. An agent there must therefore not shadow a built-in agent on
  * Claude — that engine would end up with no agent of that name at all, since nothing passes the
- * instance's file and the built-in is left out. On OpenCode the bot loads all three directories
- * itself (the engine reads none of them for agents) and renders them into the per-run config.
+ * instance's file and the built-in is left out. On OpenCode and Codex the bot loads all three
+ * directories itself (the engine reads none of them for agents) and renders them into the per-run
+ * config.
  */
 final class InstanceAgents
 {
@@ -40,7 +41,7 @@ final class InstanceAgents
         if ($homeDir !== '') {
             $dirs[] = $homeDir.'/'.self::CLAUDE_DIR;
         }
-        if ($engine === Config::ENGINE_OPENCODE) {
+        if ($engine === Config::ENGINE_OPENCODE || $engine === Config::ENGINE_CODEX) {
             $dirs[] = $repoPath.'/'.self::NEUTRAL_DIR;
         }
         $dirs[] = $repoPath.'/'.self::CLAUDE_DIR;
