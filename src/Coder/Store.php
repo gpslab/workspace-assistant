@@ -1195,6 +1195,40 @@ final class Store
     }
 
     /**
+     * Controller-owned recovery of a merge-conflict `awaiting_action` job whose pull request head has
+     * advanced past the stored `current_head` (a human resolved the conflict and pushed) and is no
+     * longer conflicted. The state and the new head are written in a single atomic UPDATE, so the next
+     * CI and review poll read the same head a later fix run requests: `requestFixRun(head=H_new)` then captures
+     * `fix_run_base_head = current_head = H_new`, and `assignFixRun()`'s stale-head guard sees
+     * `fix_run_head === fix_run_base_head` instead of silently dropping the run and looping. The
+     * transition is cancellation-safe and the head is stored lowercased, matching every other write.
+     */
+    public function recoverConflictResolution(int $jobId, int $workerId, string $controllerToken, string $head, ?int $now = null): bool
+    {
+        if ($head === '') {
+            throw new \InvalidArgumentException('A conflict-resolution recovery needs the new head.');
+        }
+        $now ??= time();
+        $stmt = $this->connection()->prepare(
+            <<<'SQL'
+            UPDATE coder_jobs SET state = 'waiting_ci_review', current_head = :head, updated_at = :now
+             WHERE id = :job AND state = 'awaiting_action'
+               AND controller_worker_id = :worker AND controller_lease_token = :token
+               AND cancellation_requested = 0
+            SQL
+        );
+        $stmt->execute([
+            'head' => strtolower($head),
+            'now' => $now,
+            'job' => $jobId,
+            'worker' => $workerId,
+            'token' => $controllerToken,
+        ]);
+
+        return $stmt->rowCount() === 1;
+    }
+
+    /**
      * Reconcile every expired lease and return already reconciling jobs again until they reach a
      * final state. A worker that could not take the local lock therefore cannot strand a job forever.
      * Jobs stop being executable and workers become free, but expired jobs remain reconciling until
