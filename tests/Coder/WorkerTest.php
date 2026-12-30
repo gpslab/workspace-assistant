@@ -543,6 +543,60 @@ final class WorkerTest extends TestCase
         self::assertStringContainsString('Top up the balance', $notifications[0]['text']);
     }
 
+    public function testEnvironmentalTerminalStoresAHumanReadableReason(): void
+    {
+        // The `environmental` terminal is the second self-heal attempt: `selfHealFailure` short-circuits
+        // to it when the job was already self-healed once. Drive it directly so the terminal's
+        // `last_error` (a human-readable reason) and its `diagnostics.failure.reason` (the machine token)
+        // are both asserted without relying on the engine-failure classification loop.
+        $id = $this->enqueue();
+        mkdir($this->worktreeDir, 0700, true);
+        $workerId = $this->store->registerWorker(now: time());
+        $lease = $this->store->assign($workerId, 300, time());
+        self::assertNotNull($lease);
+        $worker = new Worker(
+            $this->config(),
+            $this->store,
+            fn (string $worktree): FakeCoderRunner => new FakeCoderRunner($worktree, $this->stateDir, $this->logDir, 'write'),
+            workerId: $workerId,
+        );
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['failure'] = ['class' => 'environmental', 'self_healed' => true];
+
+        $result = (new \ReflectionMethod(Worker::class, 'selfHealFailure'))->invoke(
+            $worker, $job, $lease, $diagnostics,
+            'job-'.$id.'-lease-'.$lease['lease_generation'], Worktree::branch($id),
+            $this->worktreeDir.'/job-'.$id, null, null, 1, static function (): void {},
+        );
+
+        self::assertSame(LocalResult::FAILED, $result->status, (string) ($result->details['error'] ?? ''));
+        $after = $this->store->job($id);
+        self::assertNotNull($after);
+        self::assertSame(Store::FAILED, $after['state']);
+        self::assertSame('environmental', $after['diagnostics']['failure']['reason'] ?? null);
+        self::assertSame('Could not self-heal the environment after a restore.', $after['last_error']);
+    }
+
+    public function testFailedSelfHealIsTerminalWithTheErrorCarriedIntoTheReason(): void
+    {
+        $id = $this->enqueue();
+
+        $result = $this->worker(mode: 'env_break')->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status, (string) ($result->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state']);
+        self::assertSame('self_heal_failed', $job['diagnostics']['failure']['reason'] ?? null);
+        $selfHealError = $job['diagnostics']['failure']['self_heal_error'] ?? null;
+        self::assertIsString($selfHealError);
+        self::assertNotSame('', $selfHealError, 'The self-heal error is recorded.');
+        self::assertSame('Could not self-heal the environment: '.$selfHealError, $job['last_error']);
+    }
+
     public function testRateEngineFailureParksWithoutCountingARetry(): void
     {
         $id = $this->enqueue();

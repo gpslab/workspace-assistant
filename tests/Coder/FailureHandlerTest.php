@@ -172,4 +172,41 @@ final class FailureHandlerTest extends TestCase
 
         self::assertSame(FailureAction::PARK, $action->kind, 'A rate wait is a park, not a terminal failure that counts a retry.');
     }
+
+    public function testEveryRuleLayerTerminalReasonCarriesAHumanReadableSentence(): void
+    {
+        // A positive control: dropping any of these `humanReason` mappings fails this test, so the
+        // machine token must never be posted to GitHub as the whole reason.
+        $cases = [
+            'budget_exhausted' => [
+                $this->handler()->action(new Failure(Failure::QUOTA), 'opencode', 100),
+                'Provider quota/budget exhausted — top up the balance to resume.',
+            ],
+            'long_term_limit' => [
+                $this->handler()->action(new Failure(Failure::LONG_LIMIT), 'kimi', 100),
+                'Long-term provider limit exhausted (weekly/monthly).',
+            ],
+            'window_exhausted' => [
+                $this->handler()->action(
+                    new Failure(Failure::WINDOW, windowSeconds: 5 * 3600), 'kimi', 100 + 5 * 3600,
+                    ['window_first_seen_at' => 100, 'window_seconds' => 5 * 3600],
+                ),
+                'Rolling usage window did not reset in time.',
+            ],
+            'rate_limit_exhausted' => [
+                $this->handler()->action(new Failure(Failure::RATE), 'opencode', 100, ['rate_count' => 9]),
+                'Repeatedly rate-limited (HTTP 429).',
+            ],
+            'forge_failure_exhausted' => [
+                $this->handler(forgeParkCeiling: 5)->action(new Failure(Failure::FORGE), 'claude', 100, ['forge_count' => 4]),
+                'Could not authenticate to the forge after repeated retries.',
+            ],
+        ];
+
+        foreach ($cases as $reason => [$action, $humanReason]) {
+            self::assertSame(FailureAction::TERMINAL, $action->kind, "{$reason} must be a terminal stop.");
+            self::assertSame($reason, $action->reason, "{$reason} keeps its machine token.");
+            self::assertSame($humanReason, $action->humanReason, "{$reason} must map to its human-readable sentence.");
+        }
+    }
 }
