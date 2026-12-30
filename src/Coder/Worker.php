@@ -369,46 +369,50 @@ final class Worker
                 $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Coder engine finished');
             }
 
-            if ($ranEngine) {
-                if (!isset($diagnostics['checks']['targeted'])) {
-                    throw new \RuntimeException('The completed engine run has no targeted implementation check report.');
-                }
-                if (!isset($diagnostics['checks']['full'])) {
-                    $diagnostics['phase'] = 'full_checks';
-                    $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Running full final checks');
-                    $fullGroup = 0;
-                    $full = CheckContract::scopedFull($this->changedFiles($path, $prepared['base_head']), $path);
-                    $diagnostics['checks']['full'] = $this->checks->run(
-                        $full,
-                        $path,
-                        $tick,
-                        true,
-                        function (int $pgid) use (&$diagnostics, &$fullGroup, $jobId, $lease, $runId, $head, $sessionId, $path): void {
-                            $diagnostics['process_groups']['full-'.$fullGroup++] = ProcessSupervisor::identity($pgid, $runId) + [
-                                'kind' => 'full', 'active' => true,
-                            ];
-                            $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Full check process group running');
-                        },
-                        $runId,
-                    );
-                    foreach (array_keys($diagnostics['process_groups'] ?? []) as $key) {
-                        if (($diagnostics['process_groups'][$key]['kind'] ?? null) === 'full') {
-                            $diagnostics['process_groups'][$key]['active'] = false;
-                        }
+            // A commit is needed when the engine left its changes uncommitted (a fresh run, or a crash
+            // between the engine and the commit that a resume must finish). The full final checks run
+            // whenever the engine ran in this execution or a commit is still needed, so a merge-conflict
+            // run (which commits inside the engine block) still runs them, and a resume that already
+            // committed and recorded them skips both.
+            $runFullChecks = !isset($diagnostics['checks']['full']) && (!isset($diagnostics['local_commit']) || $ranEngine);
+            if (!isset($diagnostics['local_commit']) && !isset($diagnostics['checks']['targeted'])) {
+                throw new \RuntimeException('The completed engine run has no targeted implementation check report.');
+            }
+            if ($runFullChecks) {
+                $diagnostics['phase'] = 'full_checks';
+                $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Running full final checks');
+                $fullGroup = 0;
+                $full = CheckContract::scopedFull($this->changedFiles($path, $prepared['base_head']), $path);
+                $diagnostics['checks']['full'] = $this->checks->run(
+                    $full,
+                    $path,
+                    $tick,
+                    true,
+                    function (int $pgid) use (&$diagnostics, &$fullGroup, $jobId, $lease, $runId, $head, $sessionId, $path): void {
+                        $diagnostics['process_groups']['full-'.$fullGroup++] = ProcessSupervisor::identity($pgid, $runId) + [
+                            'kind' => 'full', 'active' => true,
+                        ];
+                        $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Full check process group running');
+                    },
+                    $runId,
+                );
+                foreach (array_keys($diagnostics['process_groups'] ?? []) as $key) {
+                    if (($diagnostics['process_groups'][$key]['kind'] ?? null) === 'full') {
+                        $diagnostics['process_groups'][$key]['active'] = false;
                     }
-                    $diagnostics['phase'] = 'full_done';
-                    $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Full final checks recorded');
-                    $this->assertFullChecksPassed($diagnostics['checks']['full']);
                 }
-                if (!isset($diagnostics['local_commit'])) {
-                    $tick();
-                    $diagnostics['phase'] = 'commit';
-                    $commit = $this->worktrees->commit($path, self::fallbackSubject($job, $diagnostics), $tick);
-                    $head = $commit['head'];
-                    $diagnostics['local_commit'] = $commit;
-                    $diagnostics['phase'] = 'committed';
-                    $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Local commit created');
-                }
+                $diagnostics['phase'] = 'full_done';
+                $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Full final checks recorded');
+                $this->assertFullChecksPassed($diagnostics['checks']['full']);
+            }
+            if (!isset($diagnostics['local_commit'])) {
+                $tick();
+                $diagnostics['phase'] = 'commit';
+                $commit = $this->worktrees->commit($path, self::fallbackSubject($job, $diagnostics), $tick);
+                $head = $commit['head'];
+                $diagnostics['local_commit'] = $commit;
+                $diagnostics['phase'] = 'committed';
+                $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Local commit created');
             }
             // When `local_commit` is already present (a merge-conflict run commits inside the engine
             // block, or a resume honours an earlier attempt's commit), `$head` is already the committed
