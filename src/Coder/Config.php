@@ -107,6 +107,14 @@ final readonly class Config
             throw new \RuntimeException("Invalid {$engineSource}={$effectiveEngine} in coder env: expected ".BotConfig::engineListText().'.');
         }
 
+        // The coder worker has no Codex branch yet (#400 adds Codex to the assistant only). Accepting
+        // `codex` here would hand the Claude argv built by the worker's `default` branch to a
+        // CodexRunner, and the read-only diagnosis guarantee (`--permission-mode plan`, the
+        // DIAGNOSIS_ENV marker) would silently vanish. Reject it until the coder grows a Codex branch.
+        if ($effectiveEngine === BotConfig::ENGINE_CODEX) {
+            throw new \RuntimeException('The coder does not run Codex yet: '.$engineSource.'='.$effectiveEngine.' is not supported by the coder worker.');
+        }
+
         // The same absolute-path rule as the bot's Config::fromEnv(): on Kimi a relative KIMI_HOME
         // makes the credential/session symlinks dangle, so the job fails later with an auth error.
         $kimiHome = trim((string) $env->get('KIMI_HOME', ''));

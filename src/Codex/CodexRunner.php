@@ -343,7 +343,9 @@ final class CodexRunner implements AgentRunner
      * instance's extra arguments, then `--` with the prompt last.
      *
      * The prompt is chat input: it goes after the end-of-options marker so a message starting with
-     * `-` / `--` is never parsed as a codex flag.
+     * `-` / `--` is never parsed as a codex flag. There is deliberately no hook-trust bypass flag:
+     * this PR renders no hooks (see {@see CodexConfigRenderer::HOOKS_FILE}), and the trust bypass
+     * arrives together with the hooks of issues #2 and #3.
      *
      * @return list<string>
      */
@@ -359,7 +361,6 @@ final class CodexRunner implements AgentRunner
             '--json',
             '--skip-git-repo-check',
             '--dangerously-bypass-approvals-and-sandbox',
-            '--dangerously-bypass-hook-trust',
         );
         if ($this->codexModel !== '') {
             $argv[] = '-m';
@@ -655,7 +656,7 @@ final class CodexRunner implements AgentRunner
             return;
         }
         $item = is_array($event['item'] ?? null) ? $event['item'] : [];
-        if (($item['type'] ?? null) === 'tool_call' && ($item['tool'] ?? null) === 'spawn_agent') {
+        if (($item['type'] ?? null) === 'spawn_agent' || ($item['tool'] ?? null) === 'spawn_agent') {
             // From here on stdout may stay silent for the whole sub-agent run: stop treating
             // silence as a hang for the rest of this run.
             $this->stallSuspended = true;
@@ -680,15 +681,18 @@ final class CodexRunner implements AgentRunner
 
             return '🔧 '.self::firstRealBashLine($scanner->mask($command));
         }
-        if ($type === 'tool_call') {
-            $tool = is_string($item['tool'] ?? null) ? $item['tool'] : '';
-            if ($tool === 'spawn_agent') {
+        $tool = is_string($item['tool'] ?? null) ? $item['tool'] : '';
+        if ($type === 'mcp_tool_call' || $type === 'spawn_agent' || $tool === 'spawn_agent') {
+            if ($type === 'spawn_agent' || $tool === 'spawn_agent') {
                 $description = is_string($item['description'] ?? null) ? $item['description'] : '';
 
                 return '🤖 '.self::clip($scanner->mask($description));
             }
 
             return '🔨 '.($tool !== '' ? $tool : 'Tool');
+        }
+        if (in_array($type, ['file_change', 'web_search'], true)) {
+            return '🔨 '.(string) $type;
         }
 
         return null;
@@ -736,14 +740,18 @@ final class CodexRunner implements AgentRunner
 
         $isError = $exit !== 0;
         $text = $turn->finalText;
-        if ($text === '' && $isError) {
-            $text = $engineError ?? $this->locale->t('claude.no_output', ['code' => $exit]);
-        }
         $exitedWithoutResult = false;
         if ($text === '') {
-            $exitedWithoutResult = $exit === 0;
-            $isError = true;
-            $text = $this->locale->t('claude.no_output', ['code' => $exit]);
+            // No final answer: the engine error (a failed turn or stderr) is the reason when there is
+            // one; otherwise a clean exit with nothing to show is reported as "no output".
+            if ($engineError !== null) {
+                $isError = true;
+                $text = $engineError;
+            } else {
+                $exitedWithoutResult = $exit === 0;
+                $isError = true;
+                $text = $this->locale->t('claude.no_output', ['code' => $exit]);
+            }
         }
 
         $limitClass = $isError ? CodexLimit::classify($engineError, new ClaudeErrorText($this->locale)) : null;

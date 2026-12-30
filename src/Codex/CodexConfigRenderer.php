@@ -131,13 +131,18 @@ final class CodexConfigRenderer
             .'developer_instructions = '.self::tomlString($agent->developerInstructions)."\n";
     }
 
-    /** A TOML basic string. */
+    /**
+     * A TOML basic string: backslashes, double quotes and the common whitespace are escaped, and the
+     * remaining control characters (which TOML basic strings forbid) become `\uXXXX` escapes.
+     */
     private static function tomlString(string $value): string
     {
-        return '"'.str_replace(
-            ['\\', '"', "\n", "\r", "\t"],
-            ['\\\\', '\\"', '\\n', '\\r', '\\t'],
-            $value,
+        $escaped = str_replace(['\\', '"', "\n", "\r", "\t"], ['\\\\', '\\"', '\\n', '\\r', '\\t'], $value);
+
+        return '"'.preg_replace_callback(
+            '/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/',
+            static fn (array $m): string => sprintf('\\u%04X', ord($m[0])),
+            $escaped,
         ).'"';
     }
 }

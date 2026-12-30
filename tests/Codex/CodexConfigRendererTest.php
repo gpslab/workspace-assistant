@@ -103,6 +103,17 @@ final class CodexConfigRendererTest extends TestCase
         );
     }
 
+    /** TOML basic strings forbid the other control characters, so they are escaped as `\uXXXX`. */
+    public function testControlCharactersInAnAgentAreEscapedAsUnicode(): void
+    {
+        $files = $this->render(override: [new CodexAgent('critic', "desc\x0Cwith\x1Bescape", 'body', null)]);
+
+        $toml = $files['agents/critic.toml'];
+        self::assertStringContainsString('description = "desc\\u000Cwith\\u001Bescape"', $toml);
+        self::assertStringNotContainsString("\x0C", $toml);
+        self::assertStringNotContainsString("\x1B", $toml);
+    }
+
     /** The per-run home is under STATE_DIR, never under the system temp dir. */
     public function testThePerRunHomeIsUnderStateDirNeverTmp(): void
     {

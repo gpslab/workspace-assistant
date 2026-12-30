@@ -44,7 +44,7 @@ final class CodexRunnerTest extends TestCase
         $this->waitDone($runner);
 
         self::assertSame(
-            ['exec', '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust', '-m', 'gpt-5-codex', '--foo', 'bar', '--', 'hello'],
+            ['exec', '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox', '-m', 'gpt-5-codex', '--foo', 'bar', '--', 'hello'],
             $this->recordedArgv(),
         );
     }
@@ -58,7 +58,7 @@ final class CodexRunnerTest extends TestCase
         $this->waitDone($runner);
 
         self::assertSame(
-            ['exec', 'resume', 'thread-1', '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust', '-m', 'gpt-5-codex', '--', 'hello again'],
+            ['exec', 'resume', 'thread-1', '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox', '-m', 'gpt-5-codex', '--', 'hello again'],
             $this->recordedArgv(),
         );
     }
@@ -141,6 +141,36 @@ final class CodexRunnerTest extends TestCase
         $result = $runner->result();
         self::assertFalse($result->isError);
         self::assertSame('Still finished.', $result->text);
+    }
+
+    /** A failed turn surfaces its real reason as the answer and classifies the limit. */
+    public function testAFailedTurnSurfacesItsReasonAndClassifiesTheLimit(): void
+    {
+        $bin = $this->fake('turn-failed.jsonl', exitCode: 1);
+        $runner = $this->runner($bin);
+
+        $runner->start('hello', null);
+        $this->waitDone($runner);
+
+        $result = $runner->result();
+        self::assertTrue($result->isError);
+        self::assertSame('Your plan has reached its usage limit.', $result->text);
+        self::assertSame('quota', $result->limitClass);
+        self::assertSame('Your plan has reached its usage limit.', $result->errorText);
+    }
+
+    /** A non-zero exit with no final answer reports stderr and is an error. */
+    public function testANonZeroExitWithoutAResultReportsStderr(): void
+    {
+        $bin = $this->fake('thread-only.jsonl', exitCode: 2, stderr: 'codex: the model is not configured');
+        $runner = $this->runner($bin);
+
+        $runner->start('hello', null);
+        $this->waitDone($runner);
+
+        $result = $runner->result();
+        self::assertTrue($result->isError);
+        self::assertSame('codex: the model is not configured', $result->text);
     }
 
     public function testThePerRunHomeIsUnderStateDirAndLinksAuthJson(): void
@@ -256,7 +286,7 @@ final class CodexRunnerTest extends TestCase
      * A fake `codex` that records its argv and `CODEX_HOME`, replays $fixture and then optionally
      * stays alive. The done-file is touched after the last line has been written.
      */
-    private function fake(string $fixture, int $exitCode = 0, int $sleepAfterUs = 0): string
+    private function fake(string $fixture, int $exitCode = 0, int $sleepAfterUs = 0, string $stderr = ''): string
     {
         $bin = $this->root.'/codex';
         $fixturePath = $this->root.'/'.$fixture;
@@ -267,6 +297,7 @@ final class CodexRunnerTest extends TestCase
             .'file_put_contents('.var_export($this->envFile(), true).', json_encode(["CODEX_HOME" => getenv("CODEX_HOME")]));'."\n"
             .'$lines = file('.var_export($fixturePath, true).', FILE_IGNORE_NEW_LINES);'."\n"
             .'foreach ($lines as $line) { fwrite(STDOUT, $line."\n"); fflush(STDOUT); }'."\n"
+            .($stderr !== '' ? 'fwrite(STDERR, '.var_export($stderr, true).');'."\n" : '')
             .'touch('.var_export($this->doneFile(), true).');'."\n"
             .($sleepAfterUs > 0 ? 'usleep('.$sleepAfterUs.');'."\n" : '')
             .'exit('.$exitCode.');'."\n";
@@ -281,14 +312,21 @@ final class CodexRunnerTest extends TestCase
         $lines = match ($name) {
             'plain.jsonl' => [
                 '{"type":"thread.started","thread_id":"codex-thread-1"}',
-                '{"type":"item.completed","item":{"type":"command_execution","command":"ls","status":"completed"}}',
-                '{"type":"agent_message","phase":"final_answer","text":"There is one file: README.md."}',
-                '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}',
+                '{"type":"item.completed","item":{"type":"command_execution","command":"ls","exit_code":0}}',
+                '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"There is one file: README.md."}}',
+                '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5,"cached_input_tokens":2}}',
             ],
             'transient-error.jsonl' => [
                 '{"type":"thread.started","thread_id":"codex-thread-2"}',
-                '{"type":"error","message":"a transient tool error"}',
-                '{"type":"agent_message","phase":"final_answer","text":"Still finished."}',
+                '{"type":"error","error":{"message":"a transient tool error"}}',
+                '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Still finished."}}',
+            ],
+            'turn-failed.jsonl' => [
+                '{"type":"thread.started","thread_id":"codex-thread-3"}',
+                '{"type":"turn.failed","error":{"message":"Your plan has reached its usage limit."}}',
+            ],
+            'thread-only.jsonl' => [
+                '{"type":"thread.started","thread_id":"codex-thread-4"}',
             ],
             default => throw new \RuntimeException("Unknown fixture {$name}."),
         };

@@ -329,9 +329,10 @@ final class Config
             }
         }
         $setEpicModelKeys = array_keys(array_filter($epicModelKeys, static fn (string $model): bool => $model !== ''));
-        // The model of an OpenCode run is OPENCODE_MODEL and of a Kimi run KIMI_MODEL, whatever the run
-        // kind: the epic keys and the `/model` list are Claude-only, and an operator who set them has to
-        // be told they are not applied here. One line, naming the keys that are actually set.
+        // The model of an OpenCode run is OPENCODE_MODEL, of a Kimi run KIMI_MODEL and of a Codex run
+        // CODEX_MODEL, whatever the run kind: the epic keys and the `/model` list are Claude-only, and
+        // an operator who set them has to be told they are not applied here. One line, naming the keys
+        // that are actually set.
         if ($engine === self::ENGINE_OPENCODE) {
             if ($setEpicModelKeys !== []) {
                 $configWarnings[] = self::joinKeys($setEpicModelKeys)

@@ -181,6 +181,22 @@ final class ConfigTest extends TestCase
         self::assertSame('.kimi-code', $config->kimiHome);
     }
 
+    public function testCodexEngineIsRejectedUntilTheCoderGrowsACodexBranch(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('The coder does not run Codex yet: CODER_ENGINE=codex is not supported by the coder worker.');
+
+        $this->config('CODER_ENGINE=codex');
+    }
+
+    public function testCodexEngineKeyIsRejectedUntilTheCoderGrowsACodexBranch(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('The coder does not run Codex yet: ENGINE=codex is not supported by the coder worker.');
+
+        $this->config('ENGINE=codex');
+    }
+
     public function testTmpRetentionAndPhpstanCapAreReadFromTheCoderEnv(): void
     {
         $config = $this->config("CODER_TMP_RETENTION_SECONDS=3600\nCODER_TMP_PHPSTAN_MAX_BYTES=1048576");

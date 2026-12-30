@@ -9,17 +9,23 @@ use GpsLab\WorkspaceAssistant\UsageTotals;
 /**
  * Parses the JSONL of `codex exec --json` into one {@see CodexTurn}.
  *
- * Pure: it consumes a list of pre-read JSONL lines and performs no I/O. The event schema is
- * undocumented upstream, so the parser is verified only against the events the runner's fixtures
- * exercise:
+ * Pure: it consumes a list of pre-read JSONL lines and performs no I/O. The event stream is the
+ * Codex `codex-rs` thread-event JSONL: top-level types `thread.started`, `turn.started`,
+ * `turn.completed`, `turn.failed`, `item.started` / `item.updated` / `item.completed` and `error`.
+ * The assistant's text is an `item.*` event whose `item.type` is `agent_message`; the shell and
+ * other tool calls are `item.*` events whose `item.type` is `command_execution`,
+ * `mcp_tool_call`, `file_change`, `web_search` and so on. The schema is undocumented upstream, so
+ * the parser is pinned by the fixtures in `tests/Codex/` that mirror a recorded `codex exec --json`
+ * run; a Codex self-update that changes the stream is the same breakage risk as every other engine.
  *
- * - session id     ← `thread.started.thread_id`;
- * - final text     ← the last `agent_message` whose `phase` is `final_answer`;
- * - shell/tool call ← `item.*` events whose `item.type` is `command_execution` (the `command`) or
- *                     `tool_call` (the `tool`);
- * - usage          ← `turn.completed.usage`;
- * - `error` events are transient and never fatal: the message is kept, but the run's outcome comes
- *   from the process exit code.
+ * - session id    ← `thread.started.thread_id`;
+ * - final text    ← the last `agent_message` item in the `final_answer` phase (a missing `phase` is
+ *                   taken as the answer too: some versions omit it on the completed item);
+ * - shell call    ← `item.command_execution.command`; other tools ← `item.mcp_tool_call.tool`,
+ *                   `item.file_change`, `item.web_search`, …;
+ * - usage         ← `turn.completed.usage` (`input_tokens`, `cached_input_tokens`, `output_tokens`);
+ * - error         ← `turn.failed.error.message` (or a transient `error` event), kept for diagnostics
+ *                   and limit classification; a transient `error` event is never fatal.
  */
 final class CodexJsonlParser
 {
@@ -49,13 +55,11 @@ final class CodexJsonlParser
                 if (is_string($threadId) && $threadId !== '' && $sessionId === null) {
                     $sessionId = $threadId;
                 }
-            } elseif ($type === 'agent_message' && ($event['phase'] ?? null) === 'final_answer') {
-                $text = $event['text'] ?? null;
-                if (is_string($text)) {
-                    $finalText = $text;
-                }
             } elseif (is_string($type) && str_starts_with($type, 'item.')) {
                 $item = is_array($event['item'] ?? null) ? $event['item'] : [];
+                if (($item['type'] ?? null) === 'agent_message') {
+                    $finalText = self::agentText($item, $finalText);
+                }
                 $toolCall = self::itemToolCall($item, $hasSubagent);
                 if ($toolCall !== null) {
                     $toolCalls[] = $toolCall;
@@ -65,10 +69,15 @@ final class CodexJsonlParser
                 if ($parsed !== null) {
                     $usage = $parsed;
                 }
+            } elseif ($type === 'turn.failed') {
+                $message = self::message($event['error'] ?? null);
+                if ($message !== null) {
+                    $error = $message;
+                }
             } elseif ($type === 'error') {
-                $message = $event['message'] ?? null;
-                if (is_string($message) && trim($message) !== '') {
-                    $error = trim($message);
+                $message = self::message($event['error'] ?? null) ?? (is_string($event['message'] ?? null) ? $event['message'] : null);
+                if ($message !== null) {
+                    $error = $message;
                 }
             }
         }
@@ -77,10 +86,29 @@ final class CodexJsonlParser
     }
 
     /**
+     * The text of an `agent_message` item: the final answer is the item in the `final_answer` phase.
+     * A missing `phase` is taken as the answer too (the last such text wins), so a stream that omits
+     * the phase still yields the answer.
+     *
+     * @param array<string, mixed> $item
+     */
+    private static function agentText(array $item, string $current): string
+    {
+        $phase = $item['phase'] ?? null;
+        if ($phase !== null && $phase !== 'final_answer') {
+            return $current;
+        }
+        $text = $item['text'] ?? null;
+
+        return is_string($text) ? $text : $current;
+    }
+
+    /**
      * The neutral record of one `item.*` event, or null when the item is not a tool call.
      *
-     * A `command_execution` item is a shell call (the `command`); a `tool_call` item carries the
-     * tool name (`tool`). Codex addresses a sub-agent through the `spawn_agent` tool.
+     * A `command_execution` item is a shell call (the `command`); the other tool calls
+     * (`mcp_tool_call`, `file_change`, `web_search`, …) carry a tool name and no command. Codex
+     * addresses a sub-agent through the `spawn_agent` tool, which marks {@see CodexTurn::$hasSubagent}.
      *
      * @param array<string, mixed> $item        the `item` object of an `item.*` event
      * @param bool                 $hasSubagent set when a `spawn_agent` call is seen
@@ -90,27 +118,31 @@ final class CodexJsonlParser
     private static function itemToolCall(array $item, bool &$hasSubagent): ?array
     {
         $type = $item['type'] ?? null;
-        $status = is_string($item['status'] ?? null) ? $item['status'] : null;
+        $tool = $item['tool'] ?? null;
+
+        if ($type === 'spawn_agent' || $tool === 'spawn_agent') {
+            $hasSubagent = true;
+        }
 
         if ($type === 'command_execution') {
-            $command = $item['command'] ?? null;
-
             return [
                 'tool' => 'shell',
-                'command' => is_string($command) ? $command : null,
-                'status' => $status,
+                'command' => is_string($item['command'] ?? null) ? $item['command'] : null,
+                'status' => self::commandStatus($item),
             ];
         }
-        if ($type === 'tool_call') {
-            $tool = $item['tool'] ?? null;
-            if ($tool === 'spawn_agent') {
-                $hasSubagent = true;
-            }
-
+        if ($type === 'mcp_tool_call') {
             return [
-                'tool' => is_string($tool) ? $tool : '',
+                'tool' => is_string($tool) && $tool !== '' ? $tool : 'mcp_tool_call',
                 'command' => null,
-                'status' => $status,
+                'status' => null,
+            ];
+        }
+        if (in_array($type, ['file_change', 'web_search', 'spawn_agent'], true)) {
+            return [
+                'tool' => (string) $type,
+                'command' => null,
+                'status' => null,
             ];
         }
 
@@ -118,8 +150,24 @@ final class CodexJsonlParser
     }
 
     /**
+     * The status of a `command_execution` item from its exit code; null when it carries none.
+     *
+     * @param array<string, mixed> $item
+     */
+    private static function commandStatus(array $item): ?string
+    {
+        $exit = $item['exit_code'] ?? null;
+        if (!is_int($exit) && !is_float($exit)) {
+            return null;
+        }
+
+        return (int) $exit === 0 ? 'completed' : 'error';
+    }
+
+    /**
      * The `usage` object of a `turn.completed` event as {@see UsageTotals}, or null when it carries
-     * no token figures.
+     * no token figures. Codex reports `input_tokens`, `cached_input_tokens` (the cache read) and
+     * `output_tokens`; it reports no cache-creation figure.
      *
      * @param mixed $usage the `usage` object of a `turn.completed` event
      */
@@ -131,21 +179,24 @@ final class CodexJsonlParser
 
         $input = self::countTokens($usage['input_tokens'] ?? null);
         $output = self::countTokens($usage['output_tokens'] ?? null);
-        $cacheRead = self::countTokens($usage['cache_read_input_tokens'] ?? null);
-        $cacheWrite = self::countTokens($usage['cache_creation_input_tokens'] ?? null);
-        $cost = $usage['total_cost_usd'] ?? null;
+        $cacheRead = self::countTokens($usage['cached_input_tokens'] ?? null);
 
-        if ($input === 0 && $output === 0 && $cacheRead === 0 && $cacheWrite === 0 && !is_int($cost) && !is_float($cost)) {
+        if ($input === 0 && $output === 0 && $cacheRead === 0) {
             return null;
         }
 
-        return new UsageTotals(
-            $input,
-            $cacheWrite,
-            $cacheRead,
-            $output,
-            is_int($cost) || is_float($cost) ? (float) $cost : null,
-        );
+        return new UsageTotals($input, 0, $cacheRead, $output, null);
+    }
+
+    /** The message of an `error` object (`turn.failed.error` / `error.error`), or null. */
+    private static function message(mixed $error): ?string
+    {
+        if (!is_array($error)) {
+            return null;
+        }
+        $message = $error['message'] ?? null;
+
+        return is_string($message) && trim($message) !== '' ? trim($message) : null;
     }
 
     /** A single token count, or 0 when the value is missing or not a non-negative number. */

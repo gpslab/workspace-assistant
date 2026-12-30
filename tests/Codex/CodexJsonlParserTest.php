@@ -18,28 +18,38 @@ final class CodexJsonlParserTest extends TestCase
     {
         $turn = CodexJsonlParser::parse([
             '{"type":"thread.started","thread_id":"codex-thread-123"}',
-            '{"type":"agent_message","phase":"final_answer","text":"done"}',
+            '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}',
         ]);
 
         self::assertSame('codex-thread-123', $turn->sessionId);
     }
 
-    public function testFinalTextIsTheLastFinalAnswerAgentMessage(): void
+    public function testFinalTextIsTheLastFinalAnswerAgentMessageItem(): void
     {
         $turn = CodexJsonlParser::parse([
             '{"type":"thread.started","thread_id":"t"}',
-            '{"type":"agent_message","phase":"final_answer","text":"the first answer"}',
-            '{"type":"agent_message","phase":"final_answer","text":"the last answer"}',
+            '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"the first answer"}}',
+            '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"the last answer"}}',
         ]);
 
         self::assertSame('the last answer', $turn->finalText);
     }
 
-    public function testAnAgentMessageWithoutTheFinalAnswerPhaseIsNotTheAnswer(): void
+    public function testAnAgentMessageInAnotherPhaseIsNotTheAnswer(): void
     {
         $turn = CodexJsonlParser::parse([
-            '{"type":"agent_message","phase":"thinking","text":"let me think"}',
-            '{"type":"agent_message","phase":"final_answer","text":"the answer"}',
+            '{"type":"item.updated","item":{"type":"agent_message","phase":"running","text":"let me think"}}',
+            '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"the answer"}}',
+        ]);
+
+        self::assertSame('the answer', $turn->finalText);
+    }
+
+    /** A stream that omits the `phase` on the completed message still yields the answer. */
+    public function testAnAgentMessageWithoutAPhaseIsTakenAsTheAnswer(): void
+    {
+        $turn = CodexJsonlParser::parse([
+            '{"type":"item.completed","item":{"type":"agent_message","text":"the answer"}}',
         ]);
 
         self::assertSame('the answer', $turn->finalText);
@@ -49,8 +59,8 @@ final class CodexJsonlParserTest extends TestCase
     {
         $turn = CodexJsonlParser::parse([
             '{"type":"thread.started","thread_id":"t1"}',
-            '{"type":"error","message":"a transient tool error"}',
-            '{"type":"agent_message","phase":"final_answer","text":"Still finished."}',
+            '{"type":"error","error":{"message":"a transient tool error"}}',
+            '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Still finished."}}',
         ]);
 
         self::assertSame('t1', $turn->sessionId);
@@ -59,26 +69,35 @@ final class CodexJsonlParserTest extends TestCase
         self::assertSame('a transient tool error', $turn->error);
     }
 
-    public function testACommandExecutionItemIsAShellCallAndAToolCallIsATool(): void
+    public function testACommandExecutionItemIsAShellCallAndAnMcpToolCallIsATool(): void
     {
         $turn = CodexJsonlParser::parse([
-            '{"type":"item.completed","item":{"type":"command_execution","command":"ls -la","status":"completed"}}',
-            '{"type":"item.completed","item":{"type":"tool_call","tool":"read","status":"completed"}}',
+            '{"type":"item.completed","item":{"type":"command_execution","command":"ls -la","exit_code":0}}',
+            '{"type":"item.completed","item":{"type":"mcp_tool_call","tool":"read","server":"fs"}}',
         ]);
 
         self::assertSame(
             [
                 ['tool' => 'shell', 'command' => 'ls -la', 'status' => 'completed'],
-                ['tool' => 'read', 'command' => null, 'status' => 'completed'],
+                ['tool' => 'read', 'command' => null, 'status' => null],
             ],
             $turn->toolCalls,
         );
     }
 
-    public function testASpawnAgentToolCallMarksTheRun(): void
+    public function testACommandExecutionWithANonZeroExitIsAnError(): void
     {
         $turn = CodexJsonlParser::parse([
-            '{"type":"item.completed","item":{"type":"tool_call","tool":"spawn_agent","status":"completed"}}',
+            '{"type":"item.completed","item":{"type":"command_execution","command":"false","exit_code":1}}',
+        ]);
+
+        self::assertSame([['tool' => 'shell', 'command' => 'false', 'status' => 'error']], $turn->toolCalls);
+    }
+
+    public function testASpawnAgentCallMarksTheRun(): void
+    {
+        $turn = CodexJsonlParser::parse([
+            '{"type":"item.completed","item":{"type":"mcp_tool_call","tool":"spawn_agent"}}',
         ]);
 
         self::assertTrue($turn->hasSubagent);
@@ -87,10 +106,22 @@ final class CodexJsonlParserTest extends TestCase
     public function testUsageComesFromTurnCompleted(): void
     {
         $turn = CodexJsonlParser::parse([
-            '{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":50,"cache_read_input_tokens":10,"cache_creation_input_tokens":5}}',
+            '{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":50,"cached_input_tokens":10}}',
         ]);
 
-        self::assertEquals(new UsageTotals(100, 5, 10, 50, null), $turn->usage);
+        // Codex reports no cache-creation figure: cached_input_tokens is the cache read.
+        self::assertEquals(new UsageTotals(100, 0, 10, 50, null), $turn->usage);
+    }
+
+    public function testAFailedTurnCapturesItsError(): void
+    {
+        $turn = CodexJsonlParser::parse([
+            '{"type":"thread.started","thread_id":"t"}',
+            '{"type":"turn.failed","error":{"message":"Your plan has reached its usage limit."}}',
+        ]);
+
+        self::assertSame('Your plan has reached its usage limit.', $turn->error);
+        self::assertSame('', $turn->finalText);
     }
 
     public function testMalformedLinesAreSkipped(): void
@@ -99,7 +130,7 @@ final class CodexJsonlParserTest extends TestCase
             'not json',
             '{"type":"thread.started","thread_id":"t"}',
             '42',
-            '{"type":"agent_message","phase":"final_answer","text":"a"}',
+            '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"a"}}',
         ]);
 
         self::assertSame('t', $turn->sessionId);
