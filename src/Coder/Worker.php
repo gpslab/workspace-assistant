@@ -590,7 +590,7 @@ final class Worker
 
             return $this->terminalFailure(
                 $job, $lease, $diagnostics,
-                new FailureAction(FailureAction::TERMINAL, reason: 'diagnosis_failed'),
+                new FailureAction(FailureAction::TERMINAL, reason: 'diagnosis_failed', humanReason: $diagnosisError ?? $errorText),
                 $runId, $branch, $path, $head, $sessionId,
             );
         }
@@ -604,7 +604,7 @@ final class Worker
 
             return $this->terminalFailure(
                 $job, $lease, $diagnostics,
-                new FailureAction(FailureAction::TERMINAL, reason: 'diagnosis_failed'),
+                new FailureAction(FailureAction::TERMINAL, reason: 'diagnosis_failed', humanReason: $errorText),
                 $runId, $branch, $path, $head, $sessionId,
             );
         }
@@ -616,12 +616,11 @@ final class Worker
 
         // A not_retryable verdict stops immediately and says why; no retry is attempted.
         if ($parsed->verdict === Diagnosis::NOT_RETRYABLE) {
-            $diagnostics['failure']['reason'] = 'not_retryable';
             $this->store->recordNotification($jobId, 'code', $this->codeNotificationText($job, $parsed->reason, null, false), $now);
 
             return $this->terminalFailure(
                 $job, $lease, $diagnostics,
-                new FailureAction(FailureAction::TERMINAL, reason: 'not_retryable'),
+                new FailureAction(FailureAction::TERMINAL, reason: 'not_retryable', humanReason: $parsed->reason),
                 $runId, $branch, $path, $head, $sessionId,
             );
         }
@@ -651,7 +650,6 @@ final class Worker
 
         // Plateau or ceiling: terminal, with the attempt recorded as durable provenance.
         $this->store->recordAttempt($jobId, $attemptNumber, $signature, $failure->class, $parsed->reason, $now);
-        $diagnostics['failure']['reason'] = $decision->kind;
         $previousReason = $decision->kind === FailureRetryDecision::PLATEAU ? ($previous['reason'] ?? null) : null;
         $this->store->recordNotification(
             $jobId, 'code', $this->codeNotificationText($job, $parsed->reason, $previousReason, true), $now,
@@ -659,7 +657,7 @@ final class Worker
 
         return $this->terminalFailure(
             $job, $lease, $diagnostics,
-            new FailureAction(FailureAction::TERMINAL, reason: $decision->kind),
+            new FailureAction(FailureAction::TERMINAL, reason: $decision->kind, humanReason: $parsed->reason),
             $runId, $branch, $path, $head, $sessionId,
         );
     }
@@ -757,7 +755,11 @@ final class Worker
 
         return $this->terminalFailure(
             $job, $lease, $diagnostics,
-            new FailureAction(FailureAction::TERMINAL, reason: 'diagnosis_failed'),
+            new FailureAction(
+                FailureAction::TERMINAL,
+                reason: 'diagnosis_failed',
+                humanReason: self::nullableString($diagnostics['error_text'] ?? null) ?? self::nullableString($diagnostics['error'] ?? null),
+            ),
             $runId, $branch, $path, $head, $sessionId,
         );
     }
@@ -773,15 +775,18 @@ final class Worker
     private function terminalFailure(array $job, array $lease, array $diagnostics, FailureAction $action, string $runId, string $branch, string $path, ?string $head, ?string $sessionId): LocalResult
     {
         $jobId = $job['id'];
+        // The machine token is written centrally here, so every classified terminal stop (including a
+        // `diagnosis_failed` that reaches this method) keeps its stable identifier in
+        // `diagnostics.failure.reason`. `last_error` is the human-readable sentence; fall back to the
+        // token when no sentence is set (or it is empty), so `last_error` is never empty.
+        $diagnostics['failure']['reason'] = $action->reason;
+        $error = ($action->humanReason !== null && $action->humanReason !== '')
+            ? $action->humanReason
+            : (string) $action->reason;
         if ($action->notifyKind !== null) {
             $this->store->recordNotification($jobId, $action->notifyKind, $this->notificationText($job, $action->notifyKind), ($this->clock)());
         }
-        // The machine token stays the stable identifier in `diagnostics.failure.reason`; `last_error` is
-        // the human-readable sentence (falling back to the token when no phrase was supplied).
-        if ($action->reason !== null) {
-            $diagnostics['failure']['reason'] = $action->reason;
-        }
-        if ($this->store->fail($jobId, $this->workerId, $lease['lease_token'], (string) ($action->humanReason ?? $action->reason), $diagnostics, ($this->clock)())) {
+        if ($this->store->fail($jobId, $this->workerId, $lease['lease_token'], $error, $diagnostics, ($this->clock)())) {
             $this->scheduleCleanup($jobId, $this->worktreePath($jobId));
 
             return new LocalResult(LocalResult::FAILED, $jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);

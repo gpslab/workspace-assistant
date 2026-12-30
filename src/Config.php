@@ -83,7 +83,7 @@ final class Config
         public readonly string $botLocale = Locale::DEFAULT,
         public readonly string $localesDir = '',
         /** @var list<string> */
-        public readonly array $openroninLogins = [],
+        public readonly array $coderLogins = [],
         public readonly bool $autoCommit = true,
         public readonly string $forge = self::FORGE_GITHUB,
         public readonly string $forgeHost = 'github.com',
@@ -361,7 +361,7 @@ final class Config
             timezone: $timezone,
             botLocale: trim((string) $env->get('BOT_LOCALE', '')) ?: Locale::DEFAULT,
             localesDir: trim((string) $env->get('LOCALES_DIR', ''), '/'),
-            openroninLogins: array_values($env->list('OPENRONIN_LOGINS')),
+            coderLogins: self::withAliasList($env, 'CODER_LOGINS', 'OPENRONIN_LOGINS', $configWarnings),
             autoCommit: $autoCommit === '1',
             forge: $forge,
             forgeHost: $forgeHost,
@@ -431,6 +431,24 @@ final class Config
         }
 
         return $value !== '' ? $value : $old;
+    }
+
+    /**
+     * List value of a renamed key: the new key wins over its deprecated alias; both set is a warning.
+     *
+     * @param list<string> $warnings
+     *
+     * @return list<string>
+     */
+    private static function withAliasList(Env $env, string $key, string $alias, array &$warnings): array
+    {
+        $value = $env->list($key);
+        $old = $env->list($alias);
+        if ($value !== [] && $old !== []) {
+            $warnings[] = "Both {$key} and its deprecated alias {$alias} are set: {$key} is used, {$alias} is ignored.";
+        }
+
+        return array_values($value !== [] ? $value : $old);
     }
 
     /**
@@ -617,8 +635,8 @@ final class Config
     public function startupWarnings(?string $homeDir = null): array
     {
         $warnings = array_values($this->configWarnings);
-        if ($this->openroninLogins === []) {
-            $warnings[] = 'OPENRONIN_LOGINS is not set: the openronin marker is accepted from any author';
+        if ($this->coderLogins === []) {
+            $warnings[] = 'CODER_LOGINS is not set: the coder marker is accepted from any author';
         }
         if ($this->coderIntake->routing->coderRepositories() !== [] && !$this->epicsAvailable()) {
             $warnings[] = 'REPOSITORY_EXECUTORS configures coder intake, but standalone intake requires FORGE=github; polling is disabled';

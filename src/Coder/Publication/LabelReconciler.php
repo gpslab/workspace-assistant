@@ -134,7 +134,7 @@ final readonly class LabelReconciler
      */
     private function postDropReason(array $job, string $repository, int $number): void
     {
-        $marker = '<!-- openronin:do-it-reconcile:'.$job['id'].' -->';
+        $marker = '<!-- coder:do-it-reconcile:'.$job['id'].' -->';
         $coderLogin = $this->clients->coder->selfLogin();
         foreach ($this->clients->polling()->comments($repository, $number) as $comment) {
             if (!str_contains((string) ($comment['body'] ?? ''), $marker)) {

@@ -83,8 +83,8 @@ No bot restart is needed: `gh` is invoked anew by every run of the engine CLI an
 While the token is dead the `Orchestrator` does not poll epics; after 5 failures in a row it writes once
 into the epic topic. **Exception:** the epic marker author login is cached for the process lifetime
 (`gh api user`), so after logging in as a **different** account, restart the bot, otherwise all epic
-markers count as foreign. Set `OPENRONIN_LOGINS` to the bot's login; without it the
-`<!-- openronin:bot -->` marker is accepted from any author and the bot logs a warning at startup.
+markers count as foreign. Set `CODER_LOGINS` to the bot's login; without it the
+`<!-- coder:bot -->` marker is accepted from any author and the bot logs a warning at startup.
 
 ---
 

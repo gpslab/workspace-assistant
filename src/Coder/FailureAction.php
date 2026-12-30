@@ -26,7 +26,7 @@ final readonly class FailureAction
         public readonly string $kind,
         /** The terminal reason (`budget_exhausted`, `long_term_limit`). */
         public readonly ?string $reason = null,
-        /** The human-readable sentence surfaced as `last_error`; `reason` stays the machine token. */
+        /** The human-readable sentence shown to the author; null falls back to {@see $reason}. */
         public readonly ?string $humanReason = null,
         /** The unix moment to park until. */
         public readonly ?int $parkUntil = null,

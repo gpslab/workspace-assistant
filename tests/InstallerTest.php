@@ -274,6 +274,18 @@ final class InstallerTest extends TestCase
         self::assertNull($env->get('GITHUB_OWNERS'));
     }
 
+    public function testLegacyOpenroninLoginsSuppliesCoderLoginsAndIsDropped(): void
+    {
+        $this->writeEnv('BOT_TOKEN='.self::TOKEN."\nALLOWED_USER_IDS=7\nREPO_PATH={$this->repo}\nSTATE_DIR={$this->state}\nOPENRONIN_LOGINS=alice\n");
+
+        [$code, , $err] = $this->install([]);
+
+        self::assertSame(0, $code, $err);
+        $env = Env::load($this->root.'/.env', true);
+        self::assertSame('alice', $env->get('CODER_LOGINS'));
+        self::assertNull($env->get('OPENRONIN_LOGINS'));
+    }
+
     public function testExistingEnvSuppliesDefaultsAndIsBackedUp(): void
     {
         $this->writeEnv('BOT_TOKEN='.self::TOKEN."\nALLOWED_USER_IDS=7\nREPO_PATH={$this->repo}\nSTATE_DIR={$this->state}\n");

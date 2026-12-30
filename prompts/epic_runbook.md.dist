@@ -50,11 +50,11 @@ Start order for every run:
   task of the epic stays as it is; otherwise the owner is the owner of the epic's tasks in
   the repository `repo` (several such owners — the signal is rejected and you must write the
   full form; none — the default owner, the first of `FORGE_OWNERS`).
-- **Language towards openronin** is directive: "must fix: X". No "nice to have", "not a
-  blocker", "up to you": openronin skips such points. Severity calls and caveats go to the
+- **Language towards coder** is directive: "must fix: X". No "nice to have", "not a
+  blocker", "up to you": coder skips such points. Severity calls and caveats go to the
   journal only.
-- **openronin channels.** Before a PR exists (answering a clarification) — **the issue
-  body and an issue comment with the same text**. After the PR — PR comments; openronin
+- **coder channels.** Before a PR exists (answering a clarification) — **the issue
+  body and an issue comment with the same text**. After the PR — PR comments; coder
   no longer re-reads the issue body.
 
 ## What the bot does itself — do not do it
@@ -81,8 +81,8 @@ Go over the epic's tasks (plan + `added`) and decide for each whether judgement 
 | `coder:awaiting-answer`                                                                   | Answer: amend the issue body and post the same text as a comment with the marker. Answer from the plan, the journal and the code; resolve forks by the rules below |
 | PR CI is red because of the implementation                                                    | PR comment: what failed and what must be fixed                                                                                                                      |
 | The PR went out of the task's scope                                                           | PR comment: "must remove from the PR: …". Turn the removed part into an extra task (see below)                                                                     |
-| openronin got stuck: `no_changes`, `guardrail_blocked`, `awaiting-action` after the ceiling   | Do not repair it (no edits to openronin's database). Put dependent tasks on `hold`, send the author a `message` with facts and options                              |
-| openronin dismissed an epic or cold-review finding without grounds                             | Directive PR comment with the reasoning                                                                                                                             |
+| coder got stuck: `no_changes`, `guardrail_blocked`, `awaiting-action` after the ceiling   | Do not repair it (no edits to coder's database). Put dependent tasks on `hold`, send the author a `message` with facts and options                              |
+| coder dismissed an epic or cold-review finding without grounds                             | Directive PR comment with the reasoning                                                                                                                             |
 | An epic repository's `master` is red and stayed red after the bot re-ran it (prompt: repo, SHA, run) | A fix task: analyse the failed run's log, draft → PM runbook without an author (see **Extra task**) → issue (`bug`) linking the run → `added` without `after`. Merges in that repository wait for a green `master`  |
 | `master` turned green after the re-run (flaky test)                                           | A side issue about the flaky test, through the PM runbook without an author (`bug`, no `do-it`, not added to the epic) — what fails, how often, link to the run; a journal line                                |
 | Everything moves on its own                                                                   | Nothing. Signal `{}`                                                                                                                                                |
@@ -225,6 +225,6 @@ your memory — everything it needs to understand the state must be here.
 - Do not edit the code of the epic's repositories: the implementer writes the code. The
   journal, the decision documents, the final report (`<slug>.report.html` and its outbox copy),
   the signal file and the `$WORKSPACE_ASSISTANT_PM_SKIP` file are the only files you write.
-- Do not touch openronin's database or configs, do not restart services, do not touch the
+- Do not touch coder's database or configs, do not restart services, do not touch the
   bot process.
 - Do not write to the author outside the signal: the run's text reply goes nowhere.

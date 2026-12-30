@@ -16,7 +16,7 @@ use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
  * finding is accepted only from the cold reviewer ({@see self::COLD_REVIEWER}) or the reviewer service
  * user; a manual Assistant review is accepted only from the reviewer service user and must carry the
  * authenticated marker. A coder comment is accepted only from the repository-assigned coder login and
- * must carry the compatibility `openronin:bot` marker; a global list of Openronin-compatible logins is
+ * must carry the compatibility `coder:bot` marker; a global list of coder-compatible logins is
  * not sufficient for standalone routing. Arbitrary humans are never trusted, and a reviewer/coder
  * identity cannot substitute for the other.
  *
@@ -117,7 +117,7 @@ final class ReviewTrust
 
     /**
      * A coder comment is accepted only from the repository-assigned coder login and must carry the
-     * compatibility `openronin:bot` marker. A login merely listed in OPENRONIN_LOGINS is not enough.
+     * compatibility `coder:bot` marker. A login merely listed in CODER_LOGINS is not enough.
      */
     public function coderCommentError(string $author, string $body): ?string
     {

@@ -91,12 +91,12 @@ visible in the next run of another. Sub-repositories under `SUBREPOS_DIR` are st
 
 Besides chatting with a repository, the bot can carry work from an idea to a merged pull request. Claude
 handles the steps that need judgement, the `Orchestrator` (the bot's own code) handles the
-deterministic ones, an external executor ([openronin](https://github.com/openronin/openronin)) writes
+deterministic ones, the built-in coder ([coder](.claude-docs/coder.md)) writes
 the code, and the author keeps the decisions that must stay human.
 
 ```
 architect (Claude, pm/arch mode) → [author: /epic start]
-→ implementer (openronin) → cold review (CI, optional) → hot review (epic run)
+→ implementer (coder) → cold review (CI, optional) → hot review (epic run)
 → merge (Orchestrator) → final check (epic run) → report [author]
 ```
 
@@ -105,7 +105,7 @@ architect (Claude, pm/arch mode) → [author: /epic start]
   facts, writes the task text with a list of load-bearing decisions, checks the scope and the order of
   the series, and opens the issues. The epic plan is a separate artefact: the file
   `<EPICS_DIR>/<slug>.md` that the author approves (see [EPICS.md](EPICS.md)).
-- **Implementer**: openronin writes the code for an issue and opens a pull request. The integration
+- **Implementer**: coder writes the code for an issue and opens a pull request. The integration
   with its labels and marker is built into the bot.
 - **Cold review**: an optional CI reviewer that comments on the pull request. The hot review gives a
   verdict on each of its findings.
@@ -218,7 +218,7 @@ against Kimi Code **2.7.2** (its `wire.jsonl` protocol version `1.5`).
 
 ### Recommended
 
-- [openronin](https://github.com/openronin/openronin) — the implementer that [epics](EPICS.md) hand tasks to:
+- [coder](.claude-docs/coder.md) — the implementer that [epics](EPICS.md) hand tasks to:
   it picks up issues labelled `coder:do-it`, asks clarifying questions, opens pull requests and
   answers review comments. Epics rely on it; regular chat with the bot does not.
 - [claude-memory-3layer](https://github.com/openronin/claude-memory-3layer) — in-repo memory for Claude
@@ -316,7 +316,7 @@ Claude runs of every kind: chat requests and the isolated runs of epics alike. T
 has a single working tree (with `AUTO_COMMIT=1`, a dirty tree also has a single pending commit/discard
 decision). This does not
 contradict "independent tasks run in parallel" in epics: there the parallel work is done by the
-implementer (openronin), not by the bot's Claude runs.
+implementer (coder), not by the bot's Claude runs.
 
 ### Files
 

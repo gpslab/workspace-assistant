@@ -15,8 +15,8 @@ namespace GpsLab\WorkspaceAssistant\Coder\Review;
  */
 final readonly class ReviewMarker
 {
-    public const string MARKER_RE = '/<!--\s*openronin:review\s+run=(?<run>[A-Za-z0-9._-]+)\s+sha=(?<sha>[0-9a-f]{40})\s*-->/';
-    public const string ANY_RE = '/<!--\s*openronin:review\b/';
+    public const string MARKER_RE = '/<!--\s*coder:review\s+run=(?<run>[A-Za-z0-9._-]+)\s+sha=(?<sha>[0-9a-f]{40})\s*-->/';
+    public const string ANY_RE = '/<!--\s*coder:review\b/';
 
     /** Produce the marker the review engine must put into the review body. */
     public static function produce(string $runId, string $sha): string
@@ -24,7 +24,7 @@ final readonly class ReviewMarker
         self::assertRunId($runId);
         self::assertSha($sha);
 
-        return '<!-- openronin:review run='.$runId.' sha='.$sha.' -->';
+        return '<!-- coder:review run='.$runId.' sha='.$sha.' -->';
     }
 
     /**

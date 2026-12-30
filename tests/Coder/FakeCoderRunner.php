@@ -114,7 +114,7 @@ final class FakeCoderRunner implements AgentRunner
             if (is_file($this->worktree.'/.git')) {
                 unlink($this->worktree.'/.git');
             }
-        } elseif (!in_array($this->mode, ['block', 'crash', 'quota', 'rate', 'env', 'env_break', 'claude', 'timeout', 'code'], true)) {
+        } elseif (!in_array($this->mode, ['block', 'crash', 'quota', 'rate', 'env', 'env_break', 'claude', 'timeout', 'code', 'unknown'], true)) {
             file_put_contents($this->worktree.'/coder.txt', $prompt."\n");
         }
 
@@ -129,7 +129,7 @@ final class FakeCoderRunner implements AgentRunner
 
         if ($this->mode === 'forge_checks') {
             $this->forgeTargetedCheckReport($prompt);
-        } elseif ($this->mode !== 'skip_checks' && !in_array($this->mode, ['expire', 'block', 'crash', 'quota', 'rate', 'env', 'env_break', 'claude', 'timeout', 'code'], true)) {
+        } elseif ($this->mode !== 'skip_checks' && !in_array($this->mode, ['expire', 'block', 'crash', 'quota', 'rate', 'env', 'env_break', 'claude', 'timeout', 'code', 'unknown'], true)) {
             $this->runTargetedChecks($prompt, $this->mode === 'tolerate_targeted_failure');
             $checkLog = getenv('CODER_TEST_CHECK_LOG');
             if (is_string($checkLog) && $checkLog !== '') {
@@ -262,6 +262,9 @@ final class FakeCoderRunner implements AgentRunner
             // `errorText`/`limitClass`/`errorClass` (RunAnswer::fromJson() never sets them).
             'claude' => new RunAnswer(true, "You've hit your session limit · resets 3pm (UTC)", 'coder-session-1'),
             'code' => new RunAnswer(true, 'Engine failed.', 'coder-session-1', errorText: $this->scriptedCodeError()),
+            // An `unknown` failure: `is_error` with no text and no errorText, so the classifier finds
+            // no signal at all (an empty error text the diagnosis must then make sense of).
+            'unknown' => new RunAnswer(true, '', 'coder-session-1'),
             default => new RunAnswer(false, 'Fake engine finished.', 'coder-session-1'),
         };
     }

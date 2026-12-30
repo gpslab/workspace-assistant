@@ -41,7 +41,7 @@ final class PublicationControllerTest extends PublicationTestCase
             ['push', 'create_pr', 'update_pr', 'add_label', 'remove_label', 'comment', 'ready', 'delete_branch'],
             array_column($coderWrites, 'action'),
         );
-        self::assertStringContainsString('<!-- openronin:bot -->', $this->transport->comments['acme/repo#7'][0]['body']);
+        self::assertStringContainsString('<!-- coder:bot -->', $this->transport->comments['acme/repo#7'][0]['body']);
         self::assertSame([['name' => PublicationController::IN_PROGRESS]], $this->transport->issues['acme/repo#7']['labels']);
     }
 
