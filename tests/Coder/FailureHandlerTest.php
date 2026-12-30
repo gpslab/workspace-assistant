@@ -132,6 +132,14 @@ final class FailureHandlerTest extends TestCase
         self::assertSame(FailureAction::SELF_HEAL, $this->handler()->action(new Failure(Failure::ENVIRONMENTAL), 'claude', 100)->kind);
     }
 
+    public function testEnvironmentalCarriesTheSelfHealedFlagThroughTheState(): void
+    {
+        $action = $this->handler()->action(new Failure(Failure::ENVIRONMENTAL), 'claude', 100, ['self_healed' => true]);
+
+        self::assertSame(FailureAction::SELF_HEAL, $action->kind);
+        self::assertTrue($action->state['self_healed'], 'A second environmental failure must carry the prior self-heal marker.');
+    }
+
     public function testForgeParksForTheCooldown(): void
     {
         $action = $this->handler()->action(new Failure(Failure::FORGE), 'claude', 100);

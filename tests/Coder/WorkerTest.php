@@ -578,6 +578,39 @@ final class WorkerTest extends TestCase
         self::assertSame('window', $job['diagnostics']['failure']['class'] ?? null);
     }
 
+    public function testEnvironmentalFailureSelfHealsThenTerminatesOnTheSecondPass(): void
+    {
+        $id = $this->enqueue();
+
+        $first = $this->worker(mode: 'env')->runNext();
+
+        self::assertNotNull($first);
+        self::assertSame(LocalResult::PARKED, $first->status, (string) ($first->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::QUEUED, $job['state'], 'A first environmental failure self-heals and parks for an immediate re-run.');
+        self::assertSame('environmental', $job['diagnostics']['failure']['class'] ?? null);
+        self::assertTrue($job['diagnostics']['failure']['self_healed'] ?? false, 'A successful self-heal records its marker.');
+        self::assertSame([], $this->store->unsentNotifications(), 'A single self-heal never notifies.');
+
+        // The second environmental failure after the restore must reach the terminal branch: carrying
+        // `self_healed` forward is the only thing that stops an otherwise unbounded self-heal loop.
+        $second = $this->worker(mode: 'env')->runNext();
+
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::FAILED, $second->status, (string) ($second->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state'], 'A second environmental failure after a restore is terminal.');
+        self::assertSame('environmental', $job['diagnostics']['failure']['class'] ?? null);
+        self::assertTrue($job['diagnostics']['failure']['self_healed'] ?? false, 'The carried self-heal marker reaches the terminal branch.');
+        self::assertSame('environmental', $job['last_error'] ?? null);
+        $notifications = $this->store->unsentNotifications();
+        self::assertCount(1, $notifications);
+        self::assertSame('environmental', $notifications[0]['kind']);
+        self::assertStringContainsString('could not self-heal', $notifications[0]['text']);
+    }
+
     public function testATimeoutAfterARateLimitFailsInsteadOfReparking(): void
     {
         $id = $this->enqueue();
