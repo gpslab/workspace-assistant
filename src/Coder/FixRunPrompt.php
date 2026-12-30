@@ -18,6 +18,13 @@ final class FixRunPrompt
     public const string KIND_MERGE_CONFLICT = 'merge_conflict';
 
     /**
+     * The fixed instruction that keeps a finding/CI fix run from updating the branch: a PR that is
+     * merely behind its base (still mergeable) is left as-is, and GitHub merges it cleanly. The engine
+     * must never merge/rebase/squash/reset on those runs.
+     */
+    private const string NO_BRANCH_UPDATE = 'Do not merge, rebase, squash, reset or otherwise update the branch: a pull request that is merely behind its base is left as-is and GitHub merges it cleanly.';
+
+    /**
      * @param array<string, mixed> $job
      * @param array<string, mixed> $diagnostics
      */
@@ -30,7 +37,9 @@ final class FixRunPrompt
         } elseif ($kind === self::KIND_FINDING) {
             $prompt = self::findingPrompt($store, $job, $evidence);
         } elseif ($kind === self::KIND_MERGE_CONFLICT) {
-            $prompt = self::mergeConflictPrompt($job, $evidence);
+            // The worker owns the merge commit, so the merge-conflict prompt carries no engine commit
+            // instruction: the engine resolves the markers and stages, never commits the merge itself.
+            return self::mergeConflictPrompt($job, $evidence);
         } else {
             throw new \RuntimeException('A fix run requires stored CI or finding evidence.');
         }
@@ -66,6 +75,7 @@ final class FixRunPrompt
             .'- classification: '.$classification."\n"
             .'- head: '.$head."\n"
             .'- check: '.$name.' (conclusion '.$conclusion.')'."\n\n"
+            .self::NO_BRANCH_UPDATE."\n\n"
             .'Fix the implementation in this worktree, then invoke the targeted checks until every check passes. '
             .'Do not run the full final check set yourself; the worker runs it once after this run finishes.';
     }
@@ -83,23 +93,17 @@ final class FixRunPrompt
 
         return 'A pull request for issue #'.$issue.' has a merge conflict with its base branch ('.$baseRef.'), so GitHub cannot run CI for its head.'
             ."\n\n"
-            .'Resolve the merge conflict in this worktree and produce a merge commit.'
+            .'The worker has already merged the base into this branch with `git merge --no-commit origin/'.$baseRef.'` (the controller pre-fetched `origin/'.$baseRef.'` over HTTPS). The worktree already holds the merge state: a staged clean merge, or conflict markers. Resolve it in place; do not re-merge.'
             ."\n\n"
             .'Evidence (stored, immutable):'."\n"
             .'- base branch: '.$baseRef."\n"
             .'- conflicted head: '.$head."\n\n"
             .'Steps:'."\n"
-            .'1. `origin/'.$baseRef.'` is already fetched and current (the controller fetched it over HTTPS); merge against it. Never rebase, amend or filter-branch.'
+            .'1. Discover and resolve the existing conflict markers yourself: read both this job\'s own change and the conflicting base change, decide which side to keep, edit the files, then `git add` the resolved files.'
             ."\n"
-            .'2. Discover the conflicting files yourself with a dry-run merge (`git merge --no-commit origin/'.$baseRef.'` or `git merge-tree`); the controller does not precompute the file list.'
-            ."\n"
-            .'3. Merge the base into this branch (`git merge origin/'.$baseRef.'`), reading both this job\'s own change and the conflicting base change to resolve each conflict without dropping either side.'
-            ."\n"
-            .'4. Commit the merge, preferably with the explicit subject `#'.$issue.': resolve merge conflict with '.$baseRef.'` (the default "Merge branch …" subject is also accepted: a merge commit is exempt from the commit-subject gate).'
+            .'2. Do not run `git merge`, `git rebase`, `git squash` or `git reset`, and never rebase, amend or filter-branch — the merge is already done, and the worker commits it with the subject `#'.$issue.': resolve merge conflict with '.$baseRef.'`.'
             ."\n\n"
-            .'Both the pre-merge head and the merged base must remain ancestors of the merge commit; a side may never be silently dropped.'
-            ."\n\n"
-            .'After the merge, invoke the targeted checks until every check passes. '
+            .'After resolving, invoke the targeted checks until every check passes. '
             .'Do not run the full final check set yourself; the worker runs it once after this run finishes.';
     }
 
@@ -127,6 +131,8 @@ final class FixRunPrompt
             }
             $lines[] = self::findingBlock($finding);
         }
+        $lines[] = self::NO_BRANCH_UPDATE;
+        $lines[] = '';
         $lines[] = 'Fix the implementation in this worktree, then invoke the targeted checks until every check passes. '
             .'Do not run the full final check set yourself; the worker runs it once after this run finishes.';
 

@@ -73,7 +73,7 @@ final class FixRunPromptTest extends TestCase
         self::assertStringContainsString('#7: <short description of what this commit does>', $prompt);
     }
 
-    public function testMergeConflictPromptInstructsMergeNotRebaseWithExplicitSubject(): void
+    public function testMergeConflictPromptResolvesMarkersNotReMergeWithWorkerSubject(): void
     {
         $prompt = FixRunPrompt::build($this->store, [
             'id' => 1,
@@ -86,15 +86,42 @@ final class FixRunPromptTest extends TestCase
         ], []);
 
         self::assertStringContainsString('merge conflict', $prompt);
-        self::assertStringContainsString('git merge', $prompt);
-        self::assertStringContainsString('never rebase', strtolower($prompt));
         self::assertStringContainsString('git merge --no-commit', $prompt);
+        self::assertStringContainsString('never rebase', strtolower($prompt));
         self::assertStringContainsString('#7: resolve merge conflict with master', $prompt);
-        self::assertStringContainsString('ancestors of the merge commit', $prompt);
-        self::assertStringContainsString('merge commit is exempt from the commit-subject gate', $prompt);
+        self::assertStringContainsString('already holds the merge state', $prompt);
+        self::assertStringContainsString('git rebase', $prompt);
+        self::assertStringContainsString('git squash', $prompt);
+        self::assertStringContainsString('git reset', $prompt);
+        self::assertStringContainsString('git add', $prompt);
         self::assertStringContainsString(self::SHA, $prompt);
         self::assertStringNotContainsString('git fetch origin', $prompt, 'The controller pre-fetches the base; the engine must not fetch it.');
-        self::assertStringContainsString('origin/master` is already fetched', $prompt);
+        self::assertStringContainsString('over HTTPS', $prompt);
+        // The worker owns the merge commit, so the engine is never told to commit it.
+        self::assertStringNotContainsString('Commit each change', $prompt);
+    }
+
+    public function testCiAndFindingPromptsForbidUpdatingTheBranch(): void
+    {
+        $ci = FixRunPrompt::build($this->store, [
+            'id' => 1,
+            'issue_number' => 7,
+            'fix_run_evidence' => ['kind' => FixRunPrompt::KIND_CI],
+        ], ['ci' => ['classification' => 'regression', 'head' => self::SHA, 'check' => ['name' => 'ci', 'conclusion' => 'failure']]]);
+        self::assertStringContainsString('Do not merge, rebase, squash, reset or otherwise update the branch', $ci);
+
+        $id = $this->store->enqueue('example/repo', 'coder/one');
+        $finding = Finding::fromGitHub(
+            Finding::SOURCE_REVIEW, '42', 'reviewer', 'The loop condition is inverted.', 'src/loop.php', 3,
+            self::SHA, self::SHA, self::SHA,
+        );
+        $this->store->recordFindings($id, [$finding]);
+        $findingPrompt = FixRunPrompt::build($this->store, [
+            'id' => $id,
+            'issue_number' => 7,
+            'fix_run_evidence' => ['kind' => FixRunPrompt::KIND_FINDING, 'finding_ids' => ['review:42']],
+        ], []);
+        self::assertStringContainsString('Do not merge, rebase, squash, reset or otherwise update the branch', $findingPrompt);
     }
 
     public function testFindingPromptRejectsAnUnrecordedFindingId(): void

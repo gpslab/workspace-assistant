@@ -463,8 +463,9 @@ final class CiController
     /**
      * A definitively conflicted pull request: GitHub never creates check runs for its head, so the
      * controller requests a coder fix run of the "resolve merge conflict" kind instead of parking the
-     * job in `awaiting_action`. The job returns to `running`; the worker re-engages, merges the latest
-     * base (never rebase), resolves the conflicts by reading both sides and commits with an explicit
+     * job in `awaiting_action`. The job returns to `running`; the worker re-engages, deterministically
+     * merges the already-fetched base with `git merge --no-commit` (never rebase), the engine resolves
+     * the conflict markers, and the worker commits the merge with the explicit
      * `#<N>: resolve merge conflict with <base>` subject.
      *
      * The attempt is counted per job (each attempt produces a new head) through a durable publication
