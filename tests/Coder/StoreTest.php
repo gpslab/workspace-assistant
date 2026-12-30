@@ -39,8 +39,8 @@ final class StoreTest extends TestCase
         self::assertFileExists($this->dir.'/state.sqlite');
         self::assertFileExists($this->dir.'/coder.sqlite');
         self::assertSame($this->dir.'/coder.sqlite', $other->path());
-        self::assertSame(15, $other->schemaVersion());
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], $other->migrationVersions());
+        self::assertSame(16, $other->schemaVersion());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], $other->migrationVersions());
         self::assertSame(
             ['journal_mode' => 'wal', 'busy_timeout' => 4321, 'foreign_keys' => 1],
             $other->connectionSettings()
@@ -100,8 +100,9 @@ final class StoreTest extends TestCase
     {
         $this->store->enqueue('example/repo', 'coder/one');
         $this->store->reconnect();
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], $this->store->migrationVersions());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], $this->store->migrationVersions());
         self::assertCount(1, $this->store->jobs());
+        self::assertSame(Store::SOURCE_STANDALONE, $this->store->jobs()[0]['source']);
 
         $this->store->disconnect();
         $pdo = new \PDO('sqlite:'.$this->dir.'/coder.sqlite');
@@ -127,11 +128,12 @@ final class StoreTest extends TestCase
         $pdo->exec('DROP TABLE coder_notifications');
         $pdo->exec('ALTER TABLE coder_workers DROP COLUMN refusal_reason');
         $pdo->exec('ALTER TABLE coder_workers DROP COLUMN refused_at');
+        $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN source');
         $pdo->exec('DELETE FROM coder_schema_migrations WHERE version >= 2');
         $pdo = null;
 
         $upgraded = new Store($this->dir);
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], $upgraded->migrationVersions());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], $upgraded->migrationVersions());
         $index = $upgraded->connectionSettings();
         self::assertSame('wal', $index['journal_mode']);
         $pdo = new \PDO('sqlite:'.$this->dir.'/coder.sqlite');
@@ -159,12 +161,13 @@ final class StoreTest extends TestCase
         $pdo->exec('DROP TABLE coder_notifications');
         $pdo->exec('ALTER TABLE coder_workers DROP COLUMN refusal_reason');
         $pdo->exec('ALTER TABLE coder_workers DROP COLUMN refused_at');
+        $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN source');
         $pdo->exec('DELETE FROM coder_schema_migrations WHERE version >= 9');
         $pdo->exec("INSERT INTO coder_jobs (repository, branch, state, current_head, controller_worker_id, controller_lease_token, lease_expires_at, created_at, updated_at) VALUES ('example/repo', 'coder/owned', 'waiting_ci_review', 'head-sha', 1, 'controller-token', 400, 100, 100)");
         $pdo = null;
 
         $upgraded = new Store($this->dir);
-        self::assertSame(15, $upgraded->schemaVersion());
+        self::assertSame(16, $upgraded->schemaVersion());
         $backfilled = $upgraded->controllerLease(1, 1);
         self::assertNotNull($backfilled, 'Migration 9 must backfill the controller lease for an owned row.');
         self::assertSame(1, $backfilled['worker_id']);
@@ -183,6 +186,24 @@ final class StoreTest extends TestCase
         $upgraded->disconnect();
     }
 
+    public function testExistingRowsReadBackAsStandaloneAfterTheSourceMigration(): void
+    {
+        $this->store->disconnect();
+        $pdo = new \PDO('sqlite:'.$this->dir.'/coder.sqlite');
+        $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+        $pdo->exec('ALTER TABLE coder_jobs DROP COLUMN source');
+        $pdo->exec('DELETE FROM coder_schema_migrations WHERE version >= 16');
+        $pdo->exec("INSERT INTO coder_jobs (repository, branch, state, created_at, updated_at) VALUES ('example/repo', 'coder/pre', 'queued', 100, 100)");
+        $pdo = null;
+
+        $migrated = new Store($this->dir);
+
+        self::assertSame(16, $migrated->schemaVersion());
+        self::assertCount(1, $migrated->jobs());
+        self::assertSame(Store::SOURCE_STANDALONE, $migrated->jobs()[0]['source']);
+        $migrated->disconnect();
+    }
+
     public function testConcurrentProcessesMigrateFreshStoreAndRecoverConnections(): void
     {
         $dir = $this->dir.'/fresh';
@@ -199,7 +220,7 @@ final class StoreTest extends TestCase
 
         try {
             $results = $this->concurrently([$open, $open]);
-            self::assertSame([15, 15], array_column($results, 'version'));
+            self::assertSame([16, 16], array_column($results, 'version'));
             self::assertSame(['wal', 'wal'], array_column(array_column($results, 'settings'), 'journal_mode'));
             self::assertSame([2345, 2345], array_column(array_column($results, 'settings'), 'busy_timeout'));
 

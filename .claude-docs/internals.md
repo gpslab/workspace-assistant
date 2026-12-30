@@ -441,7 +441,8 @@ Authoritative list with comments: `.env.dist`. Main variables:
 | `FORGE_HOST`            | Forge host | `github.com` / `gitlab.com` |
 | `FORGE_OWNERS`          | Owners (alias `GITHUB_OWNERS`; the new key wins, a warning is logged when both are set); the first is the default for `repo#N`; namespace paths allowed with `FORGE=gitlab`; epics and PR links in `review` need it | empty |
 | `CODER_LOGINS`      | logins allowed to author the `<!-- coder:bot -->` marker   | empty (any author + warning)     |
-| `REPOSITORY_EXECUTORS`  | exclusive `owner/repository:coder|coder` map; coder entries are the standalone intake allowlist | empty (intake off) |
+| `REPOSITORY_EXECUTORS`  | exclusive `owner/repository:coder|coder` map; coder entries are the standalone intake allowlist (not used to route epics) | empty (intake off) |
+| `CODER_MULTI_REPO_READY` | let the epic orchestrator enqueue `source=epic` coder jobs for a ready task in a coder-routed repository | off (the task is blocked, no labels) |
 | `CODER_INTAKE_*`        | trusted human approval login and bounded read-only intake schedule, tick/work budgets and request timeout ([coder.md](coder.md)) | off with empty routing |
 | `CODER_GITHUB_*`, `CODER_REVIEWER_GITHUB_*` | separately named coder/reviewer logins, tokens and isolated CLI config; coder scopes must exclude `workflow` ([coder.md](coder.md)) | explicit controller composition only |
 | `CODER_BASE_BRANCH`, `CODER_PROTECTED_PATHS`, `CODER_PUBLICATION_TIMEOUT` | draft PR base (and the base branch the controller pre-fetches over HTTPS so the worker can verify a fix run that merged the base), additional protected diff globs and GitHub request timeout | `master`, empty, `30` |

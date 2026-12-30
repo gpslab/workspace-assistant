@@ -405,19 +405,17 @@ final class KeyboardTest extends TestCase
         self::assertNull($this->db->epicGet('broken'));
     }
 
-    public function testPlanForRoutedRepositoryIsRejectedBeforeEpicCreate(): void
+    public function testPlanForRoutedRepositoryIsAccepted(): void
     {
         $bot = $this->coderBot();
         $this->writePlan('routed');
 
         (new \ReflectionMethod(Bot::class, 'handleCommand'))->invoke($bot, self::CHAT, self::THREAD, '/epic start routed', 0);
 
-        self::assertNull($this->db->epicGet('routed'));
-        self::assertStringContainsString('anime-db/a', $this->lastText());
-        self::assertStringContainsString('routed to the standalone coder', $this->lastText());
+        self::assertNotNull($this->db->epicGet('routed'));
     }
 
-    public function testRestartAfterRoutingBlockSucceedsAndResumeRefusesTheConflict(): void
+    public function testResumeOfRoutedRepositoryEpicSucceeds(): void
     {
         $this->epicIn('cur', 'blocked');
         $bot = $this->coderBot();
@@ -425,14 +423,18 @@ final class KeyboardTest extends TestCase
 
         $resume->invoke($bot, self::CHAT, self::THREAD, '/epic resume', 0);
 
-        self::assertSame('blocked', $this->db->epicGet('cur')['status'] ?? null);
-        self::assertStringContainsString('routed to the standalone coder', $this->lastText());
+        self::assertSame('running', $this->db->epicGet('cur')['status'] ?? null);
+    }
 
-        $this->db->epicSetStatus('cur', 'paused');
-        $resume->invoke($bot, self::CHAT, self::THREAD, '/epic resume', 0);
+    public function testBotStartsWithARunningEpicOverARoutedRepository(): void
+    {
+        $this->db->epicCreate('cur', self::CHAT, self::THREAD, [['task' => 'a#1', 'after' => []]], []);
 
-        self::assertSame('paused', $this->db->epicGet('cur')['status'] ?? null);
-        self::assertStringContainsString('routed to the standalone coder', $this->lastText());
+        // Constructing the Bot with the routing configured must not throw even though a running epic
+        // contains the coder-routed repository.
+        $this->coderBot();
+
+        self::assertSame('running', $this->db->epicGet('cur')['status'] ?? null);
     }
 
     public function testGoStartsTheEpicLikeTheTextCommand(): void

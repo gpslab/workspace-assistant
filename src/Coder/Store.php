@@ -42,6 +42,9 @@ final class Store
     public const string FAILED = 'failed';
     public const string DONE = 'done';
 
+    public const string SOURCE_STANDALONE = 'standalone';
+    public const string SOURCE_EPIC = 'epic';
+
     public const array STATES = [
         self::QUEUED,
         self::STARTING,
@@ -275,6 +278,9 @@ final class Store
             ALTER TABLE coder_workers ADD COLUMN refusal_reason TEXT;
             ALTER TABLE coder_workers ADD COLUMN refused_at INTEGER;
             SQL,
+        16 => <<<'SQL'
+            ALTER TABLE coder_jobs ADD COLUMN source TEXT NOT NULL DEFAULT 'standalone';
+            SQL,
     ];
 
     private ?\PDO $pdo = null;
@@ -418,16 +424,20 @@ final class Store
         ?string $currentHead = null,
         array $diagnostics = [],
         ?int $now = null,
+        string $source = self::SOURCE_STANDALONE,
     ): int {
+        if (!in_array($source, [self::SOURCE_STANDALONE, self::SOURCE_EPIC], true)) {
+            throw new \InvalidArgumentException("Unknown coder job source '{$source}'.");
+        }
         $now ??= time();
         $this->connection()->prepare(
             <<<'SQL'
             INSERT INTO coder_jobs (
                 repository, issue_number, pull_request_number, branch, worktree, session_id,
-                current_head, state, diagnostics, created_at, updated_at
+                current_head, state, source, diagnostics, created_at, updated_at
             ) VALUES (
                 :repository, :issue, :pr, :branch, :worktree, :session,
-                :head, 'queued', :diagnostics, :now, :now
+                :head, 'queued', :source, :diagnostics, :now, :now
             )
             SQL
         )->execute([
@@ -438,6 +448,7 @@ final class Store
             'worktree' => $worktree,
             'session' => $sessionId,
             'head' => $currentHead,
+            'source' => $source,
             'diagnostics' => json_encode($diagnostics, JSON_THROW_ON_ERROR),
             'now' => $now,
         ]);
@@ -2126,6 +2137,25 @@ final class Store
         $id = $stmt->fetchColumn();
 
         return $id === false ? null : $this->job((int) $id);
+    }
+
+    /**
+     * True while the issue has an active `source=epic` job. The epic orchestrator uses this to keep a
+     * failed label write (or a later label removal) from enqueueing a second epic job for the issue.
+     */
+    public function hasActiveEpicJob(string $repository, int $issueNumber): bool
+    {
+        $stmt = $this->connection()->prepare(
+            <<<'SQL'
+            SELECT 1 FROM coder_jobs
+             WHERE repository = :repository AND issue_number = :issue AND source = 'epic'
+               AND state IN ('queued', 'starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action')
+             LIMIT 1
+            SQL
+        );
+        $stmt->execute(['repository' => $repository, 'issue' => $issueNumber]);
+
+        return $stmt->fetchColumn() !== false;
     }
 
     /**

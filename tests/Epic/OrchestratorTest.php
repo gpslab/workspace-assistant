@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace GpsLab\WorkspaceAssistant\Tests\Epic;
 
 use GpsLab\WorkspaceAssistant\Coder\Routing;
-use GpsLab\WorkspaceAssistant\Coder\RoutingGuard;
+use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Database;
 use GpsLab\WorkspaceAssistant\EditStatus;
 use GpsLab\WorkspaceAssistant\Epic\Card;
@@ -164,8 +164,14 @@ final class FakeGitHub implements Forge
         $this->reran[] = $repo.' '.$id;
     }
 
+    /** @var \Closure(string, string): void|null invoked before an added label is recorded; a throw simulates a failed write */
+    public ?\Closure $onAddLabel = null;
+
     public function addLabel(string $task, string $label): void
     {
+        if ($this->onAddLabel !== null) {
+            ($this->onAddLabel)($task, $label);
+        }
         $this->labelled[] = $task.' '.$label;
         $s = $this->states[$task] ?? new TaskState($task);
         $this->states[$task] = $s->withLabel($label);
@@ -227,6 +233,7 @@ final class OrchestratorTest extends TestCase
     /** @var list<array{string, string}> */
     private array $blocked = [];
     private bool $enqueueOk = true;
+    private ?Store $coderStore = null;
 
     protected function setUp(): void
     {
@@ -239,13 +246,20 @@ final class OrchestratorTest extends TestCase
 
     protected function tearDown(): void
     {
+        $this->coderStore?->disconnect();
         exec('rm -rf '.escapeshellarg($this->dir));
+    }
+
+    /** The shared coder store of this test, created lazily so tests that do not need it leave no store behind. */
+    private function coderStore(): Store
+    {
+        return $this->coderStore ??= new Store($this->dir);
     }
 
     /** @var list<array{string, string}> */
     private array $notified = [];
 
-    private function orchestrator(int $tick = 1800, int $stall = 3, int $quiet = 600, int $answer = 7200, int $budget = 20, ?Card $card = null, ?string $locale = 'en', ?RoutingGuard $routingGuard = null): Orchestrator
+    private function orchestrator(int $tick = 1800, int $stall = 3, int $quiet = 600, int $answer = 7200, int $budget = 20, ?Card $card = null, ?string $locale = 'en', ?Routing $coderRouting = null, ?Store $coderStore = null, bool $multiRepoReady = false): Orchestrator
     {
         return new Orchestrator(
             $this->db,
@@ -270,7 +284,7 @@ final class OrchestratorTest extends TestCase
             },
             $card,
             $this->dir,
-            ...['owners' => new ForgeOwners(['anime-db', 'gpslab']), 'routingGuard' => $routingGuard] + ($locale === null ? [] : ['locale' => new Locale($locale)]),
+            ...['owners' => new ForgeOwners(['anime-db', 'gpslab']), 'coderRouting' => $coderRouting, 'coderStore' => $coderStore, 'multiRepoReady' => $multiRepoReady] + ($locale === null ? [] : ['locale' => new Locale($locale)]),
         );
     }
 
@@ -717,19 +731,80 @@ final class OrchestratorTest extends TestCase
         self::assertSame(['b#2 coder:do-it'], $this->gh->labelled);
     }
 
-    public function testDoItIsRefusedLoudlyInAStandaloneCoderRepository(): void
+    public function testReadyTaskInCoderRepositoryEnqueuesEpicJobBeforeApplyingLabels(): void
     {
         $this->gh->states['a#1'] = $this->pr('a#1', 'merged');
-        $guard = new RoutingGuard(new Routing(['anime-db/b' => 'coder']), $this->db, new ForgeOwners(['anime-db', 'gpslab']));
+        $store = $this->coderStore();
+        $jobsAtDoIt = null;
+        $this->gh->onAddLabel = function (string $task, string $label) use ($store, &$jobsAtDoIt): void {
+            if ($label === Orchestrator::LABEL_DO_IT) {
+                $jobsAtDoIt = count($store->jobs());
+            }
+        };
 
-        $this->orchestrator(routingGuard: $guard)->poll();
+        $this->orchestrator(
+            coderRouting: new Routing(['anime-db/b' => 'coder']),
+            coderStore: $store,
+            multiRepoReady: true,
+        )->poll();
+
+        self::assertSame(['b#2 coder:do-it', 'b#2 coder:in-progress'], $this->gh->labelled);
+        self::assertSame(1, $jobsAtDoIt, 'the epic job must already be durable when coder:do-it is applied');
+        $jobs = $store->jobs();
+        self::assertCount(1, $jobs);
+        self::assertSame('epic', $jobs[0]['source']);
+        self::assertSame('anime-db/b', $jobs[0]['repository']);
+        self::assertSame(2, $jobs[0]['issue_number']);
+        self::assertSame('coder/issue-2', $jobs[0]['branch']);
+        self::assertSame('epic', $jobs[0]['diagnostics']['epic']);
+        self::assertSame('b#2', $jobs[0]['diagnostics']['task']);
+    }
+
+    public function testEpicJobIsEnqueuedOnceWhenTheFirstLabelWriteFails(): void
+    {
+        $this->gh->states['a#1'] = $this->pr('a#1', 'merged');
+        $store = $this->coderStore();
+        $throwNext = true;
+        $this->gh->onAddLabel = function (string $task, string $label) use (&$throwNext): void {
+            if ($throwNext && $label === Orchestrator::LABEL_DO_IT) {
+                $throwNext = false;
+                throw new \RuntimeException('gh label add failed');
+            }
+        };
+        $c = $this->orchestrator(
+            coderRouting: new Routing(['anime-db/b' => 'coder']),
+            coderStore: $store,
+            multiRepoReady: true,
+        );
+
+        $c->poll();
+        self::assertSame([], $this->gh->labelled);
+        $jobs = $store->jobs();
+        self::assertCount(1, $jobs, 'the epic job is durable even though the first label write failed');
+        $jobId = $jobs[0]['id'];
+
+        $c->poll();
+        self::assertSame(['b#2 coder:do-it', 'b#2 coder:in-progress'], $this->gh->labelled);
+        self::assertSame([$jobId], array_column($store->jobs(), 'id'), 'a failed label write must not enqueue a second epic job');
+    }
+
+    public function testReadyTaskInCoderRepositoryIsBlockedWithoutLabelsWhenDispatchIsOff(): void
+    {
+        $this->gh->states['a#1'] = $this->pr('a#1', 'merged');
+        $store = $this->coderStore();
+
+        $this->orchestrator(
+            coderRouting: new Routing(['anime-db/b' => 'coder']),
+            coderStore: $store,
+            multiRepoReady: false,
+        )->poll();
 
         self::assertSame([], $this->gh->labelled);
-        self::assertSame([], $this->enqueued);
+        self::assertSame([], $store->jobs());
         self::assertSame('blocked', $this->db->epicGet('epic')['status'] ?? null);
         self::assertSame('blocked', $this->db->epicTasks('epic')[1]['status'] ?? null);
-        self::assertStringContainsString('anime-db/b is routed to the standalone coder', $this->blockedReason());
-        self::assertStringContainsString('refusing to apply coder:do-it', $this->blockedReason());
+        self::assertStringContainsString('routed to the standalone coder', $this->blockedReason());
+        self::assertStringContainsString('CODER_MULTI_REPO_READY', $this->blockedReason());
     }
 
     public function testDoItNotWhenAfterNotMerged(): void
