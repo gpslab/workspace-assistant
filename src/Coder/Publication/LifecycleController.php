@@ -139,6 +139,14 @@ final readonly class LifecycleController
         if (PullRequestMergeability::isConflicted($pr)) {
             return false;
         }
+        // Fetch the human's pushed head into the shared object store before the transition, so the
+        // worker's first fix run after recovery can reset the stale branch to it. A transient fetch
+        // failure leaves the recovery incomplete and is retried on the next poll, never half-applied.
+        try {
+            $this->clients->forAction(IdentityRouter::FETCH)->fetch((string) $job['repository'], $request->branch, $request->worktree);
+        } catch (\Throwable) {
+            return false;
+        }
 
         return $this->store->recoverConflictResolution($request->jobId, $request->workerId, $this->controllerToken($request), $head, ($this->clock)());
     }
