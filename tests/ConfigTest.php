@@ -279,7 +279,7 @@ final class ConfigTest extends TestCase
     {
         $this->writeEnv('ENGINE=gemini');
         $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage('Invalid ENGINE=gemini in .env: expected claude, opencode or kimi.');
+        $this->expectExceptionMessage('Invalid ENGINE=gemini in .env: expected claude, opencode, kimi or codex.');
         Config::load($this->envFile);
     }
 
@@ -715,7 +715,7 @@ final class ConfigTest extends TestCase
     }
 
     /** A minimal Config for the fingerprint helpers, with the provider-relevant fields overridden. */
-    private function fingerprintConfig(?string $anthropicBaseUrl = null, ?string $anthropicModel = null, string $engine = Config::DEFAULT_ENGINE_FINGERPRINT, string $opencodeModel = '', string $kimiModel = ''): Config
+    private function fingerprintConfig(?string $anthropicBaseUrl = null, ?string $anthropicModel = null, string $engine = Config::DEFAULT_ENGINE_FINGERPRINT, string $opencodeModel = '', string $kimiModel = '', string $codexModel = ''): Config
     {
         return new Config(
             botToken: 't',
@@ -737,6 +737,7 @@ final class ConfigTest extends TestCase
             engine: $engine,
             opencodeModel: $opencodeModel,
             kimiModel: $kimiModel,
+            codexModel: $codexModel,
         );
     }
 
@@ -996,7 +997,110 @@ final class ConfigTest extends TestCase
         );
     }
 
-    /** A changed engine or model starts a new session, so the fingerprints of the three engines differ. */
+    public function testEngineCodexIsAccepted(): void
+    {
+        $this->writeEnv('ENGINE=codex');
+        self::assertSame('codex', Config::load($this->envFile)->engine);
+    }
+
+    public function testCodexKeysKeepTheirDefaultsWhenUnset(): void
+    {
+        $this->writeEnv();
+        $config = Config::load($this->envFile);
+
+        self::assertSame('codex', $config->codexBin);
+        self::assertSame('', $config->codexHome);
+        self::assertSame('', $config->codexModel);
+        self::assertSame([], $config->codexExtraArgs);
+        self::assertFalse($config->isCodex());
+    }
+
+    public function testCodexKeysAreParsedFromEnv(): void
+    {
+        $this->writeEnv("CODER_LOGINS=bot\nENGINE=codex\nCODEX_BIN=/usr/local/bin/codex\nCODEX_HOME=/srv/codex\nCODEX_MODEL=gpt-5-codex\nCODEX_EXTRA_ARGS=--foo, bar\n");
+        $config = Config::load($this->envFile);
+
+        self::assertTrue($config->isCodex());
+        self::assertSame(Config::ENGINE_CODEX, $config->engine);
+        self::assertSame('/usr/local/bin/codex', $config->codexBin);
+        self::assertSame('/srv/codex', $config->codexHome);
+        self::assertSame('gpt-5-codex', $config->codexModel);
+        self::assertSame(['--foo', 'bar'], $config->codexExtraArgs);
+    }
+
+    public function testEmptyCodexBinFallsBackToTheDefaultBinary(): void
+    {
+        // An empty CODEX_BIN must resolve to `codex` exactly as the installer probes it.
+        $this->writeEnv("ENGINE=codex\nCODEX_BIN=\n");
+
+        self::assertSame('codex', Config::load($this->envFile)->codexBin);
+    }
+
+    public function testRelativeCodexHomeIsRejectedOnACodexInstance(): void
+    {
+        // A relative home never works: the run home links auth.json from it, and a relative symlink
+        // target resolves against the link's own directory, so the link dangles.
+        $this->writeEnv("CODER_LOGINS=bot\nENGINE=codex\nCODEX_HOME=codex-home\n");
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('CODEX_HOME=codex-home in .env must be an absolute path');
+        Config::load($this->envFile);
+    }
+
+    public function testRelativeCodexHomeIsNotRejectedOnAnotherEngine(): void
+    {
+        // CODEX_HOME is only read by a Codex run, so a Claude instance starts without a check.
+        $this->writeEnv("CODER_LOGINS=bot\nCODEX_HOME=codex-home\n");
+
+        self::assertSame('codex-home', Config::load($this->envFile)->codexHome);
+    }
+
+    public function testCodexFingerprintCarriesTheInstanceModel(): void
+    {
+        $config = $this->fingerprintConfig(engine: Config::ENGINE_CODEX, codexModel: 'gpt-5-codex');
+
+        // A Claude Code alias never reaches the fingerprint: the model of the instance does.
+        self::assertSame('codex:gpt-5-codex', $config->engineFingerprint());
+        self::assertSame('codex:gpt-5-codex', $config->engineFingerprint('opus'));
+    }
+
+    public function testCodexFingerprintWithoutAModelIsTheDefault(): void
+    {
+        $config = $this->fingerprintConfig(engine: Config::ENGINE_CODEX);
+
+        self::assertSame('codex:default', $config->engineFingerprint());
+        self::assertNotSame(
+            $config->engineFingerprint(),
+            $this->fingerprintConfig(engine: Config::ENGINE_CODEX, codexModel: 'gpt-5-codex')->engineFingerprint(),
+        );
+    }
+
+    /** Codex reads no user scope either, so the same memory setting reaches its runs the same way. */
+    public function testTheMemorySettingReachesACodexInstance(): void
+    {
+        $config = $this->engineConfig(Config::ENGINE_CODEX, memory3LayerBin: '/usr/local/bin/memory-3layer');
+
+        self::assertTrue($config->readsNoUserScope());
+        self::assertSame('/usr/local/bin/memory-3layer', $config->memoryBin());
+    }
+
+    public function testCodexHasNoContinuableStopHook(): void
+    {
+        self::assertFalse($this->engineConfig(Config::ENGINE_CODEX)->hasContinuableStopHook());
+    }
+
+    public function testEachEpicModelKeyIsReportedAsNotAppliedOnCodex(): void
+    {
+        foreach (['MODEL_EPIC_TICK', 'MODEL_EPIC_FINAL', 'MODEL_EPIC_REVIEW'] as $key) {
+            $this->writeEnv("CODER_LOGINS=bot\nENGINE=codex\n{$key}=gpt-5-codex\n");
+            self::assertSame(
+                [$key.' is not applied on Codex: /model is read-only and the model of every run comes from CODEX_MODEL.'],
+                Config::load($this->envFile)->startupWarnings('/nonexistent-home'),
+            );
+        }
+    }
+
+    /** A changed engine or model starts a new session, so the fingerprints of the four engines differ. */
     public function testEveryEngineHasItsOwnFingerprint(): void
     {
         self::assertNotSame(
@@ -1005,6 +1109,10 @@ final class ConfigTest extends TestCase
         );
         self::assertNotSame(
             $this->fingerprintConfig(engine: Config::ENGINE_OPENCODE, opencodeModel: 'anthropic/sonnet')->engineFingerprint(),
+            $this->fingerprintConfig(engine: Config::ENGINE_KIMI, kimiModel: 'kimi-k2')->engineFingerprint(),
+        );
+        self::assertNotSame(
+            $this->fingerprintConfig(engine: Config::ENGINE_CODEX, codexModel: 'gpt-5-codex')->engineFingerprint(),
             $this->fingerprintConfig(engine: Config::ENGINE_KIMI, kimiModel: 'kimi-k2')->engineFingerprint(),
         );
     }
@@ -1114,7 +1222,7 @@ final class ConfigTest extends TestCase
     }
 
     /** A Config of one engine, built directly so a predicate of a single engine can be read on its own. */
-    private function engineConfig(string $engine, string $kimiModel = '', string $kimiHome = '', string $memory3LayerBin = ''): Config
+    private function engineConfig(string $engine, string $kimiModel = '', string $kimiHome = '', string $memory3LayerBin = '', string $codexModel = '', string $codexHome = ''): Config
     {
         return new Config(
             botToken: 't',
@@ -1135,6 +1243,8 @@ final class ConfigTest extends TestCase
             kimiHome: $kimiHome,
             kimiModel: $kimiModel,
             memory3LayerBin: $memory3LayerBin,
+            codexModel: $codexModel,
+            codexHome: $codexHome,
         );
     }
 }

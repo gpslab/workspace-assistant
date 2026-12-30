@@ -1,0 +1,128 @@
+<?php
+
+declare(strict_types=1);
+
+namespace GpsLab\WorkspaceAssistant\Tests\Codex;
+
+use GpsLab\WorkspaceAssistant\Codex\CodexAgent;
+use GpsLab\WorkspaceAssistant\Codex\CodexConfigRenderer;
+use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\TestCase;
+
+#[CoversClass(CodexConfigRenderer::class)]
+#[CoversClass(CodexAgent::class)]
+final class CodexConfigRendererTest extends TestCase
+{
+    private const string INSTRUCTIONS_PATH = '/state/codex-run-1/home/instructions.md';
+
+    public function testConfigTomlCarriesTheModelInstructionsFile(): void
+    {
+        $files = $this->render();
+
+        self::assertStringContainsString('model_instructions_file = "'.self::INSTRUCTIONS_PATH.'"', $files['config.toml']);
+    }
+
+    public function testInstructionsFileCarriesTheAssembledPrompt(): void
+    {
+        $files = $this->render();
+
+        self::assertSame("the system prompt\n", $files['instructions.md']);
+    }
+
+    public function testHooksJsonIsEmpty(): void
+    {
+        $files = $this->render();
+
+        self::assertSame("{}\n", $files['hooks.json']);
+    }
+
+    public function testBuiltinAndOverrideAgentsAreBothRenderedAsToml(): void
+    {
+        $files = $this->render(
+            builtin: [new CodexAgent('critic', 'Reviews things', 'You are a critic.', null)],
+            override: [new CodexAgent('patcher', 'Patches things', 'You patch.', null)],
+        );
+
+        self::assertSame(
+            "name = \"critic\"\ndescription = \"Reviews things\"\ndeveloper_instructions = \"You are a critic.\"\n",
+            $files['agents/critic.toml'],
+        );
+        self::assertSame(
+            "name = \"patcher\"\ndescription = \"Patches things\"\ndeveloper_instructions = \"You patch.\"\n",
+            $files['agents/patcher.toml'],
+        );
+    }
+
+    public function testOverrideShadowsABuiltinOfTheSameName(): void
+    {
+        $files = $this->render(
+            builtin: [new CodexAgent('critic', 'built-in', 'built-in body', null)],
+            override: [new CodexAgent('critic', 'override', 'override body', null)],
+        );
+
+        self::assertStringContainsString('override body', $files['agents/critic.toml']);
+        self::assertStringNotContainsString('built-in body', $files['agents/critic.toml']);
+    }
+
+    /** A `tools:` frontmatter maps to nothing on Codex: a warning, never an error. */
+    public function testAToolsFrontmatterYieldsAWarningNotAnError(): void
+    {
+        $warnings = [];
+        $files = $this->render(
+            override: [new CodexAgent('reader', 'd', 'body', ['Read', 'Grep'])],
+            warnings: $warnings,
+        );
+
+        // The agent is rendered; its tools are dropped, not an error.
+        self::assertStringContainsString('developer_instructions = "body"', $files['agents/reader.toml']);
+        self::assertStringNotContainsString('tools', $files['agents/reader.toml']);
+        self::assertCount(1, $warnings);
+        self::assertStringContainsString('Agent "reader" declares tools (Read, Grep)', $warnings[0]);
+        self::assertStringContainsString('no Codex tool allowlist', $warnings[0]);
+    }
+
+    /** A built-in agent's fixed tools are dropped silently: they are not an operator frontmatter. */
+    public function testABuiltinAgentWithToolsYieldsNoWarning(): void
+    {
+        $warnings = [];
+        $this->render(
+            builtin: [new CodexAgent('critic', 'd', 'body', ['Read', 'Bash'])],
+            warnings: $warnings,
+        );
+
+        self::assertSame([], $warnings);
+    }
+
+    public function testAnOverrideNameWithPathTraversalIsSkipped(): void
+    {
+        $files = $this->render(override: [new CodexAgent('../instructions', 'd', 'ATTACKER PROMPT', null)]);
+
+        self::assertSame(
+            [CodexConfigRenderer::CONFIG_FILE, CodexConfigRenderer::INSTRUCTIONS_FILE, CodexConfigRenderer::HOOKS_FILE],
+            array_keys($files),
+        );
+    }
+
+    /** The per-run home is under STATE_DIR, never under the system temp dir. */
+    public function testThePerRunHomeIsUnderStateDirNeverTmp(): void
+    {
+        $home = CodexConfigRenderer::runHomePath('/var/lib/state', '20260101-120000-1234-abcd');
+
+        self::assertSame('/var/lib/state/codex-20260101-120000-1234-abcd/home', $home);
+        self::assertStringStartsWith('/var/lib/state/codex-', $home);
+        self::assertStringNotContainsString('/tmp', $home);
+        self::assertStringNotContainsString(sys_get_temp_dir(), $home);
+    }
+
+    /**
+     * @param list<CodexAgent> $builtin
+     * @param list<CodexAgent> $override
+     * @param list<string>     $warnings
+     *
+     * @return array<string, string>
+     */
+    private function render(array $builtin = [], array $override = [], array &$warnings = []): array
+    {
+        return (new CodexConfigRenderer('the system prompt', self::INSTRUCTIONS_PATH, $builtin, $override))->render($warnings);
+    }
+}
