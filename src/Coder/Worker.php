@@ -451,8 +451,12 @@ final class Worker
             // engine signal, so it is classified from the message text alone. An environmental failure
             // self-heals; a code/unknown failure is diagnosed and bounded-retried.
             $failure = Failure::classify($this->config->engine, null, null, $e->getMessage(), new ClaudeErrorText(new Locale()));
-            $diagnostics['failure'] = ['class' => $failure->class];
-            $action = $this->failures->action($failure, $this->config->engine, ($this->clock)());
+            // Same-class failure state carries forward (a prior `self_healed` survives a second
+            // environmental failure), mirroring the engine-failure path's `$carry` handling.
+            $previous = is_array($diagnostics['failure'] ?? null) ? $diagnostics['failure'] : [];
+            $carry = ($previous['class'] ?? null) === $failure->class ? $previous : [];
+            $action = $this->failures->action($failure, $this->config->engine, ($this->clock)(), $carry);
+            $diagnostics['failure'] = array_merge(['class' => $failure->class], $action->state);
             if ($action->kind === FailureAction::SELF_HEAL) {
                 return $this->selfHealFailure(
                     $job, $lease, $diagnostics, $runId, $branch, $path, $head, $sessionId, self::issueNumber($job), $tick,
@@ -841,6 +845,8 @@ final class Worker
         $jobId = $job['id'];
         // A single self-heal per job: a second environmental failure after a restore is terminal.
         if (($diagnostics['failure']['self_healed'] ?? false) === true) {
+            $diagnostics['failure']['reason'] = 'environmental';
+
             return $this->terminalFailure(
                 $job, $lease, $diagnostics,
                 new FailureAction(FailureAction::TERMINAL, reason: 'environmental', humanReason: 'Could not self-heal the environment after a restore.', notifyKind: Failure::ENVIRONMENTAL),
@@ -855,6 +861,7 @@ final class Worker
             $diagnostics['failure']['self_healed'] = true;
         } catch (\Throwable $e) {
             $diagnostics['failure']['self_heal_error'] = $e->getMessage();
+            $diagnostics['failure']['reason'] = 'self_heal_failed';
 
             return $this->terminalFailure(
                 $job, $lease, $diagnostics,

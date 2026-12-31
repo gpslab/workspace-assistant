@@ -60,7 +60,10 @@ final class FailureHandler
             ),
             Failure::WINDOW => $this->windowAction($failure, $engine, $now, $state),
             Failure::RATE => $this->rateAction($failure, $now, $state),
-            Failure::ENVIRONMENTAL => new FailureAction(FailureAction::SELF_HEAL),
+            Failure::ENVIRONMENTAL => new FailureAction(
+                FailureAction::SELF_HEAL,
+                state: ['self_healed' => (bool) ($state['self_healed'] ?? false)],
+            ),
             Failure::FORGE => $this->forgeAction($now, $state),
             default => new FailureAction(FailureAction::DIAGNOSE),
         };
