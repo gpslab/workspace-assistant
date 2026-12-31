@@ -655,6 +655,41 @@ final class PmGateHookTest extends TestCase
         self::assertNull(PmGateHook::toolCommand(['command' => 5]));
     }
 
+    /**
+     * The Codex deny reason names the sub-agent call the gate counts: the `spawn_agent` tool, not the
+     * Claude Code `run_in_background` parameter or Kimi's `subagent_type` Codex does not use.
+     */
+    public function testCodexDenyReasonNamesSpawnAgent(): void
+    {
+        $calls = [['agent' => 'critic', 'callAt' => 1, 'resultAt' => 2, 'completed' => true, 'asyncLaunched' => false, 'isSidechain' => false]];
+
+        $codex = PmGateHook::decideOnCalls($calls, self::config(), 'pm', '', PmGateHook::ENGINE_CODEX);
+
+        self::assertStringContainsString('Run each missing stage as a `spawn_agent` call and wait for its result before starting the next one, in the order of the runbook, then create the issue.', $codex['reason']);
+        self::assertStringNotContainsString('run_in_background', $codex['reason']);
+        self::assertStringNotContainsString('subagent_type', $codex['reason']);
+    }
+
+    /** `ENGINE_CODEX` routes {@see PmGateHook::decideFromInput()} into the Codex reader. */
+    public function testCodexRoutesThroughTheCodexReader(): void
+    {
+        $jsonl = $this->dir.'/transcript.jsonl';
+        $side = $this->dir.'/subagents.jsonl';
+        file_put_contents($jsonl, "{\"type\":\"item.completed\",\"item\":{\"type\":\"collab_tool_call\",\"tool\":\"spawn_agent\"}}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"collab_tool_call\",\"tool\":\"wait\"}}\n");
+        file_put_contents($side, "{\"event\":\"SubagentStart\",\"agent_type\":\"critic\",\"agent_id\":\"a\"}\n{\"event\":\"SubagentStop\",\"agent_type\":\"critic\",\"agent_id\":\"a\"}\n");
+
+        $input = ['command' => self::CREATE, 'transcript_path' => $jsonl, 'side_file' => $side, 'engine' => PmGateHook::ENGINE_CODEX];
+
+        $allowed = PmGateHook::decideFromInput($input, self::kimiCriticConfig(), 'pm', '');
+        self::assertSame(PmGateHook::ALLOW, $allowed['decision']);
+
+        // With no recorded start the stage never counts, so the same history is denied.
+        file_put_contents($side, '');
+        $denied = PmGateHook::decideFromInput($input, self::kimiCriticConfig(), 'pm', '');
+        self::assertSame(PmGateHook::DENY, $denied['decision']);
+        self::assertStringContainsString('critique (agent critic)', $denied['reason']);
+    }
+
     public function testSkipWithReasonWhereAllowed(): void
     {
         $lines = [self::user('x')];

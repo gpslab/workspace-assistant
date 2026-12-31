@@ -8,6 +8,7 @@ use GpsLab\WorkspaceAssistant\Codex\CodexRunner;
 use GpsLab\WorkspaceAssistant\Config;
 use GpsLab\WorkspaceAssistant\Locale;
 use GpsLab\WorkspaceAssistant\Memory\MemoryContext;
+use GpsLab\WorkspaceAssistant\PmGateHook;
 use GpsLab\WorkspaceAssistant\RunnerFactory;
 use GpsLab\WorkspaceAssistant\RunnerState;
 use GpsLab\WorkspaceAssistant\SystemPrompt;
@@ -262,6 +263,30 @@ final class CodexRunnerTest extends TestCase
         $runner->kill();
     }
 
+    /** A gated run's environment reaches the renderer: the gate hooks and the serial pin. */
+    public function testAGatedRunRendersTheGateAndPinsParallelism(): void
+    {
+        $bin = $this->fake('plain.jsonl', sleepAfterUs: 3_000_000);
+        $runner = $this->runner($bin, extraEnv: [
+            PmGateHook::KIND_ENV => 'pm',
+            PmGateHook::RUN_ENV => 'run-gate',
+        ]);
+
+        $runner->start('hello', null);
+        $this->waitForFile($this->doneFile());
+        $runner->poll();
+
+        $homes = glob($this->root.'/state/codex-*') ?: [];
+        self::assertCount(1, $homes);
+        $home = $homes[0].'/home';
+        self::assertStringContainsString('max_concurrent_threads_per_session = 1', (string) file_get_contents($home.'/config.toml'));
+        $hooks = json_decode((string) file_get_contents($home.'/hooks.json'), true, 512, JSON_THROW_ON_ERROR);
+        self::assertArrayHasKey('SubagentStart', $hooks['hooks']);
+        self::assertStringContainsString('pm-gate-hook.php', $hooks['hooks']['PreToolUse'][0]['hooks'][1]['command']);
+
+        $runner->kill();
+    }
+
     /** This engine reads no user scope, so the memory of the instance reaches instructions.md. */
     public function testTheMemoryOfTheInstanceIsInjectedIntoInstructions(): void
     {
@@ -313,7 +338,10 @@ final class CodexRunnerTest extends TestCase
         self::assertDirectoryExists($live);
     }
 
-    /** @param list<string> $extraArgs */
+    /**
+     * @param list<string>          $extraArgs
+     * @param array<string, string> $extraEnv
+     */
     private function runner(
         string $bin,
         string $codexModel = '',
@@ -323,6 +351,7 @@ final class CodexRunnerTest extends TestCase
         array $extraArgs = [],
         string $codexHome = '',
         ?MemoryContext $memory = null,
+        array $extraEnv = [],
     ): CodexRunner {
         return new CodexRunner(
             codexBin: $bin,
@@ -331,6 +360,7 @@ final class CodexRunnerTest extends TestCase
             extraArgs: $extraArgs,
             stallTimeout: $stall,
             mode: SystemPrompt::MODE_ARCH,
+            extraEnv: $extraEnv,
             locale: new Locale(),
             stateDir: $this->root.'/state',
             withAgents: $withAgents,
