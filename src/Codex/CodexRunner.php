@@ -33,10 +33,10 @@ use GpsLab\WorkspaceAssistant\TurnRecord;
  * renderer writes `config.toml` (with the `model_instructions_file` pointer and, on a gated run,
  * `[agents] max_concurrent_threads_per_session = 1`), `instructions.md` (the assembled system
  * prompt), `hooks.json` (the native Codex hooks: the secret guard on every run, plus the PM gate and
- * the `SubagentStart` / `SubagentStop` recorders on a gated run) and `agents/*.toml`; `auth.json` is
- * a symlink into the login home (`CODEX_HOME`, default `~/.codex`), so the credential is never
- * copied. The home is never under the system temp dir: Codex refuses to create its helper binaries
- * when `CODEX_HOME` resolves there.
+ * the `SubagentStart` / `SubagentStop` recorders on a gated run; a review run also carries the review
+ * `Stop` hook and its commit hook) and `agents/*.toml`; `auth.json` is a symlink into the login home
+ * (`CODEX_HOME`, default `~/.codex`), so the credential is never copied. The home is never under the
+ * system temp dir: Codex refuses to create its helper binaries when `CODEX_HOME` resolves there.
  *
  * The model is pinned by the instance ({@see Config::$codexModel}, passed as `-m`); the `$model` of
  * a {@see JobRunner::launchJob()} call is a Claude Code alias and is deliberately ignored. A resumed
@@ -105,7 +105,7 @@ final class CodexRunner implements AgentRunner
 
     private ?string $promptHash = null;
 
-    /** The turn of the finished run, for a check the Bot runs after it ({@see AgentRunner::turnRecord()}). */
+    /** The turn of the finished run, from its `--json` stdout ({@see AgentRunner::turnRecord()}). */
     private ?TurnRecord $turnRecord = null;
 
     /**
@@ -464,6 +464,7 @@ final class CodexRunner implements AgentRunner
         // A gated run carries the gate kind and run id in its environment (set by JobRunner); an
         // arch or /compact run has none and renders the secret guard alone. The state dir is the
         // runner's own: the gate hooks pass it to the PHP hooks that read the snapshot and side file.
+        // The forge and the `--json` stdout file are the review Stop hook's own inputs.
         $kind = $this->extraEnv[PmGateHook::KIND_ENV] ?? '';
         $runId = $this->extraEnv[PmGateHook::RUN_ENV] ?? '';
         $renderer = new CodexConfigRenderer(
@@ -474,6 +475,8 @@ final class CodexRunner implements AgentRunner
             $this->stateDir,
             $kind,
             $runId,
+            $this->forge,
+            $this->files[1],
         );
 
         foreach ($renderer->render($warnings) as $relative => $content) {
@@ -765,8 +768,9 @@ final class CodexRunner implements AgentRunner
     private function buildResult(int $exit): RunAnswer
     {
         $turn = CodexJsonlParser::parse($this->lines);
-        // The same turn in the neutral shape the Bot's post-run checks work on: Codex has no Stop
-        // hook, so what the record carries (the shell calls and the final text) is all they get.
+        // The same turn in the neutral shape the review status check works on, built from the bot's
+        // own `--json` stdout (never from Codex's `transcript_path`). The review Stop hook enforces
+        // the status in-run; the record remains for a diagnostic of the finished turn.
         $this->turnRecord = TurnRecord::fromToolCalls($turn->toolCalls, $turn->finalText);
 
         $engineError = $turn->error ?? (trim($this->stderr) !== '' ? trim($this->stderr) : null);

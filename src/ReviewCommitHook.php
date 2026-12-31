@@ -421,11 +421,21 @@ final class ReviewCommitHook
      */
     public static function hookEntry(string $stateDir): array
     {
+        return ['matcher' => 'Bash', 'hooks' => [['type' => 'command', 'command' => self::failClosedCommand($stateDir)]]];
+    }
+
+    /**
+     * The fail-closed shell command that runs the hook: a failure of the PHP script (or of PHP itself)
+     * prints {@see FAILURE_REASON} to stderr and exits 2, which both Claude Code and Codex turn into a
+     * PreToolUse block. Shared by the Claude `--settings` entry and the Codex `hooks.json` PreToolUse
+     * handler.
+     */
+    public static function failClosedCommand(string $stateDir): string
+    {
         $inner = escapeshellarg(PHP_BINARY).' '
             .escapeshellarg(dirname(__DIR__).'/bin/review-commit-hook.php').' '
             .escapeshellarg($stateDir);
-        $command = '{ '.$inner.' || { echo '.escapeshellarg(self::FAILURE_REASON).' >&2; false; }; } || exit 2';
 
-        return ['matcher' => 'Bash', 'hooks' => [['type' => 'command', 'command' => $command]]];
+        return '{ '.$inner.' || { echo '.escapeshellarg(self::FAILURE_REASON).' >&2; false; }; } || exit 2';
     }
 }

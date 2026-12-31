@@ -73,6 +73,52 @@ final class CodexConfigRendererTest extends TestCase
         self::assertStringNotContainsString('max_concurrent_threads_per_session', $arch['config.toml']);
     }
 
+    public function testAReviewRunRendersTheReviewStopHookAndCommitHook(): void
+    {
+        $files = (new CodexConfigRenderer(
+            'the system prompt',
+            self::INSTRUCTIONS_PATH,
+            [],
+            [],
+            '/state',
+            'review',
+            'run-review',
+            'github',
+            '/state/runs/x.out',
+        ))->render();
+
+        $hooks = json_decode($files['hooks.json'], true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($hooks);
+        $stop = $hooks['hooks']['Stop'][0]['hooks'][0]['command'] ?? '';
+        self::assertStringContainsString('review-stop-hook.php', $stop);
+        self::assertStringContainsString("'--forge=github'", $stop);
+        self::assertStringContainsString("'--json-stdout=/state/runs/x.out'", $stop);
+
+        $commands = array_column($hooks['hooks']['PreToolUse'][0]['hooks'], 'command');
+        self::assertNotEmpty(array_filter($commands, static fn (string $c): bool => str_contains($c, 'review-commit-hook.php')));
+    }
+
+    /** An epic review keeps the commit hook but drops the Stop hook: its verdict is the signal's job. */
+    public function testAnEpicReviewRunRendersTheCommitHookWithoutTheStopHook(): void
+    {
+        $files = (new CodexConfigRenderer(
+            'the system prompt',
+            self::INSTRUCTIONS_PATH,
+            [],
+            [],
+            '/state',
+            'epic_review',
+            'run-epic-review',
+            'github',
+            '/state/runs/x.out',
+        ))->render();
+
+        $hooks = json_decode($files['hooks.json'], true, 512, JSON_THROW_ON_ERROR);
+        self::assertArrayNotHasKey('Stop', $hooks['hooks']);
+        $commands = array_column($hooks['hooks']['PreToolUse'][0]['hooks'], 'command');
+        self::assertNotEmpty(array_filter($commands, static fn (string $c): bool => str_contains($c, 'review-commit-hook.php')));
+    }
+
     public function testBuiltinAndOverrideAgentsAreBothRenderedAsToml(): void
     {
         $files = $this->render(

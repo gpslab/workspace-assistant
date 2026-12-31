@@ -72,6 +72,29 @@ final class ReviewStatusHookTest extends TestCase
         return TurnRecord::fromToolCalls($turn->toolCalls, $turn->finalText);
     }
 
+    /** A Codex `item.completed` shell call, one line of the bot's captured `--json` stdout. */
+    private static function codexShell(string $command): string
+    {
+        return (string) json_encode(['type' => 'item.completed', 'item' => ['type' => 'command_execution', 'command' => $command, 'exit_code' => 0]]);
+    }
+
+    /** The final answer of a Codex `--json` stream. */
+    private static function codexText(string $text): string
+    {
+        return (string) json_encode(['type' => 'item.completed', 'item' => ['type' => 'agent_message', 'phase' => 'final_answer', 'text' => $text]]);
+    }
+
+    /**
+     * The turn record the review Stop hook builds from the bot's captured `--json` stdout and the
+     * hook input's `last_assistant_message` (never from Codex's `transcript_path`).
+     *
+     * @param list<string> $lines
+     */
+    private static function codexRecord(array $lines, string $reply = '🟢 Merge — a#1'): TurnRecord
+    {
+        return ReviewStatusHook::codexTurnRecord($lines, $reply);
+    }
+
     /** The command that publishes a review status on PR 1, the one the check counts. */
     private static function publishCommand(string $event = 'APPROVE', string $body = 'ok'): string
     {
@@ -318,6 +341,75 @@ final class ReviewStatusHookTest extends TestCase
         self::assertIsArray($settings);
 
         self::assertStringEndsWith("'/srv/state' '--forge=gitlab'", $settings['hooks']['Stop'][0]['hooks'][0]['command']);
+    }
+
+    public function testCodexStopHookCommandPointsTheStopHookAtTheJsonStdout(): void
+    {
+        $command = ReviewStatusHook::codexStopHookCommand('/srv/state', 'github', '/srv/state/runs/x.out');
+
+        self::assertStringContainsString(dirname(__DIR__).'/bin/review-stop-hook.php', $command);
+        self::assertStringEndsWith("'/srv/state' '--forge=github' '--json-stdout=/srv/state/runs/x.out'", $command);
+    }
+
+    /** The Codex turn record is built from the bot's `--json` stdout, not from `transcript_path`. */
+    public function testCodexTurnRecordIsBuiltFromTheJsonStdout(): void
+    {
+        $lines = [self::codexShell('gh pr view 1'), self::codexText('the last answer')];
+
+        $turn = self::codexRecord($lines, '🟢 Merge — a#1');
+
+        self::assertSame(['gh pr view 1'], $turn->commands());
+        self::assertSame('🟢 Merge — a#1', $turn->finalText);
+    }
+
+    public function testCodexTurnBlocksAndIsReleasedOnlyOnTheRepeat(): void
+    {
+        $turn = self::codexRecord([self::codexShell('gh pr view 1')]);
+
+        self::assertSame(ReviewStatusHook::BLOCK, ReviewStatusHook::decideTurn($turn, false), 'the first pass asks for the status');
+        self::assertSame(ReviewStatusHook::MISSING, ReviewStatusHook::decideTurn($turn, true), 'the repeat releases the run');
+    }
+
+    public function testCodexTurnWithThePublishedStatusPasses(): void
+    {
+        $publish = 'gh api repos/o/r/pulls/1/reviews -f commit_id='.self::SHA.' -f event=APPROVE -f body="C1 — fixed"';
+        $turn = self::codexRecord([self::codexShell('gh pr view 1'), self::codexShell($publish)]);
+
+        self::assertSame(ReviewStatusHook::PASS, ReviewStatusHook::decideTurn($turn, false));
+    }
+
+    /** The real path: the Codex Stop hook blocks until the status is set and releases on the repeat. */
+    public function testCodexStopHookBlocksUntilTheStatusIsSet(): void
+    {
+        $dir = sys_get_temp_dir().'/rsh-'.bin2hex(random_bytes(4));
+        mkdir($dir);
+        $json = $dir.'/run.out';
+        // PR activity without a published status: the turn must be blocked, then released on the repeat.
+        file_put_contents($json, implode("\n", [self::codexShell('gh pr view 1')])."\n");
+        $run = static function (bool $active) use ($dir, $json): array {
+            $stdin = (string) json_encode(['session_id' => 's1', 'last_assistant_message' => '🟢 Merge — a#1', 'stop_hook_active' => $active]);
+            $proc = proc_open(
+                [PHP_BINARY, dirname(__DIR__).'/bin/review-stop-hook.php', $dir, '--json-stdout='.$json],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes,
+            );
+            self::assertIsResource($proc);
+            fwrite($pipes[0], $stdin);
+            fclose($pipes[0]);
+            $out = (string) stream_get_contents($pipes[1]);
+            proc_close($proc);
+
+            return [$out, json_decode($out, true)];
+        };
+
+        [$out, $first] = $run(false);
+        self::assertSame('block', $first['decision'], 'the first stop blocks while the status is unset');
+        self::assertStringContainsString('no successful review publication', $first['reason']);
+        // The anti-loop: the continued turn's stop returns no block and leaves the missing marker.
+        self::assertSame('', $run(true)[0]);
+        self::assertFileExists(ReviewStatusHook::markerPath($dir, 's1'));
+
+        exec('rm -rf '.escapeshellarg($dir));
     }
 
     private static function glabNote(string $marker, string $text = 'C1 — fixed: src/A.php'): string

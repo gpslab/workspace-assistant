@@ -4,7 +4,11 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Codex;
 
+use GpsLab\WorkspaceAssistant\Config;
 use GpsLab\WorkspaceAssistant\PmGateHook;
+use GpsLab\WorkspaceAssistant\PmRunbook;
+use GpsLab\WorkspaceAssistant\ReviewCommitHook;
+use GpsLab\WorkspaceAssistant\ReviewStatusHook;
 
 /**
  * Renders the files of a Codex run home as in-memory data (relative path -> content).
@@ -15,7 +19,8 @@ use GpsLab\WorkspaceAssistant\PmGateHook;
  * max_concurrent_threads_per_session = 1` on a gated run), `instructions.md` (the assembled system
  * prompt), `hooks.json` (the native Codex hooks: a `PreToolUse` `Bash` hook running the secret guard
  * and, on a gated run, the PM gate, plus the `SubagentStart` / `SubagentStop` hooks that record the
- * per-run side file) and `agents/<name>.toml` (the bot's built-in and the instance's agents).
+ * per-run side file; a review run also carries the review `Stop` hook and its commit hook) and
+ * `agents/<name>.toml` (the bot's built-in and the instance's agents).
  *
  * The `auth.json` of the logged-in home is not part of this data: the runner symlinks it into the
  * run home so the credential is never copied.
@@ -53,6 +58,10 @@ final class CodexConfigRenderer
      *                                           run without a gate (arch, /compact), which runs the
      *                                           secret guard alone
      * @param string           $runId            the gate run id the hooks pass on; '' without a gate
+     * @param string           $forge            the forge of the run; it selects the review Stop hook's
+     *                                           reason text
+     * @param string           $jsonStdoutPath   the bot's captured `codex exec --json` stdout, the turn
+     *                                           record source of the review Stop hook
      */
     public function __construct(
         private readonly string $systemPrompt,
@@ -62,6 +71,8 @@ final class CodexConfigRenderer
         private readonly string $stateDir = '',
         private readonly string $kind = '',
         private readonly string $runId = '',
+        private readonly string $forge = Config::FORGE_GITHUB,
+        private readonly string $jsonStdoutPath = '',
     ) {
     }
 
@@ -150,6 +161,12 @@ final class CodexConfigRenderer
      * gated run adds the PM gate and the `SubagentStart` / `SubagentStop` recorders. The deny shape
      * and the fail-closed exit code (`onFailure: block`) are what the existing PHP hooks already
      * produce and what Codex's PreToolUse output schema accepts.
+     *
+     * A review run additionally carries the review `Stop` hook — the continuable status check that
+     * blocks the turn until the review is published — and the review commit hook, both of the Claude
+     * Code in-run path. The commit hook also runs on an epic review (`epic_review`): its verdict and
+     * coverage are the signal's job, so it keeps no Stop hook, but the review still has to stay on
+     * the reviewed commit.
      */
     private function hooksJson(): string
     {
@@ -170,6 +187,17 @@ final class CodexConfigRenderer
                 .escapeshellarg($this->stateDir).' '.escapeshellarg($this->runId);
             $events['SubagentStart'] = [['hooks' => [['type' => 'command', 'command' => $record, 'timeout' => 600]]]];
             $events['SubagentStop'] = [['hooks' => [['type' => 'command', 'command' => $record, 'timeout' => 600]]]];
+        }
+
+        // The review Stop hook is pointed at the bot's captured `--json` stdout (never Codex's
+        // `transcript_path`); it is fail-open, so it carries no `onFailure`.
+        if ($this->kind === PmRunbook::SKIP_REVIEW) {
+            $stop = ReviewStatusHook::codexStopHookCommand($this->stateDir, $this->forge, $this->jsonStdoutPath);
+            $events['Stop'] = [['hooks' => [['type' => 'command', 'command' => $stop, 'timeout' => 600]]]];
+        }
+        // The commit hook command is fail-closed by its own `|| exit 2` shell wrapper.
+        if ($this->kind === PmRunbook::SKIP_REVIEW || $this->kind === PmRunbook::SKIP_EPIC_REVIEW) {
+            $preToolUse[] = ['type' => 'command', 'command' => ReviewCommitHook::failClosedCommand($this->stateDir), 'timeout' => 600];
         }
 
         $events['PreToolUse'] = [['matcher' => 'Bash', 'hooks' => $preToolUse]];
