@@ -686,6 +686,187 @@ final class WorktreeTest extends TestCase
         $worktrees->advancedMergeBase($prepared['branch'], $coderHead, $prepared['base_head'], 'master');
     }
 
+    public function testAdvancedFastForwardBaseReturnsNullWhenTheBranchRefIsMissing(): void
+    {
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+
+        self::assertNull(
+            $worktrees->advancedFastForwardBase('coder/job-999999', $this->baseHead, 'master'),
+            'A missing branch ref must fall back to the stored base head, not throw a git fatal.',
+        );
+    }
+
+    public function testAdvancedFastForwardBaseReturnsNullForACoderOnlyRange(): void
+    {
+        $this->seedOrigin();
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(80, 801);
+        $path = $prepared['path'];
+        $worktrees->commit($path, '#801: implement');
+
+        self::assertNull(
+            $worktrees->advancedFastForwardBase($prepared['branch'], $prepared['base_head'], 'master'),
+            'A range of only coder commits must not move the base head.',
+        );
+    }
+
+    public function testAdvancedFastForwardBaseAdvancesPastAContinuousForeignPrefix(): void
+    {
+        $this->seedOrigin();
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(81, 811);
+        $path = $prepared['path'];
+
+        // The base moves on a foreign-authored commit (the operator) and is pushed to origin, then the
+        // engine fast-forwards the branch onto it before committing its own coder work on top.
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['-c', 'user.name=Foreign Author', '-c', 'user.email=foreign@example.test', 'commit', '-q', '-m', 'Foreign base move']);
+        $this->pushOriginMaster();
+        $foreignTip = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->git($path, ['merge', '--ff-only', 'origin/master']);
+        file_put_contents($path.'/coder.txt', "coder\n");
+        $coderHead = $worktrees->commit($path, '#811: implement')['head'];
+
+        self::assertSame(
+            $foreignTip,
+            $worktrees->advancedFastForwardBase($prepared['branch'], $prepared['base_head'], 'master'),
+            'The foreign fast-forward prefix is advanced past, leaving only the coder commits.',
+        );
+        // reconcile() against the advanced base head sees only the coder's own commit, never the foreign
+        // base commit the fast-forward brought in.
+        $reconciled = $worktrees->reconcile($path, $prepared['branch'], $foreignTip, 811, 81);
+        self::assertSame([$coderHead], $reconciled['commits'], 'Only the coder commit is within the advanced base..HEAD.');
+    }
+
+    public function testAdvancedFastForwardBaseAdvancesAnAllForeignRangeToHead(): void
+    {
+        $this->seedOrigin();
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(82, 821);
+        $path = $prepared['path'];
+
+        // The engine fast-forwards the branch onto a newer base and produces no coder commit: the whole
+        // range is foreign, so the base advances to HEAD.
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['-c', 'user.name=Foreign Author', '-c', 'user.email=foreign@example.test', 'commit', '-q', '-m', 'Foreign base move']);
+        $this->pushOriginMaster();
+        $foreignTip = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->git($path, ['merge', '--ff-only', 'origin/master']);
+
+        self::assertSame(
+            $foreignTip,
+            $worktrees->advancedFastForwardBase($prepared['branch'], $prepared['base_head'], 'master'),
+            'An all-foreign range advances the base to HEAD.',
+        );
+    }
+
+    public function testAdvancedFastForwardBaseIsIdempotent(): void
+    {
+        $this->seedOrigin();
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(85, 851);
+        $path = $prepared['path'];
+
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['-c', 'user.name=Foreign Author', '-c', 'user.email=foreign@example.test', 'commit', '-q', '-m', 'Foreign base move']);
+        $this->pushOriginMaster();
+        $foreignTip = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->git($path, ['merge', '--ff-only', 'origin/master']);
+
+        self::assertSame($foreignTip, $worktrees->advancedFastForwardBase($prepared['branch'], $prepared['base_head'], 'master'));
+        // A second call from the already-advanced base finds no foreign prefix, so a resume after the
+        // advance never re-validates the foreign commits.
+        self::assertNull(
+            $worktrees->advancedFastForwardBase($prepared['branch'], $foreignTip, 'master'),
+            'The advance is deterministic and idempotent.',
+        );
+    }
+
+    public function testAdvancedFastForwardBaseRejectsAForgedForeignCommit(): void
+    {
+        $this->seedOrigin();
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(83, 831);
+        $path = $prepared['path'];
+
+        // The engine forges a foreign-authored commit directly in the worktree. It is not on the fetched
+        // base lineage (never pushed to origin), so the advance must refuse and reconcile() must reject it.
+        file_put_contents($path.'/forged.txt', "forged\n");
+        $this->git($path, ['add', '-A']);
+        $this->git($path, ['-c', 'user.name=Foreign Author', '-c', 'user.email=foreign@example.test', 'commit', '-q', '-m', '#831: forged foreign commit']);
+
+        self::assertNull(
+            $worktrees->advancedFastForwardBase($prepared['branch'], $prepared['base_head'], 'master'),
+            'A foreign commit that is not an ancestor of origin/master must never be skipped.',
+        );
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('unexpected author');
+        $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 831, 83);
+    }
+
+    public function testAdvancedFastForwardBaseRejectsASideLineResetThatDropsTheBase(): void
+    {
+        $this->seedOrigin();
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+
+        // Advance master by one commit, then create the worktree from that head, so the stored base head
+        // is `B` (the "did not go backwards" anchor) and not the initial fixture commit.
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base B']);
+        $baseB = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $prepared = $worktrees->prepare(86, 861);
+        $path = $prepared['path'];
+        self::assertSame($baseB, $prepared['base_head'], 'The worktree must be created from base B.');
+
+        // `origin/master` gains merge history: a side branch from the initial commit carries a foreign
+        // commit `X` that is neither an ancestor nor a descendant of B, and it is merged into master.
+        $this->git($this->repository, ['checkout', '-q', '-b', 'side', $this->baseHead]);
+        file_put_contents($this->repository.'/side.txt', "side\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['-c', 'user.name=Foreign Author', '-c', 'user.email=foreign@example.test', 'commit', '-q', '-m', 'Side X']);
+        $sideX = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->git($this->repository, ['checkout', '-q', 'master']);
+        $this->git($this->repository, ['merge', '--no-ff', '-q', '-m', 'Merge side', 'side']);
+        $this->pushOriginMaster();
+
+        // The engine resets the branch onto the side-line commit X and commits its coder work on top. X is
+        // an ancestor of `origin/master`, but B is not an ancestor of X, so the advance must refuse (the
+        // base would otherwise move backwards/sideways and silently drop B).
+        $this->git($path, ['reset', '--hard', $sideX]);
+        file_put_contents($path.'/coder.txt', "coder\n");
+        $worktrees->commit($path, '#861: implement');
+
+        self::assertNull(
+            $worktrees->advancedFastForwardBase($prepared['branch'], $prepared['base_head'], 'master'),
+            'A reset onto a side-line commit that does not contain the recorded base must not advance.',
+        );
+    }
+
+    public function testAdvancedFastForwardBaseRejectsAnInterleavedRange(): void
+    {
+        $this->seedOrigin();
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+        $prepared = $worktrees->prepare(84, 841);
+        $path = $prepared['path'];
+        $worktrees->commit($path, '#841: implement');
+
+        // A foreign commit after a coder commit is an interleaved range, not a continuous foreign prefix
+        // at the base: the advance refuses and reconcile() rejects it.
+        file_put_contents($path.'/foreign.txt', "foreign\n");
+        $this->git($path, ['add', '-A']);
+        $this->git($path, ['-c', 'user.name=Foreign Author', '-c', 'user.email=foreign@example.test', 'commit', '-q', '-m', '#841: interleaved foreign']);
+
+        self::assertNull(
+            $worktrees->advancedFastForwardBase($prepared['branch'], $prepared['base_head'], 'master'),
+            'An interleaved foreign/coder range must not be advanced.',
+        );
+    }
+
     public function testMergeBaseNoCommitAbortsAStaleMergeAndReMerges(): void
     {
         $this->seedOrigin();

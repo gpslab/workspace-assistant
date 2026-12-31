@@ -2687,6 +2687,69 @@ final class WorkerTest extends TestCase
         self::assertSame($base, $job['diagnostics']['base_head'] ?? null, 'The resume advances the base head past the merge.');
     }
 
+    public function testFreshJobFastForwardAdvancesTheBaseHeadAndPasses(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+        $worker = $this->worker(mode: 'fast_forward', clock: $clock);
+        $id = $this->enqueueIssue();
+
+        // The base moves upstream on the origin while the shared repo's HEAD is reset back, so a fresh
+        // job's prepare() captures the old base head and the engine fast-forwards the branch onto the
+        // newer `origin/master` before committing its own coder work.
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['-c', 'user.name=Foreign Author', '-c', 'user.email=foreign@example.test', 'commit', '-q', '-m', 'Foreign base move']);
+        $foreignTip = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->git($this->repository, ['push', '-q', 'origin', 'master']);
+        $this->git($this->repository, ['reset', '--hard', $this->baseHead]);
+
+        $result = $worker->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $result->status, (string) ($result->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame($foreignTip, $job['diagnostics']['base_head'] ?? null, 'The stored base head advances past the foreign fast-forward prefix.');
+    }
+
+    public function testFastForwardResumeAdvancesTheBaseHeadWithoutReValidating(): void
+    {
+        $this->seedOrigin();
+        $now = time();
+        $clock = static function () use (&$now): int { return $now; };
+
+        // The base moves upstream on the origin while the shared repo's HEAD is reset back, so a fresh
+        // job's prepare() captures the old base head and the engine fast-forwards onto the newer base.
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['-c', 'user.name=Foreign Author', '-c', 'user.email=foreign@example.test', 'commit', '-q', '-m', 'Foreign base move']);
+        $foreignTip = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->git($this->repository, ['push', '-q', 'origin', 'master']);
+        $this->git($this->repository, ['reset', '--hard', $this->baseHead]);
+
+        $id = $this->store->enqueue('example/repo', 'fixture', issueNumber: 7, diagnostics: [
+            'prompt' => 'Implement the fixture', 'base_head' => $this->baseHead,
+        ]);
+        // Simulate an interrupted run whose engine fast-forwarded the branch but whose advanced base
+        // head was never persisted: the stored base head is still the old one.
+        $worktrees = new Worktree($this->repository, $this->worktreeDir, self::AUTHOR_NAME, self::AUTHOR_EMAIL);
+        $prepared = $worktrees->prepare($id, 7, $this->baseHead);
+        $this->git($prepared['path'], ['merge', '--ff-only', 'origin/master']);
+
+        // A fresh worker resumes the interrupted run over the already-fast-forwarded branch: the resume
+        // base-head computation must move the base past the foreign prefix, never re-reconcile it.
+        $now += 400;
+        $result = $this->worker(clock: $clock)->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $result->status, 'The resume must not fail with an unexpected author: '.($result->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame($foreignTip, $job['diagnostics']['base_head'] ?? null, 'The resume advances the base head past the foreign fast-forward prefix.');
+    }
+
     public function testFindingFixRunEscalatesWhenTheEngineSmugglesASecondParent(): void
     {
         $this->seedOrigin();
