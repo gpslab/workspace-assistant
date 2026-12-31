@@ -56,14 +56,18 @@ final class Orchestrator
         private readonly ?Store $coderStore = null,
         private readonly bool $multiRepoReady = false,
     ) {
-        // An epic stop (block, and the cancel/pause transitions that route through this same seam)
-        // must also stop the epic's active coder jobs: a merged epic PR already left its job running
-        // forever before this wrap. Gates receives the wrapped closure too, so its block paths cancel
-        // jobs as well.
+        // An epic stop must also stop the epic's active coder jobs: a merged epic PR already left its
+        // job running forever before this wrap. The block itself is the load-bearing transition, so it
+        // runs first; a failed job stop must never swallow the block reason. Gates receives the wrapped
+        // closure too, so its block paths stop jobs as well.
         $rawBlock = $this->block;
         $this->block = function (string $slug, string $reason) use ($rawBlock): void {
-            $this->stopEpicJobs($slug);
             $rawBlock($slug, $reason);
+            try {
+                $this->stopEpicJobs($slug);
+            } catch (\Throwable $e) {
+                Log::line("epic {$slug}: failed to stop coder jobs: ".$e->getMessage());
+            }
         };
     }
 
@@ -137,9 +141,9 @@ final class Orchestrator
 
     /**
      * Cancel every active `source=epic` job of the epic's tasks. It is the single seam for the
-     * epic's stop transitions: the orchestrator's own block (through the wrapped block closure) and
-     * the external cancel/pause transitions call it. Idempotent — a task with no active job is a
-     * no-op, and a terminal job is never touched again.
+     * epic's stop transitions: the orchestrator's own block (through the wrapped block closure), and
+     * the external pause/cancel transitions (ChatSurface and JobRunner). Idempotent — a task with no
+     * active job is a no-op, and a terminal job is never touched again.
      */
     public function stopEpicJobs(string $slug): void
     {
@@ -263,7 +267,7 @@ final class Orchestrator
 
         // A failed epic job blocks the epic with the job's own diagnostic reason — never the generic
         // `no_movement` timeout — so a real failure stays distinguishable from stagnation.
-        if ($this->blockOnFailedEpicJob($slug)) {
+        if ($this->blockOnFailedEpicJob($slug, $states)) {
             return $states;
         }
         // A merged task's epic job is done: the draft PR was merged, so the job must not run forever.
@@ -367,23 +371,31 @@ final class Orchestrator
     /**
      * The failure projection: a `failed` `source=epic` job blocks the epic with the reason taken from
      * the job's diagnostics (last error / failure reason), not the `no_movement` timeout. The first
-     * failed task wins; the epic stops on the next poll after the job failed.
+     * unprojected failed task wins; the epic stops on the next poll after the job failed. Once the
+     * failure is projected it is recorded on the job, so a resume never re-blocks the epic on it.
+     *
+     * @param array<string, TaskState> $states
      */
-    private function blockOnFailedEpicJob(string $slug): bool
+    private function blockOnFailedEpicJob(string $slug, array $states): bool
     {
         if ($this->coderStore === null) {
             return false;
         }
         foreach ($this->db->epicTasks($slug) as $task) {
+            // A task whose PR has since merged is no longer failing: its work landed another way.
+            if (($states[$task['task']]->prState ?? null) === TaskState::MERGED) {
+                continue;
+            }
             $number = $this->owners->parse($task['task'])[2];
             if ($number === null) {
                 continue;
             }
-            $job = $this->coderStore->failedEpicJob($this->owners->slug($task['task']), $number);
+            $job = $this->coderStore->unprojectedEpicFailure($this->owners->slug($task['task']), $number);
             if ($job === null) {
                 continue;
             }
             ($this->block)($slug, $this->epicFailureReason($job));
+            $this->coderStore->projectEpicFailure($job['id']);
 
             return true;
         }

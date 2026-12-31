@@ -875,19 +875,65 @@ final class OrchestratorTest extends TestCase
         self::assertNotNull($job['cleanup_scheduled_at']);
     }
 
-    public function testFailedEpicJobBlocksTheEpicWithItsDiagnosticReason(): void
+    public function testFailedEpicJobBlocksTheEpicWithTheFailureReason(): void
     {
         $store = $this->coderStore();
-        $store->registerWorker(1);
-        $id = $store->enqueue('anime-db/b', 'coder/issue-2', 2, diagnostics: ['epic' => 'epic', 'task' => 'b#2', 'failure' => ['reason' => 'engine exploded']], source: Store::SOURCE_EPIC, now: $this->now);
-        $lease = $store->assign(1, 300, $this->now);
-        self::assertNotNull($lease);
-        self::assertTrue($store->fail($id, 1, $lease['lease_token'], 'engine exploded', null, $this->now));
+        $this->failEpicJob($store, [
+            'failure' => ['reason' => 'machine-token', 'diagnosis' => ['reason' => 'diag reason']],
+            'error' => 'raw error',
+        ], 'raw error');
 
         $this->orchestrator(coderStore: $store)->poll();
 
         self::assertSame(1, $this->blockedCount());
-        self::assertSame('engine exploded', $this->blockedReason(), 'the epic is blocked with the failed job\'s diagnostic reason, not the no_movement timeout.');
+        self::assertSame('machine-token', $this->blockedReason(), 'failure.reason wins over the diagnosis and the last error.');
+    }
+
+    public function testFailedEpicJobBlocksTheEpicWithTheDiagnosisReason(): void
+    {
+        $store = $this->coderStore();
+        $this->failEpicJob($store, [
+            'failure' => ['diagnosis' => ['reason' => 'diag reason']],
+            'error' => 'raw error',
+        ], 'raw error');
+
+        $this->orchestrator(coderStore: $store)->poll();
+
+        self::assertSame(1, $this->blockedCount());
+        self::assertSame('diag reason', $this->blockedReason(), 'the diagnosed reason is projected when failure.reason is absent.');
+    }
+
+    public function testFailedEpicJobBlocksTheEpicWithTheLastError(): void
+    {
+        $store = $this->coderStore();
+        $this->failEpicJob($store, ['error' => 'raw error'], 'raw error');
+
+        $this->orchestrator(coderStore: $store)->poll();
+
+        self::assertSame(1, $this->blockedCount());
+        self::assertSame('raw error', $this->blockedReason(), 'the last error is projected when no failure reason exists.');
+    }
+
+    public function testResumedEpicIsNotReblockedByAnAlreadyProjectedFailure(): void
+    {
+        $store = $this->coderStore();
+        $this->failEpicJob($store, ['failure' => ['reason' => 'machine-token']], 'raw error');
+
+        $c = $this->orchestrator(coderStore: $store);
+        $c->poll();
+        self::assertSame(1, $this->blockedCount());
+        self::assertSame('machine-token', $this->blockedReason());
+
+        // /epic resume puts the epic back to running; the failure is already projected.
+        $this->db->epicResume('epic');
+        self::assertSame('running', $this->db->epicGet('epic')['status'] ?? null);
+        // epicResume() stamps the wall clock, so the next poll's stagnation timer starts from it.
+        $this->now = time();
+
+        $c->poll();
+
+        self::assertSame(1, $this->blockedCount(), 'an already-projected failure must not re-block the resumed epic.');
+        self::assertSame('running', $this->db->epicGet('epic')['status'] ?? null, 'the epic stays running after resume.');
     }
 
     /** An epic task whose hot review requested changes: `$reviewedOnHead` says whether the review sits on the current head. */
@@ -905,6 +951,22 @@ final class OrchestratorTest extends TestCase
             epicVerdict: 'CHANGES_REQUESTED',
             epicReviewHead: $reviewHead,
         );
+    }
+
+    /**
+     * Fail an epic job for `b#2` with the given diagnostics and a distinct `last_error`.
+     *
+     * @param array<string, mixed> $diagnostics
+     */
+    private function failEpicJob(Store $store, array $diagnostics, string $lastError): int
+    {
+        $store->registerWorker(1, $this->now);
+        $jobId = $store->enqueue('anime-db/b', 'coder/issue-2', 2, diagnostics: array_merge(['epic' => 'epic', 'task' => 'b#2'], $diagnostics), source: Store::SOURCE_EPIC, now: $this->now);
+        $lease = $store->assign(1, 300, $this->now);
+        self::assertNotNull($lease);
+        self::assertTrue($store->fail($jobId, 1, $lease['lease_token'], $lastError, null, $this->now));
+
+        return $jobId;
     }
 
     /** Park an epic job in `awaiting_action` at `$head`, as the controller leaves it after publishing the draft PR. */
