@@ -355,13 +355,15 @@ SHELL;
      *
      * The prefix is walked oldest-first; only a *continuous* foreign prefix is skipped, so a coder commit
      * is never skipped and an interleaved foreign/coder range is refused (fail-closed, exactly as
-     * {@see reconcile()} rejects it). The advance is gated on provenance: the tip of the skipped prefix
-     * must be an ancestor of the controller-fetched `origin/<baseRef>` (the same property
-     * {@see verifyMergeConflictResolution()} asserts for a merge's second parent), so an engine-forged
-     * foreign commit — which is not on the base lineage — is never skipped; the advance refuses and the
-     * caller's reconcile rejects it as an unexpected author. Without a fresh `origin/<baseRef>` the
-     * ancestry check can only be false, so the advance refuses and the job fails as it does today, never
-     * silently. A range of only coder commits has no foreign prefix and does not move the base.
+     * {@see reconcile()} rejects it). The advance is gated on the same two anchors
+     * {@see verifyMergeConflictResolution()} asserts for a merge's second parent: the recorded base head
+     * must remain an ancestor of the skipped prefix's tip (the "did not go backwards" anchor, so a reset
+     * onto a side-line commit that dropped the base is refused), and the tip must be an ancestor of the
+     * controller-fetched `origin/<baseRef>` (so an engine-forged foreign commit — which is not on the base
+     * lineage — is never skipped). Either check failing refuses the advance and the caller's reconcile
+     * rejects the foreign commit as an unexpected author. Without a fresh `origin/<baseRef>` the ancestry
+     * check can only be false, so the advance refuses and the job fails as it does today, never silently.
+     * A range of only coder commits has no foreign prefix and does not move the base.
      *
      * @param string $branch   the deterministic branch (e.g. `coder/job-61`)
      * @param string $baseHead the stored base head the run started from
@@ -400,9 +402,10 @@ SHELL;
             // No foreign prefix (a range of only coder commits, or empty): never move the base.
             return null;
         }
-        // Provenance: the tip of the skipped prefix must lie on the fetched base lineage. An
-        // engine-forged commit is not an ancestor of `origin/<baseRef>`, so the advance refuses.
-        if (!$this->isAncestor($prefixTip, 'origin/'.$baseRef, $onTick)) {
+        // Provenance: the recorded base must remain an ancestor of the skipped prefix's tip (a reset onto
+        // a side-line commit that dropped the base is a backwards/sideways move), and the tip must lie on
+        // the fetched base lineage (an engine-forged commit is not an ancestor of `origin/<baseRef>`).
+        if (!$this->isAncestor($baseHead, $prefixTip, $onTick) || !$this->isAncestor($prefixTip, 'origin/'.$baseRef, $onTick)) {
             return null;
         }
 

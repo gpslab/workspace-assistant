@@ -808,6 +808,45 @@ final class WorktreeTest extends TestCase
         $worktrees->reconcile($path, $prepared['branch'], $prepared['base_head'], 831, 83);
     }
 
+    public function testAdvancedFastForwardBaseRejectsASideLineResetThatDropsTheBase(): void
+    {
+        $this->seedOrigin();
+        $worktrees = new Worktree($this->repository, $this->root.'/isolated', 'Coder Author', 'coder@example.test');
+
+        // Advance master by one commit, then create the worktree from that head, so the stored base head
+        // is `B` (the "did not go backwards" anchor) and not the initial fixture commit.
+        file_put_contents($this->repository.'/base.txt', "base\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['commit', '-q', '-m', 'Base B']);
+        $baseB = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $prepared = $worktrees->prepare(86, 861);
+        $path = $prepared['path'];
+        self::assertSame($baseB, $prepared['base_head'], 'The worktree must be created from base B.');
+
+        // `origin/master` gains merge history: a side branch from the initial commit carries a foreign
+        // commit `X` that is neither an ancestor nor a descendant of B, and it is merged into master.
+        $this->git($this->repository, ['checkout', '-q', '-b', 'side', $this->baseHead]);
+        file_put_contents($this->repository.'/side.txt', "side\n");
+        $this->git($this->repository, ['add', '-A']);
+        $this->git($this->repository, ['-c', 'user.name=Foreign Author', '-c', 'user.email=foreign@example.test', 'commit', '-q', '-m', 'Side X']);
+        $sideX = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $this->git($this->repository, ['checkout', '-q', 'master']);
+        $this->git($this->repository, ['merge', '--no-ff', '-q', '-m', 'Merge side', 'side']);
+        $this->pushOriginMaster();
+
+        // The engine resets the branch onto the side-line commit X and commits its coder work on top. X is
+        // an ancestor of `origin/master`, but B is not an ancestor of X, so the advance must refuse (the
+        // base would otherwise move backwards/sideways and silently drop B).
+        $this->git($path, ['reset', '--hard', $sideX]);
+        file_put_contents($path.'/coder.txt', "coder\n");
+        $worktrees->commit($path, '#861: implement');
+
+        self::assertNull(
+            $worktrees->advancedFastForwardBase($prepared['branch'], $prepared['base_head'], 'master'),
+            'A reset onto a side-line commit that does not contain the recorded base must not advance.',
+        );
+    }
+
     public function testAdvancedFastForwardBaseRejectsAnInterleavedRange(): void
     {
         $this->seedOrigin();
