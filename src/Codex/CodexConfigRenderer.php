@@ -4,14 +4,18 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Codex;
 
+use GpsLab\WorkspaceAssistant\PmGateHook;
+
 /**
  * Renders the files of a Codex run home as in-memory data (relative path -> content).
  *
  * Pure: it returns the contents the runner places in its isolated `CODEX_HOME` and writes to disk
  * itself. No file is written and no process is started. The run home has four artefacts:
- * `config.toml` (the `model_instructions_file` pointer), `instructions.md` (the assembled system
- * prompt), `hooks.json` (empty for now: no gate or guard is wired, see issues #2 and #3) and
- * `agents/<name>.toml` (the bot's built-in and the instance's agents).
+ * `config.toml` (the `model_instructions_file` pointer, plus `[agents]
+ * max_concurrent_threads_per_session = 1` on a gated run), `instructions.md` (the assembled system
+ * prompt), `hooks.json` (the native Codex hooks: a `PreToolUse` `Bash` hook running the secret guard
+ * and, on a gated run, the PM gate, plus the `SubagentStart` / `SubagentStop` hooks that record the
+ * per-run side file) and `agents/<name>.toml` (the bot's built-in and the instance's agents).
  *
  * The `auth.json` of the logged-in home is not part of this data: the runner symlinks it into the
  * run home so the credential is never copied.
@@ -43,12 +47,21 @@ final class CodexConfigRenderer
      * @param list<CodexAgent> $overrides        the agents the instance defines itself
      *                                           ({@see \GpsLab\WorkspaceAssistant\InstanceAgents});
      *                                           an override shadows a built-in of the same name
+     * @param string           $stateDir         the state directory of the run; the gate hooks pass it
+     *                                           to bin/pm-gate-hook.php and bin/codex-subagent-hook.php
+     * @param string           $kind             the gate kind of the run (`pm`, `review`, …); '' for a
+     *                                           run without a gate (arch, /compact), which runs the
+     *                                           secret guard alone
+     * @param string           $runId            the gate run id the hooks pass on; '' without a gate
      */
     public function __construct(
         private readonly string $systemPrompt,
         private readonly string $instructionsPath,
         private readonly array $builtinAgents,
         private readonly array $overrides,
+        private readonly string $stateDir = '',
+        private readonly string $kind = '',
+        private readonly string $runId = '',
     ) {
     }
 
@@ -65,7 +78,7 @@ final class CodexConfigRenderer
         $files = [
             self::CONFIG_FILE => $this->configToml(),
             self::INSTRUCTIONS_FILE => $this->systemPrompt."\n",
-            self::HOOKS_FILE => "{}\n",
+            self::HOOKS_FILE => $this->hooksJson(),
         ];
         foreach ($this->agents() as $name => $agent) {
             $files[self::AGENTS_DIR.'/'.$name.'.toml'] = $this->agentToml($agent);
@@ -120,8 +133,48 @@ final class CodexConfigRenderer
         // Codex has no system-prompt flag; the system prompt reaches the model through
         // `model_instructions_file`. The repository's AGENTS.md is still loaded by Codex itself
         // alongside it (they coexist), so it is not referenced here.
-        return "# Workspace Assistant: per-run Codex configuration.\n"
+        $toml = "# Workspace Assistant: per-run Codex configuration.\n"
             .'model_instructions_file = '.self::tomlString($this->instructionsPath)."\n";
+        // The PM contract is strictly sequential, but Codex runs sub-agents in parallel by default.
+        // A gated run pins one sub-agent at a time so the gate can verify the serial start/stop
+        // sequence; an arch run keeps the default parallelism.
+        if ($this->kind !== '') {
+            $toml .= "\n[agents]\nmax_concurrent_threads_per_session = 1\n";
+        }
+
+        return $toml;
+    }
+
+    /**
+     * The native Codex hooks of the run. Every run carries the `PreToolUse` `Bash` secret guard; a
+     * gated run adds the PM gate and the `SubagentStart` / `SubagentStop` recorders. The deny shape
+     * and the fail-closed exit code (`onFailure: block`) are what the existing PHP hooks already
+     * produce and what Codex's PreToolUse output schema accepts.
+     */
+    private function hooksJson(): string
+    {
+        $bin = dirname(__DIR__, 2).'/bin';
+        $php = escapeshellarg(PHP_BINARY);
+
+        $preToolUse = [
+            ['type' => 'command', 'command' => $php.' '.escapeshellarg($bin.'/secret-guard-hook.php'), 'timeout' => 600, 'onFailure' => 'block'],
+        ];
+        $events = [];
+        if ($this->kind !== '') {
+            $gate = $php.' '.escapeshellarg($bin.'/pm-gate-hook.php').' '
+                .escapeshellarg($this->stateDir).' '.escapeshellarg($this->kind).' '.escapeshellarg($this->runId)
+                .' '.escapeshellarg(PmGateHook::ENGINE_CODEX);
+            $preToolUse[] = ['type' => 'command', 'command' => $gate, 'timeout' => 600, 'onFailure' => 'block'];
+
+            $record = $php.' '.escapeshellarg($bin.'/codex-subagent-hook.php').' '
+                .escapeshellarg($this->stateDir).' '.escapeshellarg($this->runId);
+            $events['SubagentStart'] = [['hooks' => [['type' => 'command', 'command' => $record, 'timeout' => 600]]]];
+            $events['SubagentStop'] = [['hooks' => [['type' => 'command', 'command' => $record, 'timeout' => 600]]]];
+        }
+
+        $events['PreToolUse'] = [['matcher' => 'Bash', 'hooks' => $preToolUse]];
+
+        return (string) json_encode(['hooks' => $events], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR)."\n";
     }
 
     private function agentToml(CodexAgent $agent): string

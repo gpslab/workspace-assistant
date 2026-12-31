@@ -29,11 +29,48 @@ final class CodexConfigRendererTest extends TestCase
         self::assertSame("the system prompt\n", $files['instructions.md']);
     }
 
-    public function testHooksJsonIsEmpty(): void
+    public function testHooksJsonRendersTheSecretGuardAloneWithoutAGate(): void
     {
         $files = $this->render();
 
-        self::assertSame("{}\n", $files['hooks.json']);
+        $hooks = json_decode($files['hooks.json'], true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($hooks);
+        self::assertCount(1, $hooks['hooks']);
+        self::assertCount(1, $hooks['hooks']['PreToolUse']);
+        self::assertSame('Bash', $hooks['hooks']['PreToolUse'][0]['matcher']);
+        self::assertCount(1, $hooks['hooks']['PreToolUse'][0]['hooks']);
+        self::assertStringContainsString('secret-guard-hook.php', $hooks['hooks']['PreToolUse'][0]['hooks'][0]['command']);
+        self::assertStringContainsString('"onFailure":"block"', $files['hooks.json']);
+        self::assertArrayNotHasKey('SubagentStart', $hooks['hooks']);
+        self::assertArrayNotHasKey('SubagentStop', $hooks['hooks']);
+    }
+
+    public function testGatedRunRendersThePmGateAndTheSubagentRecorders(): void
+    {
+        $files = $this->render(stateDir: '/state', kind: 'pm', runId: 'run-1');
+
+        $hooks = json_decode($files['hooks.json'], true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($hooks);
+        self::assertSame('Bash', $hooks['hooks']['PreToolUse'][0]['matcher']);
+        self::assertCount(2, $hooks['hooks']['PreToolUse'][0]['hooks']);
+        self::assertStringContainsString('secret-guard-hook.php', $hooks['hooks']['PreToolUse'][0]['hooks'][0]['command']);
+        $gate = $hooks['hooks']['PreToolUse'][0]['hooks'][1]['command'];
+        self::assertStringContainsString('pm-gate-hook.php', $gate);
+        self::assertStringContainsString("'/state' 'pm' 'run-1' 'codex'", $gate);
+
+        self::assertArrayHasKey('SubagentStart', $hooks['hooks']);
+        self::assertArrayHasKey('SubagentStop', $hooks['hooks']);
+        self::assertStringContainsString('codex-subagent-hook.php', $hooks['hooks']['SubagentStart'][0]['hooks'][0]['command']);
+        self::assertStringContainsString("'/state' 'run-1'", $hooks['hooks']['SubagentStop'][0]['hooks'][0]['command']);
+    }
+
+    public function testGatedRunPinsOneSubagentAtATimeAndAnArchRunKeepsParallelism(): void
+    {
+        $gated = $this->render(stateDir: '/state', kind: 'pm', runId: 'run-1');
+        self::assertStringContainsString('max_concurrent_threads_per_session = 1', $gated['config.toml']);
+
+        $arch = $this->render();
+        self::assertStringNotContainsString('max_concurrent_threads_per_session', $arch['config.toml']);
     }
 
     public function testBuiltinAndOverrideAgentsAreBothRenderedAsToml(): void
@@ -132,8 +169,14 @@ final class CodexConfigRendererTest extends TestCase
      *
      * @return array<string, string>
      */
-    private function render(array $builtin = [], array $override = [], array &$warnings = []): array
-    {
-        return (new CodexConfigRenderer('the system prompt', self::INSTRUCTIONS_PATH, $builtin, $override))->render($warnings);
+    private function render(
+        array $builtin = [],
+        array $override = [],
+        array &$warnings = [],
+        string $stateDir = '',
+        string $kind = '',
+        string $runId = '',
+    ): array {
+        return (new CodexConfigRenderer('the system prompt', self::INSTRUCTIONS_PATH, $builtin, $override, $stateDir, $kind, $runId))->render($warnings);
     }
 }

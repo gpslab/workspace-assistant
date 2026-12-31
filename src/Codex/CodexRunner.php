@@ -16,6 +16,7 @@ use GpsLab\WorkspaceAssistant\InstanceAgents;
 use GpsLab\WorkspaceAssistant\Locale;
 use GpsLab\WorkspaceAssistant\Log;
 use GpsLab\WorkspaceAssistant\Memory\MemoryContext;
+use GpsLab\WorkspaceAssistant\PmGateHook;
 use GpsLab\WorkspaceAssistant\RunAnswer;
 use GpsLab\WorkspaceAssistant\RunnerState;
 use GpsLab\WorkspaceAssistant\SecretScanner;
@@ -29,11 +30,13 @@ use GpsLab\WorkspaceAssistant\TurnRecord;
  * The process starts non-blocking and the bot polls {@see poll()}.
  *
  * Every run gets its own home (`state/codex-<runId>/home/`) passed as `CODEX_HOME`, mode 0700. The
- * renderer writes `config.toml` (with the `model_instructions_file` pointer), `instructions.md`
- * (the assembled system prompt), `hooks.json` (empty: no gate or guard yet) and `agents/*.toml`;
- * `auth.json` is a symlink into the login home (`CODEX_HOME`, default `~/.codex`), so the
- * credential is never copied. The home is never under the system temp dir: Codex refuses to create
- * its helper binaries when `CODEX_HOME` resolves there.
+ * renderer writes `config.toml` (with the `model_instructions_file` pointer and, on a gated run,
+ * `[agents] max_concurrent_threads_per_session = 1`), `instructions.md` (the assembled system
+ * prompt), `hooks.json` (the native Codex hooks: the secret guard on every run, plus the PM gate and
+ * the `SubagentStart` / `SubagentStop` recorders on a gated run) and `agents/*.toml`; `auth.json` is
+ * a symlink into the login home (`CODEX_HOME`, default `~/.codex`), so the credential is never
+ * copied. The home is never under the system temp dir: Codex refuses to create its helper binaries
+ * when `CODEX_HOME` resolves there.
  *
  * The model is pinned by the instance ({@see Config::$codexModel}, passed as `-m`); the `$model` of
  * a {@see JobRunner::launchJob()} call is a Claude Code alias and is deliberately ignored. A resumed
@@ -343,9 +346,10 @@ final class CodexRunner implements AgentRunner
      * instance's extra arguments, then `--` with the prompt last.
      *
      * The prompt is chat input: it goes after the end-of-options marker so a message starting with
-     * `-` / `--` is never parsed as a codex flag. There is deliberately no hook-trust bypass flag:
-     * this PR renders no hooks (see {@see CodexConfigRenderer::HOOKS_FILE}), and the trust bypass
-     * arrives together with the hooks of issues #2 and #3.
+     * `-` / `--` is never parsed as a codex flag. The run renders hooks ({@see CodexConfigRenderer::HOOKS_FILE}),
+     * so it passes the hook-trust bypass as well: `--dangerously-bypass-approvals-and-sandbox`
+     * suppresses the approval *prompt* and `--dangerously-bypass-hook-trust` lets the untrusted hooks
+     * of a fresh per-run `CODEX_HOME` run headless, so the secret guard and the PM gate actually run.
      *
      * @return list<string>
      */
@@ -361,6 +365,7 @@ final class CodexRunner implements AgentRunner
             '--json',
             '--skip-git-repo-check',
             '--dangerously-bypass-approvals-and-sandbox',
+            '--dangerously-bypass-hook-trust',
         );
         if ($this->codexModel !== '') {
             $argv[] = '-m';
@@ -456,11 +461,19 @@ final class CodexRunner implements AgentRunner
     private function writeRunHome(string $dir, string $systemPrompt, array $builtinAgents, array $instanceAgents): void
     {
         $warnings = [];
+        // A gated run carries the gate kind and run id in its environment (set by JobRunner); an
+        // arch or /compact run has none and renders the secret guard alone. The state dir is the
+        // runner's own: the gate hooks pass it to the PHP hooks that read the snapshot and side file.
+        $kind = $this->extraEnv[PmGateHook::KIND_ENV] ?? '';
+        $runId = $this->extraEnv[PmGateHook::RUN_ENV] ?? '';
         $renderer = new CodexConfigRenderer(
             $systemPrompt,
             $dir.'/'.CodexConfigRenderer::INSTRUCTIONS_FILE,
             $builtinAgents,
             $instanceAgents,
+            $this->stateDir,
+            $kind,
+            $runId,
         );
 
         foreach ($renderer->render($warnings) as $relative => $content) {

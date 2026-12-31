@@ -79,14 +79,11 @@ final class Installer
     /**
      * The Codex counterpart of {@see self::KIMI_WARNING}: every `codex exec` run carries
      * `--dangerously-bypass-approvals-and-sandbox`, so there is no stricter `CODEX_EXTRA_ARGS` value to
-     * suggest. Unlike the other engines, a Codex run has no secret guard yet: nothing scans each shell
-     * command for secrets before it runs, so only the pre-push scan stands between a prompt and a
-     * committed secret.
+     * suggest.
      */
     private const CODEX_WARNING = 'WARNING: Codex runs with --dangerously-bypass-approvals-and-sandbox: it approves every '
         ."action and executes whatever a Telegram message makes it do, with the rights of the bot's system user and its forge "
-        .'CLI token. A Codex run has no secret guard yet: no hook scans each shell command for secrets before it runs, so only '
-        .'the pre-push scan remains. This is not configurable through the bot: use a dedicated unprivileged user and a narrowly '
+        .'CLI token. This is not configurable through the bot: use a dedicated unprivileged user and a narrowly '
         .'scoped forge token.';
 
     private const DANGEROUS_FLAG = '--dangerously-skip-permissions';

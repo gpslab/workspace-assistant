@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant;
 
+use GpsLab\WorkspaceAssistant\Codex\CodexHistoryReader;
 use GpsLab\WorkspaceAssistant\Kimi\KimiHistoryReader;
 use GpsLab\WorkspaceAssistant\Opencode\OpencodeHistoryReader;
 
@@ -17,12 +18,12 @@ use GpsLab\WorkspaceAssistant\Opencode\OpencodeHistoryReader;
  * not matter. A background call (`async_launched`) and sub-agent entries (`isSidechain`) never count.
  *
  * The gate is split in two: an engine reader ({@see ClaudeCodeTranscriptReader} for Claude Code,
- * {@see OpencodeHistoryReader} for OpenCode, {@see KimiHistoryReader} for Kimi) reads the history into a list of agent calls (already
- * limited to the window) and the neutral core ({@see counts()}, {@see lastStagePositions()})
- * counts and orders them without touching a history line. The public entry points
- * ({@see decide()}, {@see missingStages()}) run the Claude reader then the core; the neutral core
- * itself is {@see decideOnCalls()} / {@see missingStagesFromCalls()}, which an engine-neutral input
- * reaches through {@see decideFromInput()}.
+ * {@see OpencodeHistoryReader} for OpenCode, {@see KimiHistoryReader} for Kimi, {@see CodexHistoryReader} for Codex) reads the
+ * history into a list of agent calls (already limited to the window) and the neutral core
+ * ({@see counts()}, {@see lastStagePositions()}) counts and orders them without touching a history
+ * line. The public entry points ({@see decide()}, {@see missingStages()}) run the Claude reader then
+ * the core; the neutral core itself is {@see decideOnCalls()} / {@see missingStagesFromCalls()},
+ * which an engine-neutral input reaches through {@see decideFromInput()}.
  *
  * Window: only stage calls after the last successful issue creation that was followed by a message
  * of the author count. A series of issues created in one batch passes on one set of stages; the next
@@ -73,6 +74,7 @@ final class PmGateHook
     public const string ENGINE_CLAUDE = 'claude';
     public const string ENGINE_OPENCODE = 'opencode';
     public const string ENGINE_KIMI = 'kimi';
+    public const string ENGINE_CODEX = 'codex';
 
     /** Shell keywords, wrappers and `VAR=value` assignments that may precede the command itself. */
     private const string PREFIX_RE = '/^(?:env(?:\s+(?:-(?:[uCS]|-unset|-chdir|-split-string)\s+\S+|-\S+))*(?=\s)|timeout(?:\s+(?:-[ks]\s+\S+|--?[A-Za-z]\S*))*\s+[\d.]+[smhd]?(?=\s)|(?:(?:if|then|elif|else|do|while|until|time|command|exec|xargs|sudo|nohup)(?:\s+-[^\s=]+)*|[!{])(?=\s)|[A-Za-z_]\w*=(?:"[^"]*"|\'[^\']*\'|\$(?<sub>\((?:[^()]++|(?&sub))*\))|`[^`]*`|\S)*+)\s*/';
@@ -593,15 +595,17 @@ final class PmGateHook
         return match ($engine) {
             self::ENGINE_OPENCODE => 'Run each missing stage as a `subagent` call and wait for its report before starting the next one, in the order of the runbook,',
             self::ENGINE_KIMI => 'Run each missing stage as a synchronous Agent call (subagent_type) and wait for its result before starting the next one, in the order of the runbook,',
+            self::ENGINE_CODEX => 'Run each missing stage as a `spawn_agent` call and wait for its result before starting the next one, in the order of the runbook,',
             default => 'Run each missing stage as a synchronous Agent call (run_in_background: false) in the order of the runbook,',
         };
     }
 
     /**
      * The decision for one issue-creating command, from a decoded hook input: the neutral input
-     * (`engine` {@see ENGINE_OPENCODE} or {@see ENGINE_KIMI}, `history` path) goes through that
-     * engine's reader — {@see OpencodeHistoryReader} for OpenCode, {@see KimiHistoryReader} for Kimi —
-     * the Claude Code PreToolUse input (`transcript_path`) through the Claude reader.
+     * (`engine` {@see ENGINE_OPENCODE}, {@see ENGINE_KIMI} or {@see ENGINE_CODEX}, `history`/`side_file` paths) goes through
+     * that engine's reader — {@see OpencodeHistoryReader} for OpenCode, {@see KimiHistoryReader} for
+     * Kimi, {@see CodexHistoryReader} for Codex — the Claude Code PreToolUse input (`transcript_path`)
+     * through the Claude reader.
      *
      * @param array<string, mixed>                                                                                     $input
      * @param array{stages: list<array{id: string, agent: string, required: bool}>, skip_allowed: array<string, bool>} $config
@@ -618,6 +622,9 @@ final class PmGateHook
         }
         if ($engine === self::ENGINE_KIMI) {
             return self::decideOnCalls(KimiHistoryReader::fromFile((string) ($input['history'] ?? '')), $config, $kind, $skipReason, self::ENGINE_KIMI);
+        }
+        if ($engine === self::ENGINE_CODEX) {
+            return self::decideOnCalls(CodexHistoryReader::fromInput($input), $config, $kind, $skipReason, self::ENGINE_CODEX);
         }
 
         return self::decide(self::transcriptLines((string) ($input['transcript_path'] ?? '')), $config, $kind, $skipReason);
@@ -692,6 +699,15 @@ final class PmGateHook
         return rtrim($stateDir, '/').'/pm-gate/'.$runId.'.applied';
     }
 
+    /**
+     * The per-run side file of a Codex run: the `SubagentStart` / `SubagentStop` records the gate
+     * counts its stages from ({@see CodexHistoryReader}).
+     */
+    public static function codexSubagentsPath(string $stateDir, string $runId): string
+    {
+        return rtrim($stateDir, '/').'/pm-gate/'.$runId.'.codex-subagents';
+    }
+
     public static function logPath(string $stateDir): string
     {
         return rtrim($stateDir, '/').'/pm-gate.log';
@@ -748,6 +764,7 @@ final class PmGateHook
         @unlink(self::snapshotPath($stateDir, $runId));
         @unlink(self::skipPath($stateDir, $runId));
         @unlink(self::appliedPath($stateDir, $runId));
+        @unlink(self::codexSubagentsPath($stateDir, $runId));
     }
 
     /** The skip reason that was actually applied by the gate in a run; '' when none. */
