@@ -11,7 +11,7 @@ use PHPUnit\Framework\TestCase;
  * The native Codex hooks end to end, through the PHP scripts the run home's hooks.json starts:
  * the `PreToolUse` gate and secret guard, and the `SubagentStart` / `SubagentStop` side-file
  * recorder. No real Codex is needed: the scripts are started with the hook input on stdin exactly as
- * Codex sends it.
+ * Codex sends it (a `PreToolUse` input names the session rollout in `transcript_path`).
  */
 final class CodexHookTest extends TestCase
 {
@@ -44,10 +44,11 @@ final class CodexHookTest extends TestCase
 
     public function testThePmGateDeniesAnIssueCreationHeadless(): void
     {
-        // No sub-agent ran: the side file is empty, so the required stage is missing.
+        // A sub-agent launched in the rollout, but the side file never recorded it: the required
+        // stage is missing, so the issue is denied.
+        $transcript = $this->dir.'/rollout.jsonl';
+        file_put_contents($transcript, self::activity('started', 'agent-1')."\n".self::activity('completed', 'agent-1')."\n");
         file_put_contents(PmGateHook::codexSubagentsPath($this->dir, 'run-1'), '');
-        $transcript = $this->dir.'/transcript.jsonl';
-        file_put_contents($transcript, "{\"type\":\"item.completed\",\"item\":{\"type\":\"collab_tool_call\",\"tool\":\"spawn_agent\"}}\n");
 
         [$code, $out, $err] = $this->runHook(
             dirname(__DIR__, 2).'/bin/pm-gate-hook.php',
@@ -63,12 +64,34 @@ final class CodexHookTest extends TestCase
         self::assertStringContainsString('critique (agent critic)', $deny['hookSpecificOutput']['permissionDecisionReason'] ?? '');
     }
 
+    /** The end-to-end allow path: after the required stage actually ran, `gh issue create` is allowed. */
+    public function testThePmGateAllowsAnIssueCreationAfterTheStageRan(): void
+    {
+        $transcript = $this->dir.'/rollout.jsonl';
+        file_put_contents($transcript, self::activity('started', 'agent-1')."\n".self::activity('completed', 'agent-1')."\n");
+        // The side file is written by the real SubagentStart / SubagentStop hooks.
+        $recorder = dirname(__DIR__, 2).'/bin/codex-subagent-hook.php';
+        [, , $err] = $this->runHook($recorder, [$this->dir, 'run-1'], ['hook_event_name' => 'SubagentStart', 'agent_type' => 'critic', 'agent_id' => 'agent-1', 'turn_id' => 't1']);
+        self::assertSame('', $err);
+        [, , $err] = $this->runHook($recorder, [$this->dir, 'run-1'], ['hook_event_name' => 'SubagentStop', 'agent_type' => 'critic', 'agent_id' => 'agent-1', 'last_assistant_message' => 'done']);
+        self::assertSame('', $err);
+
+        [$code, $out, $err] = $this->runHook(
+            dirname(__DIR__, 2).'/bin/pm-gate-hook.php',
+            [$this->dir, 'pm', 'run-1', PmGateHook::ENGINE_CODEX],
+            ['hook_event_name' => 'PreToolUse', 'tool_name' => 'Bash', 'tool_input' => ['command' => 'gh issue create --title t'], 'transcript_path' => $transcript],
+        );
+
+        self::assertSame(0, $code, $err);
+        self::assertSame('', $out);
+    }
+
     public function testThePmGateLetsAnOrdinaryCommandThrough(): void
     {
         [$code, $out, $err] = $this->runHook(
             dirname(__DIR__, 2).'/bin/pm-gate-hook.php',
             [$this->dir, 'pm', 'run-1', PmGateHook::ENGINE_CODEX],
-            ['hook_event_name' => 'PreToolUse', 'tool_name' => 'Bash', 'tool_input' => ['command' => 'ls -la'], 'transcript_path' => $this->dir.'/transcript.jsonl'],
+            ['hook_event_name' => 'PreToolUse', 'tool_name' => 'Bash', 'tool_input' => ['command' => 'ls -la'], 'transcript_path' => $this->dir.'/rollout.jsonl'],
         );
 
         self::assertSame(0, $code, $err);
@@ -77,10 +100,13 @@ final class CodexHookTest extends TestCase
 
     public function testThePmGateIsFailClosedWhenTheSideFileIsMissing(): void
     {
+        $transcript = $this->dir.'/rollout.jsonl';
+        file_put_contents($transcript, self::activity('started', 'agent-1')."\n".self::activity('completed', 'agent-1')."\n");
+
         [$code, $out, $err] = $this->runHook(
             dirname(__DIR__, 2).'/bin/pm-gate-hook.php',
             [$this->dir, 'pm', 'run-1', PmGateHook::ENGINE_CODEX],
-            ['hook_event_name' => 'PreToolUse', 'tool_name' => 'Bash', 'tool_input' => ['command' => 'gh issue create --title t'], 'transcript_path' => $this->dir.'/transcript.jsonl'],
+            ['hook_event_name' => 'PreToolUse', 'tool_name' => 'Bash', 'tool_input' => ['command' => 'gh issue create --title t'], 'transcript_path' => $transcript],
         );
 
         self::assertSame(2, $code);
@@ -93,7 +119,7 @@ final class CodexHookTest extends TestCase
         [$code, $out, $err] = $this->runHook(
             dirname(__DIR__, 2).'/bin/pm-gate-hook.php',
             [$this->dir, 'pm', 'run-1', 'claude'],
-            ['hook_event_name' => 'PreToolUse', 'tool_name' => 'Bash', 'tool_input' => ['command' => 'gh issue create --title t'], 'transcript_path' => $this->dir.'/transcript.jsonl'],
+            ['hook_event_name' => 'PreToolUse', 'tool_name' => 'Bash', 'tool_input' => ['command' => 'gh issue create --title t'], 'transcript_path' => $this->dir.'/rollout.jsonl'],
         );
 
         self::assertSame(2, $code);
@@ -148,6 +174,26 @@ final class CodexHookTest extends TestCase
             ['event' => 'SubagentStop', 'agent_type' => 'critic', 'agent_id' => 'agent-1', 'last_assistant_message' => 'done'],
             json_decode($lines[1], true, 512, JSON_THROW_ON_ERROR),
         );
+    }
+
+    /** One `event_msg` line whose payload is an `item_completed` `SubAgentActivity` of the given kind. */
+    private static function activity(string $kind, string $threadId): string
+    {
+        return json_encode([
+            'type' => 'event_msg',
+            'payload' => [
+                'type' => 'item_completed',
+                'thread_id' => 'thread-main',
+                'turn_id' => 'turn-1',
+                'item' => [
+                    'type' => 'SubAgentActivity',
+                    'id' => 'activity-'.$kind.'-'.$threadId,
+                    'kind' => $kind,
+                    'agent_thread_id' => $threadId,
+                    'agent_path' => '/root/'.$threadId,
+                ],
+            ],
+        ], JSON_THROW_ON_ERROR);
     }
 
     /**

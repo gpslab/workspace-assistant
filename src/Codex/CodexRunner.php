@@ -346,9 +346,10 @@ final class CodexRunner implements AgentRunner
      * instance's extra arguments, then `--` with the prompt last.
      *
      * The prompt is chat input: it goes after the end-of-options marker so a message starting with
-     * `-` / `--` is never parsed as a codex flag. The approval bypass flag stays even though the run
-     * now renders hooks ({@see CodexConfigRenderer::HOOKS_FILE}): it suppresses the approval *prompt*,
-     * not the `PreToolUse` hook, so the gate and the secret guard still run headless.
+     * `-` / `--` is never parsed as a codex flag. The run renders hooks ({@see CodexConfigRenderer::HOOKS_FILE})
+     * but passes no hook-trust bypass: `--dangerously-bypass-approvals-and-sandbox` suppresses the
+     * approval *prompt*, not hook trust, and the trust bypass was dropped as unverifiable, so whether
+     * the rendered hooks actually run headless is unproven (the docs still warn about it).
      *
      * @return list<string>
      */

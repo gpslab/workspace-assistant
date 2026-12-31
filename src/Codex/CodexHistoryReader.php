@@ -4,40 +4,35 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Codex;
 
-use GpsLab\WorkspaceAssistant\PmGateHook;
-
 /**
- * The Codex half of the PM gate: it reads the run's JSONL transcript and the per-run side file that
- * the `SubagentStart` / `SubagentStop` hooks wrote, and turns them into the same list of agent calls
- * the neutral core of {@see PmGateHook} decides on, exactly as
- * {@see \GpsLab\WorkspaceAssistant\ClaudeCodeTranscriptReader} does for a Claude Code transcript and
- * {@see \GpsLab\WorkspaceAssistant\Kimi\KimiHistoryReader} for a Kimi session.
+ * The Codex half of the PM gate: it reads the session rollout a Codex `PreToolUse` input names in
+ * `transcript_path` and the per-run side file the `SubagentStart` / `SubagentStop` hooks wrote, and
+ * turns them into the same list of agent calls the neutral core of {@see PmGateHook} decides on,
+ * exactly as {@see \GpsLab\WorkspaceAssistant\ClaudeCodeTranscriptReader} does for a Claude Code
+ * transcript and {@see \GpsLab\WorkspaceAssistant\Kimi\KimiHistoryReader} for a Kimi session.
  *
  * The two sources split the facts the gate needs, because neither carries both:
  *
- * - The **JSONL** transcript is the main thread's `codex exec --json` stream. It carries the
- *   `command_execution` items (whose commands open the window) and the `collab_tool_call` items whose
- *   tool is `spawn_agent` or `wait` — the positions where the main agent launched a sub-agent and
- *   waited for its result. A `spawn_agent` carries no agent name, so it cannot tell which stage ran.
+ * - The **rollout** is the session JSONL under the login home
+ *   (`sessions/YYYY/MM/DD/rollout-*.jsonl`). Its lines are `session_meta` / `response_item` /
+ *   `event_msg` / `turn_context` records with a `payload`, not the `codex exec --json` stdout events.
+ *   A sub-agent launch and its completion are `event_msg` lines whose payload is an `item_completed`
+ *   `SubAgentActivity` item; its `agent_thread_id` is the sub-agent's thread id and its `kind` is
+ *   `started` or `completed`. The rollout carries no stage agent name.
  * - The **side file** is the per-run log the `SubagentStart` / `SubagentStop` hooks append to. Its
  *   records carry `agent_type` (the stage agent name) and `agent_id`, and the stop record proves the
  *   sub-agent completed. It is the only source of the agent name and the completion.
  *
- * The gate counts stages from the side file, not from the JSONL. The two are merged by order: with
- * `[agents] max_concurrent_threads_per_session = 1` (rendered by the run home for gated runs) the
- * main agent spawns and waits serially, so the i-th `SubagentStart` is the i-th `spawn_agent`, and
- * its `SubagentStop` is the i-th `wait`. The positions are taken from the JSONL so the window check
- * below works in one coordinate space.
- *
- * Window: only the calls after the last issue-creating command that was followed by a message of the
- * author count. In the JSONL the author's message is a `user_message` item; a series of issues
- * created in one batch passes on one set of stages, and the next design after the author's reply is
- * checked again.
+ * The gate counts stages from the side file, not from the rollout, and joins the two by id: a
+ * `SubagentStart` record's `agent_id` is the `agent_thread_id` of the matching `SubAgentActivity`
+ * item, so a failed spawn (no side-file record) can never shift the pairing. The positions come from
+ * the rollout (`callAt` from the `started` activity, `resultAt` from the `completed` one), so the
+ * serial start/stop order is what the neutral core checks.
  */
 final class CodexHistoryReader
 {
     /**
-     * @param list<string> $jsonlLines    the JSONL transcript lines, in file order
+     * @param list<string> $jsonlLines    the rollout lines, in file order
      * @param list<string> $sideFileLines the side-file lines, in append order
      *
      * @return list<array{
@@ -51,46 +46,37 @@ final class CodexHistoryReader
      */
     public static function agentCalls(array $jsonlLines, array $sideFileLines): array
     {
-        $spawns = [];
-        $waits = [];
-        $windowStart = -1;
-        $lastCreate = null;
-
+        /** @var array<string, int> $starts agent thread id => launch position */
+        $starts = [];
+        /** @var array<string, int> $completes agent thread id => completion position */
+        $completes = [];
         foreach ($jsonlLines as $index => $line) {
             $event = json_decode($line, true);
-            if (!is_array($event)) {
+            if (!is_array($event) || ($event['type'] ?? null) !== 'event_msg') {
                 continue;
             }
-            $type = $event['type'] ?? null;
-            if (!is_string($type) || !str_starts_with($type, 'item.')) {
+            $payload = is_array($event['payload'] ?? null) ? $event['payload'] : [];
+            if (($payload['type'] ?? null) !== 'item_completed') {
                 continue;
             }
-            $item = is_array($event['item'] ?? null) ? $event['item'] : [];
-            $itemType = $item['type'] ?? null;
-
-            if ($itemType === 'collab_tool_call') {
-                $tool = $item['tool'] ?? null;
-                if ($tool === 'spawn_agent') {
-                    $spawns[] = $index;
-                } elseif ($tool === 'wait') {
-                    $waits[] = $index;
-                }
-            } elseif ($itemType === 'command_execution') {
-                $command = self::command($item);
-                if ($command !== null && PmGateHook::createsIssue($command)) {
-                    $lastCreate = $index;
-                }
-            } elseif ($itemType === 'user_message') {
-                // A message of the author after an issue creation closes the window of the batch:
-                // the next set of stages is checked again.
-                if ($lastCreate !== null) {
-                    $windowStart = $lastCreate;
-                    $lastCreate = null;
-                }
+            $item = is_array($payload['item'] ?? null) ? $payload['item'] : [];
+            if (($item['type'] ?? null) !== 'SubAgentActivity') {
+                continue;
+            }
+            $threadId = is_string($item['agent_thread_id'] ?? null) ? $item['agent_thread_id'] : '';
+            if ($threadId === '') {
+                continue;
+            }
+            if (($item['kind'] ?? null) === 'started') {
+                $starts[$threadId] = $index;
+            } elseif (($item['kind'] ?? null) === 'completed') {
+                $completes[$threadId] = $index;
             }
         }
 
-        $starts = [];
+        /** @var array<string, string> $agents agent id => stage agent name */
+        $agents = [];
+        /** @var array<string, true> $stopped agent ids whose `SubagentStop` was recorded */
         $stopped = [];
         foreach ($sideFileLines as $line) {
             $record = json_decode($line, true);
@@ -100,41 +86,41 @@ final class CodexHistoryReader
             $event = $record['event'] ?? null;
             $agentType = is_string($record['agent_type'] ?? null) ? $record['agent_type'] : '';
             $agentId = is_string($record['agent_id'] ?? null) ? $record['agent_id'] : '';
+            if ($agentId === '') {
+                continue;
+            }
             if ($event === 'SubagentStart' && $agentType !== '') {
-                $starts[] = ['agent' => $agentType, 'agent_id' => $agentId];
-            } elseif ($event === 'SubagentStop' && $agentId !== '') {
+                $agents[$agentId] = $agentType;
+            } elseif ($event === 'SubagentStop') {
                 $stopped[$agentId] = true;
             }
         }
 
         $calls = [];
-        foreach ($starts as $i => $start) {
-            $callAt = $spawns[$i] ?? null;
+        foreach ($agents as $agentId => $agentType) {
+            $callAt = $starts[$agentId] ?? null;
             if ($callAt === null) {
-                // No matching spawn in the JSONL: the call cannot be positioned in the main
+                // No matching launch in the rollout: the call cannot be positioned in the main
                 // transcript, so it never counts.
                 continue;
             }
-            $completed = $start['agent_id'] !== '' && isset($stopped[$start['agent_id']]);
+            $completed = isset($stopped[$agentId]);
             $calls[] = [
-                'agent' => $start['agent'],
+                'agent' => $agentType,
                 'callAt' => $callAt,
-                'resultAt' => $completed ? ($waits[$i] ?? null) : null,
+                'resultAt' => $completed ? ($completes[$agentId] ?? null) : null,
                 'completed' => $completed,
                 'asyncLaunched' => false,
                 'isSidechain' => false,
             ];
         }
 
-        return array_values(array_filter(
-            $calls,
-            static fn (array $call): bool => $call['callAt'] > $windowStart,
-        ));
+        return $calls;
     }
 
     /**
-     * The agent calls of a run, from the paths of its JSONL transcript and its side file. Both files
-     * are read whole; the window is applied inside {@see agentCalls()}.
+     * The agent calls of a run, from the paths of its rollout and its side file. Both files are read
+     * whole; the matching is inside {@see agentCalls()}.
      *
      * @return list<array{
      *     agent: string,
@@ -149,12 +135,12 @@ final class CodexHistoryReader
      */
     public static function fromFiles(string $jsonlPath, string $sideFilePath): array
     {
-        return self::agentCalls(self::lines($jsonlPath, 'the JSONL transcript'), self::lines($sideFilePath, 'the side file'));
+        return self::agentCalls(self::lines($jsonlPath, 'the rollout'), self::lines($sideFilePath, 'the side file'));
     }
 
     /**
-     * The agent calls of a run from a decoded hook input: the JSONL transcript is
-     * `transcript_path` of the `PreToolUse` input, the side file is the injected `side_file` path.
+     * The agent calls of a run from a decoded hook input: the rollout is `transcript_path` of the
+     * `PreToolUse` input, the side file is the injected `side_file` path.
      *
      * @param array<string, mixed> $input
      *
@@ -172,31 +158,6 @@ final class CodexHistoryReader
     public static function fromInput(array $input): array
     {
         return self::fromFiles((string) ($input['transcript_path'] ?? ''), (string) ($input['side_file'] ?? ''));
-    }
-
-    /**
-     * The shell command of a `command_execution` item: a string, or the argv list joined. An empty or
-     * absent command reads as null, so it never matches an issue-creating form.
-     *
-     * @param array<string, mixed> $item
-     */
-    private static function command(array $item): ?string
-    {
-        $command = $item['command'] ?? null;
-        if (is_string($command)) {
-            return $command;
-        }
-        if (!is_array($command)) {
-            return null;
-        }
-        $parts = [];
-        foreach ($command as $part) {
-            if (is_string($part)) {
-                $parts[] = $part;
-            }
-        }
-
-        return implode(' ', $parts);
     }
 
     /**

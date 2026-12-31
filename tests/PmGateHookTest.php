@@ -673,9 +673,9 @@ final class PmGateHookTest extends TestCase
     /** `ENGINE_CODEX` routes {@see PmGateHook::decideFromInput()} into the Codex reader. */
     public function testCodexRoutesThroughTheCodexReader(): void
     {
-        $jsonl = $this->dir.'/transcript.jsonl';
+        $jsonl = $this->dir.'/rollout.jsonl';
         $side = $this->dir.'/subagents.jsonl';
-        file_put_contents($jsonl, "{\"type\":\"item.completed\",\"item\":{\"type\":\"collab_tool_call\",\"tool\":\"spawn_agent\"}}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"collab_tool_call\",\"tool\":\"wait\"}}\n");
+        file_put_contents($jsonl, self::codexActivity('started', 'a')."\n".self::codexActivity('completed', 'a')."\n");
         file_put_contents($side, "{\"event\":\"SubagentStart\",\"agent_type\":\"critic\",\"agent_id\":\"a\"}\n{\"event\":\"SubagentStop\",\"agent_type\":\"critic\",\"agent_id\":\"a\"}\n");
 
         $input = ['command' => self::CREATE, 'transcript_path' => $jsonl, 'side_file' => $side, 'engine' => PmGateHook::ENGINE_CODEX];
@@ -688,6 +688,26 @@ final class PmGateHookTest extends TestCase
         $denied = PmGateHook::decideFromInput($input, self::kimiCriticConfig(), 'pm', '');
         self::assertSame(PmGateHook::DENY, $denied['decision']);
         self::assertStringContainsString('critique (agent critic)', $denied['reason']);
+    }
+
+    /** One Codex rollout `event_msg` line for a `SubAgentActivity` of the given kind. */
+    private static function codexActivity(string $kind, string $threadId): string
+    {
+        return json_encode([
+            'type' => 'event_msg',
+            'payload' => [
+                'type' => 'item_completed',
+                'thread_id' => 'thread-main',
+                'turn_id' => 'turn-1',
+                'item' => [
+                    'type' => 'SubAgentActivity',
+                    'id' => 'activity-'.$kind.'-'.$threadId,
+                    'kind' => $kind,
+                    'agent_thread_id' => $threadId,
+                    'agent_path' => '/root/'.$threadId,
+                ],
+            ],
+        ], JSON_THROW_ON_ERROR);
     }
 
     public function testSkipWithReasonWhereAllowed(): void
