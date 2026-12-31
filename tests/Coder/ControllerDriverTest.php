@@ -113,6 +113,67 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertStringContainsString('Epic implementation.', (string) $pr['body']);
     }
 
+    public function testEpicJobRefusalIsTerminalWithoutLabelsOrComment(): void
+    {
+        $request = $this->job('.env', "SECRET=1\n", source: Store::SOURCE_EPIC);
+        $this->transport->issues['acme/repo#7'] = [
+            'number' => 7, 'state' => 'open',
+            'labels' => [['name' => PublicationController::DO_IT], ['name' => PublicationController::IN_PROGRESS]],
+        ];
+
+        $this->driver()->poll();
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::CANCELLED, $job['state'], 'A permanent epic refusal is terminal, not retried on every pass.');
+        self::assertSame([], $this->transport->writes('comment'), 'An epic refusal posts no comment.');
+        self::assertSame([], $this->transport->writes('add_label'), 'An epic refusal changes no labels.');
+        self::assertSame([], $this->transport->writes('remove_label'), 'An epic refusal changes no labels.');
+    }
+
+    public function testEpicJobRefusalDoesNotStarveStandaloneJobs(): void
+    {
+        $epic = $this->job('.env', "SECRET=1\n", source: Store::SOURCE_EPIC);
+        $standalone = $this->job('src/change.txt', "safe change\n");
+        $this->transport->issues['acme/repo#7'] = [
+            'number' => 7, 'state' => 'open',
+            'labels' => [['name' => PublicationController::DO_IT], ['name' => PublicationController::IN_PROGRESS]],
+        ];
+
+        $this->driver()->poll();
+
+        $epicJob = $this->store->job($epic->jobId);
+        self::assertNotNull($epicJob);
+        self::assertSame(Store::CANCELLED, $epicJob['state'], 'A permanent epic refusal is terminal.');
+
+        $standaloneJob = $this->store->job($standalone->jobId);
+        self::assertNotNull($standaloneJob);
+        self::assertSame(Store::WAITING_CI_REVIEW, $standaloneJob['state'], 'A refused epic job must not starve standalone work.');
+        self::assertIsInt($standaloneJob['pull_request_number'], 'The standalone job is still published.');
+    }
+
+    public function testEpicJobTransientFailureIsBoundedByTheRetryCeiling(): void
+    {
+        $request = $this->job(source: Store::SOURCE_EPIC);
+        $this->transport->httpErrors['push'] = 500;
+        $driver = $this->driver(maxAttempts: 2);
+
+        self::assertSame(1, $driver->poll());
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state'], 'A transient failure retries before the ceiling.');
+        self::assertSame(1, $job['retry_count']);
+
+        $this->now = 115;
+        self::assertSame(2, $driver->poll());
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::CANCELLED, $job['state'], 'The ceiling terminates the epic job without labels or a comment.');
+        self::assertSame([], $this->transport->writes('comment'));
+        self::assertSame([], $this->transport->writes('add_label'));
+        self::assertSame([], $this->transport->writes('remove_label'));
+    }
+
     public function testPublishesEngineSummaryInTheBody(): void
     {
         $request = $this->job(extraDiagnostics: ['answer' => "Refactored the controller pass.\n"]);

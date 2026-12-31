@@ -225,9 +225,11 @@ final class ControllerDriver
             try {
                 $this->publishEpic($this->publicationRequest($job), $job);
             } catch (\Throwable $e) {
-                // An epic publication failure never cancels the job, posts a comment or touches labels:
-                // the epic job stays in `awaiting_action` and is retried on the next pass.
+                // A transient epic publish failure is bounded by the retry ceiling; a permanent
+                // refusal is handled inside publishEpic() and never reaches here. Either way the job
+                // is never cancelled with a comment or label change: the orchestrator owns those.
                 Log::line("warning: coder epic job {$job['id']} publish failed: ".$e->getMessage());
+                $this->publishEpicFailure($job, $e);
             }
         }
         foreach ($this->controllerJobs() as $job) {
@@ -411,7 +413,9 @@ final class ControllerDriver
     /**
      * Publish an epic job's draft pull request and leave it: only the push + draft PR, with no label
      * change, no comment and no state transition. The orchestrator owns the epic task's labels and
-     * terminal lifecycle, so this is the whole controller-side responsibility for an epic job.
+     * terminal lifecycle, so this is the whole controller-side responsibility for an epic job. A
+     * permanent publication refusal terminates the job without labels or a comment, so it stops
+     * consuming the shared budget ahead of standalone work.
      *
      * @param array<string, mixed> $job
      */
@@ -426,7 +430,50 @@ final class ControllerDriver
         $issue = $this->clients->polling()->issue($repository, $number);
         $title = (string) ($issue['title'] ?? "Implement {$repository}#{$number}");
         $body = $this->prBody($job, $repository, $number);
-        $this->publication->publishEpic($request, $title, $body);
+        try {
+            $this->publication->publishEpic($request, $title, $body);
+            unset($this->publishFailures[$job['id']]);
+        } catch (PublicationRefused $e) {
+            $this->refuseEpic($job, $e->reason);
+        }
+    }
+
+    /**
+     * Bound a transient epic publish failure by the same consecutive retry ceiling as standalone
+     * publication; exhausting it terminates the job without labels or a comment.
+     *
+     * @param array<string, mixed> $job
+     */
+    private function publishEpicFailure(array $job, \Throwable $e): void
+    {
+        $this->store->recordRetry($job['id'], 'controller epic publish: '.$e->getMessage(), ['at' => ($this->clock)()]);
+        $failures = ($this->publishFailures[$job['id']] ?? 0) + 1;
+        $this->publishFailures[$job['id']] = $failures;
+        if ($failures >= $this->config->maxAttempts) {
+            $this->refuseEpic($job, self::REFUSAL_RETRY_CEILING);
+        }
+    }
+
+    /**
+     * Terminate a refused epic job without touching its labels or posting a comment, so it leaves
+     * {@see self::epicJobs()} and stops consuming the shared budget. The orchestrator owns the epic
+     * task's labels and comments; the recorded terminal reason is all it needs to block the task.
+     *
+     * @param array<string, mixed> $job
+     */
+    private function refuseEpic(array $job, string $reason): void
+    {
+        unset($this->publishFailures[$job['id']]);
+        if (!$this->store->terminate(
+            $job['id'],
+            (int) $job['controller_worker_id'],
+            $this->controllerToken($job),
+            Store::CANCELLED,
+            $reason,
+            ($this->clock)(),
+        )) {
+            throw new \RuntimeException('The epic controller lease was lost before terminal release.');
+        }
     }
 
     /**
