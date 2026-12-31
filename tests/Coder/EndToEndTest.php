@@ -48,6 +48,7 @@ final class EndToEndTest extends TestCase
 
     private string $root;
     private string $repository;
+    private string $checkoutsDir;
     private string $stateDir;
     private string $worktreeDir;
     private string $logDir;
@@ -62,6 +63,7 @@ final class EndToEndTest extends TestCase
     {
         $this->originalEnvironment = getenv();
         $this->root = sys_get_temp_dir().'/coder-e2e-'.uniqid('', true);
+        $this->checkoutsDir = $this->root.'/checkouts';
         $this->repository = $this->root.'/repository';
         $this->stateDir = $this->root.'/state';
         $this->worktreeDir = $this->root.'/worktrees';
@@ -229,6 +231,8 @@ final class EndToEndTest extends TestCase
             runTimeout: 30,
             leaseSeconds: 300,
             checkTimeout: 30,
+            checkoutsDir: $this->checkoutsDir,
+            forgeRepo: 'example/repo',
         );
     }
 

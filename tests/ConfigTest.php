@@ -1084,9 +1084,11 @@ final class ConfigTest extends TestCase
         self::assertSame('/usr/local/bin/memory-3layer', $config->memoryBin());
     }
 
-    public function testCodexHasNoContinuableStopHook(): void
+    public function testCodexHasAContinuableStopHook(): void
     {
-        self::assertFalse($this->engineConfig(Config::ENGINE_CODEX)->hasContinuableStopHook());
+        // A Codex Stop hook returning `{"decision":"block"}` continues the turn in `codex exec`, so
+        // the review status is enforced in-run exactly as on Claude Code, not after the run.
+        self::assertTrue($this->engineConfig(Config::ENGINE_CODEX)->hasContinuableStopHook());
     }
 
     public function testEachEpicModelKeyIsReportedAsNotAppliedOnCodex(): void
@@ -1212,11 +1214,13 @@ final class ConfigTest extends TestCase
         self::assertSame('/srv/kimi', $config->kimiHome);
     }
 
-    public function testOnlyClaudeHasAStopHookThatCanContinueATurn(): void
+    public function testOnlyClaudeAndCodexHaveAStopHookThatCanContinueATurn(): void
     {
         // The post-run review check is for the engines whose Stop hook cannot continue a turn: the
-        // Bot takes the decision after the run there, while Claude Code's Stop hook continues it.
+        // Bot takes the decision after the run there, while Claude Code's and Codex's Stop hook
+        // continues the turn until the review status is set.
         self::assertTrue($this->engineConfig(Config::DEFAULT_ENGINE_FINGERPRINT)->hasContinuableStopHook());
+        self::assertTrue($this->engineConfig(Config::ENGINE_CODEX)->hasContinuableStopHook());
         self::assertFalse($this->engineConfig(Config::ENGINE_OPENCODE)->hasContinuableStopHook());
         self::assertFalse($this->engineConfig(Config::ENGINE_KIMI)->hasContinuableStopHook());
     }

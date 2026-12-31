@@ -131,6 +131,21 @@ final class CodexRunnerTest extends TestCase
         self::assertSame('codex-thread-1', $result->sessionId);
     }
 
+    /** The turn record comes from the bot's own `--json` stdout, never from Codex's `transcript_path`. */
+    public function testTurnRecordIsBuiltFromTheJsonStdout(): void
+    {
+        $bin = $this->fake('plain.jsonl');
+        $runner = $this->runner($bin);
+
+        $runner->start('hello', null);
+        $this->waitDone($runner);
+
+        $turn = $runner->turnRecord();
+        self::assertNotNull($turn);
+        self::assertSame(['ls'], $turn->commands());
+        self::assertSame('There is one file: README.md.', $turn->finalText);
+    }
+
     /** A transient `error` event with a clean exit and a final answer is not a run failure. */
     public function testATransientErrorEventIsNotFatal(): void
     {
@@ -322,6 +337,35 @@ final class CodexRunnerTest extends TestCase
 
         self::assertSame([], glob($this->root.'/state/codex-*') ?: []);
         self::assertSame([], glob($this->root.'/state/runs/*') ?: []);
+    }
+
+    /** A review run renders its Stop hook and its commit hook into the run home's `hooks.json`. */
+    public function testAReviewRunRendersItsStopHookAndCommitHook(): void
+    {
+        $bin = $this->fake('plain.jsonl', sleepAfterUs: 3_000_000);
+        // The review gate kind marks the run: the renderer then adds the Stop hook and the commit
+        // hook to the native secret guard / PM gate hooks.
+        $runner = $this->runner($bin, extraEnv: [
+            PmGateHook::KIND_ENV => 'review',
+            PmGateHook::RUN_ENV => 'run-review',
+        ]);
+
+        $runner->start('review pr', null);
+        $this->waitForFile($this->doneFile());
+        $runner->poll();
+
+        $homes = glob($this->root.'/state/codex-*') ?: [];
+        self::assertCount(1, $homes);
+        $hooks = json_decode((string) file_get_contents($homes[0].'/home/hooks.json'), true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($hooks);
+        $stop = $hooks['hooks']['Stop'][0]['hooks'][0]['command'] ?? '';
+        self::assertStringContainsString('bin/review-stop-hook.php', $stop);
+        self::assertStringContainsString('--json-stdout=', $stop);
+        // The commit hook rides the PreToolUse Bash matcher alongside the secret guard and the PM gate.
+        $commands = array_column($hooks['hooks']['PreToolUse'][0]['hooks'], 'command');
+        self::assertNotEmpty(array_filter($commands, static fn (string $c): bool => str_contains($c, 'review-commit-hook.php')));
+
+        $runner->kill();
     }
 
     public function testPurgeRemovesDeadRunHomesAndKeepsLiveOnes(): void

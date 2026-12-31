@@ -60,6 +60,7 @@ final class WorkerTest extends TestCase
 
     private string $root;
     private string $repository;
+    private string $checkoutsDir;
     private string $stateDir;
     private string $worktreeDir;
     private string $logDir;
@@ -75,6 +76,7 @@ final class WorkerTest extends TestCase
     protected function setUp(): void
     {
         $this->root = sys_get_temp_dir().'/coder-worker-'.uniqid('', true);
+        $this->checkoutsDir = $this->root.'/checkouts';
         $this->repository = $this->root.'/repository';
         $this->stateDir = $this->root.'/state';
         $this->worktreeDir = $this->root.'/worktrees';
@@ -183,6 +185,75 @@ final class WorkerTest extends TestCase
         self::assertStringStartsWith('Implement the fixture', $session['prompt']);
         self::assertStringContainsString('Targeted implementation checks', $session['prompt']);
         self::assertNull($session['session_id']);
+    }
+
+    public function testJobForAnotherRepositoryExecutesAndPublishesToThatRepository(): void
+    {
+        // A second repository, distinct from the managed REPO_PATH (`example/repo`). It is
+        // pre-provisioned under CODER_CHECKOUTS_DIR, so the worker resolves its checkout there and
+        // prepares the job's worktree from it, never from REPO_PATH.
+        $secondCheckout = $this->checkoutsDir.'/second-owner/second-repo';
+        mkdir($secondCheckout, 0700, true);
+        file_put_contents($secondCheckout.'/composer.json', json_encode([
+            'scripts' => [
+                'cs:check' => '@php -r "exit(0);"',
+                'stan' => '@php -r "exit(0);"',
+                'test' => '@php -r "exit(0);"',
+            ],
+        ], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR)."\n");
+        file_put_contents($secondCheckout.'/second-repo.txt', "second\n");
+        $this->composer($secondCheckout, ['update', '--no-interaction', '--no-plugins', '--no-scripts', '--no-install']);
+        $this->git($secondCheckout, ['init', '-q']);
+        $this->git($secondCheckout, ['config', 'user.name', 'Repository Owner']);
+        $this->git($secondCheckout, ['config', 'user.email', 'owner@example.test']);
+        $this->git($secondCheckout, ['add', '-A']);
+        $this->git($secondCheckout, ['commit', '-q', '-m', 'Second repository fixture']);
+
+        $id = $this->store->enqueue('second-owner/second-repo', 'fixture', issueNumber: 1, diagnostics: ['prompt' => 'Implement the fixture']);
+        $this->transport->issues['second-owner/second-repo#1'] = [
+            'number' => 1, 'state' => 'open', 'labels' => [['name' => PublicationController::DO_IT]],
+        ];
+
+        $result = $this->worker()->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $result->status, (string) ($result->details['error'] ?? ''));
+        self::assertSame($id, $result->jobId);
+        // The worktree is prepared under the worker's worktree root, but its content comes from the
+        // second checkout — the positive control that hardcoding REPO_PATH into the Worktree would red.
+        self::assertSame($this->worktreeDir.'/job-'.$id, $result->worktree);
+        self::assertFileExists($result->worktree.'/second-repo.txt');
+        self::assertFileDoesNotExist($result->worktree.'/check.php');
+        self::assertSame('#1: implement', $this->git($result->worktree, ['log', '-1', '--format=%s']));
+
+        // The controller publishes the draft PR to the second repository, never to the primary one.
+        $request = $result->publicationRequest();
+        self::assertNotNull($request);
+        $published = $this->publicationController()->publish($request, 'Title', 'Body');
+        self::assertSame(70, $published['pull_request']['number']);
+        self::assertArrayHasKey('second-owner/second-repo#70', $this->transport->pullRequests);
+        self::assertArrayNotHasKey('example/repo#70', $this->transport->pullRequests);
+    }
+
+    public function testManagedRepositoryJobResumesFromRepoPathUnderTheOldLayout(): void
+    {
+        // The managed repository (`example/repo`, from FORGE_REPO) runs from REPO_PATH, not from a
+        // per-repository checkout. A job whose worktree and `coder/job-N` branch were already
+        // registered in REPO_PATH's `.git` — the pre-#419 single-repository layout — must therefore
+        // resume there, never against a fresh checkout that has none of its refs or worktrees.
+        $id = $this->store->enqueue('example/repo', 'fixture', issueNumber: 1, diagnostics: [
+            'prompt' => 'Implement the fixture', 'base_head' => $this->baseHead,
+        ]);
+        (new Worktree($this->repository, $this->worktreeDir, self::AUTHOR_NAME, self::AUTHOR_EMAIL))->prepare($id, 1, $this->baseHead);
+
+        $result = $this->worker()->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $result->status, (string) ($result->details['error'] ?? ''));
+        self::assertSame($this->worktreeDir.'/job-'.$id, $result->worktree);
+        self::assertSame($this->baseHead, $this->git($result->worktree, ['rev-parse', 'HEAD^']));
+        // The managed repository is never cloned under CODER_CHECKOUTS_DIR.
+        self::assertDirectoryDoesNotExist($this->checkoutsDir.'/example/repo');
     }
 
     public function testEngineCannotUseInheritedForgeCliConfiguration(): void
@@ -3537,6 +3608,8 @@ final class WorkerTest extends TestCase
             kimiHome: $kimiHome,
             kimiModel: $kimiModel,
             baseBranch: $baseBranch,
+            checkoutsDir: $this->checkoutsDir,
+            forgeRepo: 'example/repo',
         );
     }
 

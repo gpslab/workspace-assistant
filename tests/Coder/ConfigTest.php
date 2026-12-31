@@ -245,6 +245,34 @@ final class ConfigTest extends TestCase
         $this->config('CODER_TMP_PHPSTAN_MAX_BYTES=0');
     }
 
+    public function testCheckoutsDirDefaultsToASiblingOfRepoPath(): void
+    {
+        $file = $this->root.'/coder.env';
+        file_put_contents($file, "REPO_PATH=/srv/repo\nCODER_GIT_USER_NAME=Fixture\nCODER_GIT_USER_EMAIL=fixture@example.test\n");
+
+        self::assertSame('/srv/coder-checkouts', Config::fromEnv(Env::load($file, true), '/base', $file)->checkoutsDirectory());
+    }
+
+    public function testCheckoutsDirIsReadFromTheCoderEnv(): void
+    {
+        self::assertSame('/var/lib/coder-checkouts', $this->config('CODER_CHECKOUTS_DIR=/var/lib/coder-checkouts')->checkoutsDirectory());
+    }
+
+    public function testForgeRepoDefaultsToEmpty(): void
+    {
+        self::assertSame('', $this->config('')->forgeRepo);
+    }
+
+    public function testForgeRepoIsReadFromTheCoderEnv(): void
+    {
+        self::assertSame('acme/widget', $this->config('FORGE_REPO=acme/widget')->forgeRepo);
+    }
+
+    public function testGithubRepoIsADeprecatedAliasForForgeRepo(): void
+    {
+        self::assertSame('acme/widget', $this->config('GITHUB_REPO=acme/widget')->forgeRepo);
+    }
+
     private function config(string $extra): Config
     {
         $file = $this->root.'/coder.env';
