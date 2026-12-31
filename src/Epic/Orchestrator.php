@@ -462,8 +462,9 @@ final class Orchestrator
      * Drive the coder's epic fix run for a task whose hot review requested changes on the current head.
      * The epic job that executed the task is found by `(repository, issue)` and re-leased through the
      * worker's durable fix-run machinery; the prompt source is the only difference from a standalone
-     * fix run. The request is idempotent: once the job is `running` (or its head has moved on) the
-     * lookup no longer matches, so a repeated poll never re-requests the same round.
+     * fix run. The request is idempotent per reviewed head: once a fix run for a head is requested the
+     * job leaves `awaiting_action`, and a no-commit run is detected by the recorded round marker (see
+     * {@see self::requestEpicFixRun()}) instead of being re-requested forever.
      *
      * @param array<string, TaskState> $states
      */
@@ -485,21 +486,33 @@ final class Orchestrator
             if ($number === null) {
                 continue;
             }
-            $this->requestEpicFixRun($slug, $this->owners->slug($task['task']), $number, $s->head);
+            $this->requestEpicFixRun($slug, $task['task'], $this->owners->slug($task['task']), $number, $s->head);
         }
     }
 
     /**
      * Request the epic fix run for the issue's active `source=epic` job, only while the job is still
-     * parked in `awaiting_action` on the exact head the review requested changes on.
+     * parked in `awaiting_action` on the exact head the review requested changes on. A job that is back
+     * in `awaiting_action` with that same head already recorded as the requested round made no commit
+     * (the engine found nothing to change): the task is blocked instead of re-requesting a run that
+     * can never advance the head.
      */
-    private function requestEpicFixRun(string $slug, string $repository, int $number, string $head): void
+    private function requestEpicFixRun(string $slug, string $task, string $repository, int $number, string $head): void
     {
         $job = $this->coderStore?->jobForIssue($repository, $number);
         if ($job === null || ($job['source'] ?? null) !== Store::SOURCE_EPIC
             || $job['state'] !== Store::AWAITING_ACTION
             || !is_string($job['current_head'] ?? null)
             || !hash_equals(strtolower($job['current_head']), strtolower($head))) {
+            return;
+        }
+        if (($job['diagnostics']['epic_review']['head'] ?? null) === $head) {
+            // The previous fix run for this exact head already ran and left the head unchanged.
+            $this->db->epicSetTaskStatus($slug, $task, 'blocked');
+            if ($this->notify !== null) {
+                ($this->notify)($slug, $this->locale->t('gate.epic_fix_stalled', ['task' => $task]));
+            }
+
             return;
         }
         $diagnostics = $job['diagnostics'];

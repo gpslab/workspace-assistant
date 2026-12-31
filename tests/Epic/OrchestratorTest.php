@@ -843,7 +843,7 @@ final class OrchestratorTest extends TestCase
     }
 
     /** Park an epic job in `awaiting_action` at `$head`, as the controller leaves it after publishing the draft PR. */
-    private function epicJobAwaitingAction(Store $store, string $head): int
+    private function epicJobAwaitingAction(Store $store, string $head, int $prNumber = 5): int
     {
         $store->registerWorker(1, $this->now);
         $jobId = $store->enqueue('anime-db/b', 'coder/issue-2', 2, diagnostics: ['epic' => 'epic', 'task' => 'b#2'], source: Store::SOURCE_EPIC, now: $this->now);
@@ -853,6 +853,10 @@ final class OrchestratorTest extends TestCase
             'epic' => 'epic', 'task' => 'b#2', 'local_result' => ['kind' => 'publication_request', 'lease_generation' => $lease['lease_generation']],
         ], now: $this->now + 1);
         $store->transition($jobId, Store::AWAITING_ACTION, 1, $lease['lease_token'], $this->now + 2);
+        // The controller's publishEpic associated the draft pull request with the job.
+        $controller = $store->controllerLease($jobId, 1);
+        self::assertNotNull($controller);
+        self::assertTrue($store->bindPullRequest($jobId, 1, $controller['token'], $head, $prNumber, $this->now + 3));
 
         return $jobId;
     }
@@ -878,16 +882,86 @@ final class OrchestratorTest extends TestCase
         self::assertSame(0, $this->reviewCount());
     }
 
-    public function testTheFixRunNewHeadIsReReviewed(): void
+    public function testAStaleReviewHeadDoesNotDriveAFixRunAndTheNewHeadIsReReviewed(): void
     {
         $store = $this->coderStore();
-        $this->epicJobAwaitingAction($store, 'h2');
-        // The fix run produced h2; the review that requested changes still sits on h1.
+        $jobId = $this->epicJobAwaitingAction($store, 'h2');
+        // The fix run produced h2; the review that requested changes still sits on the older h1.
         $this->gh->states['b#2'] = $this->requestChanges('h2', reviewedOnHead: false, reviewHead: 'h1');
 
         $this->orchestrator(coderStore: $store)->poll();
 
+        $job = $store->job($jobId);
+        self::assertNotNull($job);
+        self::assertFalse($job['fix_run_requested'], 'A review that sits on an older head must not drive another fix run.');
         self::assertContains(['epic', 'review', 'b#5'], $this->enqueued, 'The fix run\'s new head is re-reviewed.');
+    }
+
+    public function testABlockedTaskDoesNotDriveAnEpicFixRun(): void
+    {
+        $store = $this->coderStore();
+        $jobId = $this->epicJobAwaitingAction($store, 'h1');
+        $this->gh->states['b#2'] = $this->requestChanges('h1', reviewedOnHead: true, reviewHead: 'h1');
+        $this->db->epicSetTaskStatus('epic', 'b#2', 'blocked');
+
+        $this->orchestrator(coderStore: $store)->poll();
+
+        $job = $store->job($jobId);
+        self::assertNotNull($job);
+        self::assertFalse($job['fix_run_requested'], 'A blocked task must not be handed an epic fix run.');
+    }
+
+    public function testAJobNotInAwaitingActionDoesNotDriveAnEpicFixRun(): void
+    {
+        $store = $this->coderStore();
+        $store->registerWorker(1, $this->now);
+        $jobId = $store->enqueue('anime-db/b', 'coder/issue-2', 2, diagnostics: ['epic' => 'epic', 'task' => 'b#2'], source: Store::SOURCE_EPIC, now: $this->now);
+        $lease = $store->assign(1, 300, $this->now);
+        self::assertNotNull($lease);
+        $store->updateContext($jobId, 1, $lease['lease_token'], currentHead: 'h1', now: $this->now + 1);
+        $store->transition($jobId, Store::RUNNING, 1, $lease['lease_token'], $this->now + 2);
+
+        $this->gh->states['b#2'] = $this->requestChanges('h1', reviewedOnHead: true, reviewHead: 'h1');
+
+        $this->orchestrator(coderStore: $store)->poll();
+
+        $job = $store->job($jobId);
+        self::assertNotNull($job);
+        self::assertFalse($job['fix_run_requested'], 'Only a job parked in awaiting_action is handed an epic fix run.');
+    }
+
+    public function testANoCommitFixRunBlocksTheTaskInsteadOfLooping(): void
+    {
+        $store = $this->coderStore();
+        $jobId = $this->epicJobAwaitingAction($store, 'h1');
+        $this->gh->states['b#2'] = $this->requestChanges('h1', reviewedOnHead: true, reviewHead: 'h1');
+
+        // First poll: REQUEST_CHANGES on h1 drives the fix run and records the requested round.
+        $this->orchestrator(coderStore: $store)->poll();
+        $job = $store->job($jobId);
+        self::assertNotNull($job);
+        self::assertTrue($job['fix_run_requested']);
+
+        // The fix run made no commit: the worker returns the job to awaiting_action with the head
+        // unchanged and the recorded round marker still on h1.
+        $lease = $store->assignFixRun(1, 300, $this->now + 10);
+        self::assertNotNull($lease);
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['local_commit'] = ['head' => 'h1', 'committed' => false];
+        $diagnostics['local_result'] = ['kind' => 'publication_request', 'lease_generation' => $lease['lease_generation']];
+        $store->updateContext($jobId, 1, $lease['lease_token'], currentHead: 'h1', diagnostics: $diagnostics, now: $this->now + 11);
+        $store->transition($jobId, Store::AWAITING_ACTION, 1, $lease['lease_token'], $this->now + 12);
+
+        // Second poll: the same REQUEST_CHANGES sits on the same head and the previous round is
+        // recorded — the task is blocked instead of re-requesting a fix run that can never advance it.
+        $this->orchestrator(coderStore: $store)->poll();
+
+        $after = $store->job($jobId);
+        self::assertNotNull($after);
+        self::assertSame(Store::AWAITING_ACTION, $after['state'], 'The no-commit fix run is not re-requested.');
+        self::assertFalse($after['fix_run_requested']);
+        $task = array_values(array_filter($this->db->epicTasks('epic'), static fn (array $t): bool => $t['task'] === 'b#2'))[0];
+        self::assertSame('blocked', $task['status'], 'The task is blocked when the coder cannot advance it.');
     }
 
     public function testReadyTaskInCoderRepositoryIsBlockedWithoutLabelsWhenDispatchIsOff(): void
