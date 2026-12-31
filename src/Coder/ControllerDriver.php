@@ -330,10 +330,12 @@ final class ControllerDriver
             // back to `waiting_ci_review` so the review pass can collect fresh findings against the same
             // head. The worker still emits `publication_request`: it is what established controller
             // ownership here, and only a fix run — never a fresh run, whose `pull_request_number` is null —
-            // reaches this branch with a stored commit marker.
+            // reaches this branch with a stored commit marker. The transition consumes the `local_commit`
+            // marker in the same write, so a later CI escalation that reuses these diagnostics is not
+            // undone on the next poll.
             if ($job['pull_request_number'] !== null
                 && ($job['diagnostics']['local_commit']['committed'] ?? null) === false) {
-                $this->store->transitionToWaitingCiReview(
+                $this->store->transitionNoCommitFixRunToWaitingCiReview(
                     $job['id'], (int) $job['controller_worker_id'], $this->controllerToken($job), ($this->clock)(),
                 );
 

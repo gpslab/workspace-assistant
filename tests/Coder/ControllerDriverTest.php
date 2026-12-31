@@ -474,16 +474,60 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertSame(Store::WAITING_CI_REVIEW, $job['state'], 'The transition must read `committed` from local_commit, not local_result.');
     }
 
-    public function testFreshRunWithNoCommitIsPublishedNotShortCircuited(): void
+    public function testNoCommitFixRunDoesNotUndoALaterCiEscalation(): void
     {
-        $request = $this->job(extraDiagnostics: ['local_commit' => ['committed' => false]]);
-        self::assertSame(2, $this->driver()->poll());
+        $request = $this->job();
+        $driver = $this->driver();
+        $driver->poll(); // publish -> waiting_ci_review with an associated pull request
+
+        $this->now = 110;
+        $this->noCommitFixRun($request);
+        $driver->poll(); // the no-commit short-circuit moves the job to waiting_ci_review and consumes the marker
 
         $job = $this->store->job($request->jobId);
         self::assertNotNull($job);
         self::assertSame(Store::WAITING_CI_REVIEW, $job['state']);
-        self::assertIsInt($job['pull_request_number'], 'A fresh run with no commit must publish, not be short-circuited.');
-        self::assertCount(1, $this->transport->writes('create_pr'), 'The fresh run must go through the publish path.');
+        self::assertArrayNotHasKey('local_commit', $job['diagnostics'], 'The short-circuit must consume the no-commit marker.');
+
+        // CI then escalates on the same head (e.g. a 403): it starts from the job's current diagnostics.
+        $token = $this->store->controllerLease($request->jobId, $request->workerId)['token']
+            ?? throw new \RuntimeException('The coder job is not owned by the controller.');
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['ci'] = ['classification' => 'forbidden', 'at' => $this->now];
+        self::assertTrue($this->store->transitionWaitingCi(
+            $request->jobId, Store::AWAITING_ACTION, $request->workerId, $token, $diagnostics, 'Coder CI: forbidden', $this->now,
+        ));
+
+        $this->now = 120;
+        $driver->poll();
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state'], 'A later CI escalation must not be undone by the no-commit short-circuit.');
+    }
+
+    public function testFreshRunWithNoCommitIsNotShortCircuitedToWaitingCiReview(): void
+    {
+        // A controller-owned `awaiting_action` job with no pull request is a fresh run, never a fix run.
+        // Build one that reaches the short-circuit branch — its `local_result` is not a publication
+        // request, so it is not a publish candidate — and prove the fix-run scope keeps it out of
+        // `waiting_ci_review`.
+        $id = $this->store->enqueue('acme/repo', 'coder/job-9', 9, diagnostics: ['prompt' => 'Implement fixture'], now: 100);
+        $this->store->registerWorker(1, 100);
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->escalateFixRunToAwaitingAction(
+            $id, 1, $lease['lease_token'], $lease['lease_generation'],
+            ['local_commit' => ['head' => str_repeat('a', 40), 'committed' => false]],
+            'fixture escalation', 103,
+        ));
+        $this->transport->issues['acme/repo#9'] = ['number' => 9, 'state' => 'open', 'labels' => []];
+
+        $this->driver()->poll();
+
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state'], 'A fresh run with no commit must not be short-circuited to waiting_ci_review.');
     }
 
     public function testMergeConflictRecoveryStartsTheFixRunForALaterReview(): void

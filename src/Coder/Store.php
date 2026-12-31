@@ -1206,6 +1206,44 @@ final class Store
     }
 
     /**
+     * Controller-owned transition of a no-commit fix run into `waiting_ci_review`, clearing the stored
+     * `local_commit` marker in the same write. The `committed === false` marker is what identifies the
+     * no-commit fix run; once it is consumed, a later `awaiting_action` (a CI escalation that reuses the
+     * job's diagnostics) no longer matches the controller's short-circuit, so the escalation is not
+     * undone on the next poll.
+     */
+    public function transitionNoCommitFixRunToWaitingCiReview(int $jobId, int $workerId, string $controllerToken, ?int $now = null): bool
+    {
+        $now ??= time();
+
+        return $this->transaction(function (\PDO $pdo) use ($jobId, $workerId, $controllerToken, $now): bool {
+            $job = $this->job($jobId);
+            if ($job === null) {
+                return false;
+            }
+            $diagnostics = $job['diagnostics'];
+            unset($diagnostics['local_commit']);
+            $stmt = $pdo->prepare(
+                <<<'SQL'
+                UPDATE coder_jobs SET state = 'waiting_ci_review', diagnostics = :diagnostics, updated_at = :now
+                 WHERE id = :job AND state = 'awaiting_action'
+                   AND controller_worker_id = :worker AND controller_lease_token = :token
+                   AND controller_lease_expires_at > :now AND cancellation_requested = 0
+                SQL
+            );
+            $stmt->execute([
+                'diagnostics' => json_encode($diagnostics, JSON_THROW_ON_ERROR),
+                'now' => $now,
+                'job' => $jobId,
+                'worker' => $workerId,
+                'token' => $controllerToken,
+            ]);
+
+            return $stmt->rowCount() === 1;
+        });
+    }
+
+    /**
      * Controller-owned recovery of a merge-conflict `awaiting_action` job whose pull request head has
      * advanced past the stored `current_head` (a human resolved the conflict and pushed) and is no
      * longer conflicted. The state and the new head are written atomically with a reset of the job's
