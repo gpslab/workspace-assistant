@@ -789,7 +789,8 @@ final class ReviewStatusHook
      * pointed at the bot's captured `codex exec --json` stdout ($jsonStdoutPath) instead of Codex's
      * `transcript_path`. `--json-stdout=` is how the hook tells a Codex call from a Claude one: Codex
      * does not parse its own `transcript_path` (a different schema), so the turn record comes from
-     * this file.
+     * this file. The `hooks.json` wrapper that carries this command is rendered by
+     * `CodexConfigRenderer::hooksJson()`.
      */
     public static function codexStopHookCommand(string $stateDir, string $forge, string $jsonStdoutPath): string
     {
@@ -798,18 +799,6 @@ final class ReviewStatusHook
             .escapeshellarg($stateDir).' '
             .escapeshellarg('--forge='.$forge).' '
             .escapeshellarg('--json-stdout='.$jsonStdoutPath);
-    }
-
-    /**
-     * The `hooks.json` of a Codex review run: the Stop hook of {@see codexStopHookCommand()} in the
-     * same Claude-compatible hook structure as {@see settingsJson()}.
-     */
-    public static function codexHooksJson(string $stateDir, string $forge, string $jsonStdoutPath): string
-    {
-        return (string) json_encode(
-            ['hooks' => ['Stop' => [['hooks' => [['type' => 'command', 'command' => self::codexStopHookCommand($stateDir, $forge, $jsonStdoutPath)]]]]]],
-            JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR,
-        );
     }
 
     public static function markerPath(string $stateDir, string $sessionId): string

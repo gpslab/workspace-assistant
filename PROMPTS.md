@@ -100,12 +100,13 @@ run starts the secret guard: before the gate in a gated run, alone in a run with
   `a Claude Code session`; `ENGINE=opencode`: `an OpenCode session`; `ENGINE=kimi`:
   `a Kimi Code session`.
 - `{engine_review_check}` — what enforces that the ids of the cold findings are in the published review
-  body. `ENGINE=claude`: `the Stop hook does not read a body from a file (\`-F body=@file\`, \`--input\`) and
-  blocks the turn until every id is in the body`; on `ENGINE=opencode` and `ENGINE=kimi`: `the bot reads
-  the published review after the run and does not see a body from a file (\`-F body=@file\`, \`--input\`):
-  it repeats the turn once when an id is missing from the body`. The wording follows the mechanism:
-  Kimi's Stop hook cannot continue a `-p` turn, so the Bot takes that decision after the run there,
-  exactly as on OpenCode.
+  body. `ENGINE=claude` and `ENGINE=codex`: `the Stop hook does not read a body from a file
+  (\`-F body=@file\`, \`--input\`) and blocks the turn until every id is in the body`; on `ENGINE=opencode`
+  and `ENGINE=kimi`: `the bot reads the published review after the run and does not see a body from a file
+  (\`-F body=@file\`, \`--input\`): it repeats the turn once when an id is missing from the body`. The
+  wording follows the mechanism: Codex's Stop hook continues a `codex exec` turn exactly like Claude
+  Code's, so it blocks in-run; Kimi's Stop hook cannot continue a `-p` turn, so the Bot takes that
+  decision after the run there, exactly as on OpenCode.
 - `{engine_subagent}` — how a sub-agent is called. Empty on `ENGINE=claude` and `ENGINE=opencode`, so
   their prompt is unchanged; on `ENGINE=kimi`: `A sub-agent is called with the \`Agent\` tool, naming the
   agent in \`subagent_type\`; wait for its result before the next step.`
@@ -113,9 +114,9 @@ run starts the secret guard: before the gate in a gated run, alone in a run with
 These texts are why the tokens exist: `common` and `contract_review` are `load`-ed, not rendered
 (`PromptFiles::render`), so without that step a placeholder in them would reach the model unfilled. The
 substitution runs over the whole assembled text, so a persona file may use the tokens as well. On Claude
-Code the values are that text exactly as it was before the tokens, byte for byte; on OpenCode and Kimi
-the wording names the mechanics of those engines, which have no Stop hook that can continue a turn (and
-no `run_in_background` wording in the shared text).
+Code and Codex the values are that text exactly as it was before the tokens, byte for byte; on OpenCode
+and Kimi the wording names the mechanics of those engines, which have no Stop hook that can continue a
+turn (and no `run_in_background` wording in the shared text).
 
 #### Memory
 

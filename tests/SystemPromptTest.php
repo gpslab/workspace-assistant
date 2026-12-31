@@ -204,6 +204,32 @@ final class SystemPromptTest extends TestCase
         }
     }
 
+    /** Codex enforces the ids in-run via its Stop hook, so its wording is the Claude one, not the repeat. */
+    public function testCodexWordingUsesTheInRunStopHook(): void
+    {
+        $tokens = SystemPrompt::engineTokens(Config::ENGINE_CODEX);
+        self::assertSame(
+            ['{engine_session}', '{engine_review_check}', '{engine_subagent}'],
+            array_keys($tokens),
+        );
+        self::assertSame('a Codex session', $tokens['{engine_session}']);
+        // The review check is the in-run Stop hook, byte-for-byte the Claude wording — never the
+        // post-run repeat of OpenCode/Kimi.
+        self::assertSame(
+            SystemPrompt::engineTokens(Config::DEFAULT_ENGINE_FINGERPRINT)['{engine_review_check}'],
+            $tokens['{engine_review_check}'],
+        );
+        self::assertStringContainsString('Stop hook', $tokens['{engine_review_check}']);
+        self::assertStringNotContainsString('repeats the turn once', $tokens['{engine_review_check}']);
+        self::assertStringContainsString('`spawn_agent`', $tokens['{engine_subagent}']);
+
+        foreach (SystemPrompt::MODES as $mode) {
+            $text = SystemPrompt::forMode($mode, null, Config::FORGE_GITHUB, Config::ENGINE_CODEX);
+            self::assertStringNotContainsString('Claude Code', $text, $mode);
+            self::assertStringNotContainsString('{engine_', $text, $mode);
+        }
+    }
+
     /**
      * The engines differ only in the token values: replacing the OpenCode values with the Claude ones
      * in the OpenCode text gives the Claude text back, for every mode.

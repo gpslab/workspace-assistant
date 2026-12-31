@@ -343,11 +343,9 @@ final class ReviewStatusHookTest extends TestCase
         self::assertStringEndsWith("'/srv/state' '--forge=gitlab'", $settings['hooks']['Stop'][0]['hooks'][0]['command']);
     }
 
-    public function testCodexHooksJsonPointsTheStopHookAtTheJsonStdout(): void
+    public function testCodexStopHookCommandPointsTheStopHookAtTheJsonStdout(): void
     {
-        $hooks = json_decode(ReviewStatusHook::codexHooksJson('/srv/state', 'github', '/srv/state/runs/x.out'), true);
-        self::assertIsArray($hooks);
-        $command = $hooks['hooks']['Stop'][0]['hooks'][0]['command'];
+        $command = ReviewStatusHook::codexStopHookCommand('/srv/state', 'github', '/srv/state/runs/x.out');
 
         self::assertStringContainsString(dirname(__DIR__).'/bin/review-stop-hook.php', $command);
         self::assertStringEndsWith("'/srv/state' '--forge=github' '--json-stdout=/srv/state/runs/x.out'", $command);
