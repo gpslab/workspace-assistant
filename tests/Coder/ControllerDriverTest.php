@@ -89,6 +89,30 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertTrue($pr['draft']);
     }
 
+    public function testEpicJobPublishesDraftPrWithoutLabelsCommentOrTransition(): void
+    {
+        $request = $this->job(extraDiagnostics: ['answer' => "Epic implementation.\n"], source: Store::SOURCE_EPIC);
+        // The orchestrator owns the epic task's labels: it applied do-it + in-progress when it enqueued.
+        $this->transport->issues['acme/repo#7'] = [
+            'number' => 7, 'state' => 'open',
+            'labels' => [['name' => PublicationController::DO_IT], ['name' => PublicationController::IN_PROGRESS]],
+        ];
+
+        self::assertSame(2, $this->driver()->poll());
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::AWAITING_ACTION, $job['state'], 'An epic job stays in awaiting_action: no waiting_ci_review transition.');
+        self::assertIsInt($job['pull_request_number'], 'The epic draft PR is published and associated.');
+        self::assertCount(1, $this->transport->writes('create_pr'));
+        self::assertSame([], $this->transport->writes('add_label'), 'An epic publication changes no labels.');
+        self::assertSame([], $this->transport->writes('remove_label'), 'An epic publication changes no labels.');
+        self::assertSame([], $this->transport->writes('comment'), 'An epic publication posts no comment.');
+        $pr = $this->transport->pullRequests['acme/repo#'.$job['pull_request_number']];
+        self::assertTrue($pr['draft'], 'The epic PR stays a draft.');
+        self::assertStringContainsString('Epic implementation.', (string) $pr['body']);
+    }
+
     public function testPublishesEngineSummaryInTheBody(): void
     {
         $request = $this->job(extraDiagnostics: ['answer' => "Refactored the controller pass.\n"]);

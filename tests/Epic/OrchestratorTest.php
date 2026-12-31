@@ -39,6 +39,8 @@ final class FakeGitHub implements Forge
     /** @var list<string> */
     public array $labelled = [];
     /** @var list<string> */
+    public array $unlabelled = [];
+    /** @var list<string> */
     public array $readied = [];
 
     /** @var list<string> */
@@ -175,6 +177,13 @@ final class FakeGitHub implements Forge
         $this->labelled[] = $task.' '.$label;
         $s = $this->states[$task] ?? new TaskState($task);
         $this->states[$task] = $s->withLabel($label);
+    }
+
+    public function removeLabel(string $task, string $label): void
+    {
+        $this->unlabelled[] = $task.' '.$label;
+        $s = $this->states[$task] ?? new TaskState($task);
+        $this->states[$task] = $s->withoutLabel($label);
     }
 
     public function merge(string $task, int $pr): void
@@ -760,6 +769,19 @@ final class OrchestratorTest extends TestCase
         self::assertSame('b#2', $jobs[0]['diagnostics']['task']);
     }
 
+    public function testInProgressIsRemovedWhenTheEpicPrAppears(): void
+    {
+        // The orchestrator set `coder:in-progress` when it enqueued the epic job; once the coder's draft
+        // PR exists it removes the label, which is what lets the merge gate pass.
+        $this->gh->states['a#1'] = $this->pr('a#1', 'merged');
+        $this->gh->states['b#2'] = $this->pr('b#2', 'draft', 'green', [Orchestrator::LABEL_IN_PROGRESS]);
+
+        $this->orchestrator()->poll();
+
+        self::assertSame(['b#2 coder:in-progress'], $this->gh->unlabelled);
+        self::assertFalse($this->gh->states['b#2']->hasLabel(Orchestrator::LABEL_IN_PROGRESS), 'the epic PR no longer holds in-progress.');
+    }
+
     public function testEpicJobIsEnqueuedOnceWhenTheFirstLabelWriteFails(): void
     {
         $this->gh->states['a#1'] = $this->pr('a#1', 'merged');
@@ -871,7 +893,6 @@ final class OrchestratorTest extends TestCase
         return [
             'draft' => [$mk(['pr' => 'draft', 'checks' => 'green'])],
             'cold not done' => [$mk(['cold' => false])],
-            'in progress' => [$mk(['labels' => ['coder:in-progress']])],
             'pending' => [$mk(['checks' => 'pending'])],
             'empty checks' => [$mk(['checks' => 'none'])],
             'fresh activity' => [$mk(['age' => 60])],
