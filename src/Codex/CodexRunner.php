@@ -483,9 +483,10 @@ final class CodexRunner implements AgentRunner
         }
 
         $this->linkAuth($dir);
+        $this->linkSessions($dir);
     }
 
-    /** The login home of the Codex CLI the run links `auth.json` from. */
+    /** The login home of the Codex CLI the run links `auth.json` and `sessions` from. */
     private function sourceHome(): string
     {
         if ($this->codexHome !== '') {
@@ -505,6 +506,25 @@ final class CodexRunner implements AgentRunner
         }
         if (!@symlink($source, $dir.'/auth.json')) {
             throw new \RuntimeException('Cannot link auth.json into the Codex run home.');
+        }
+    }
+
+    /**
+     * Symlinks the login home's `sessions/` directory into the run home. Codex keeps its thread
+     * rollouts there (`sessions/YYYY/MM/DD/rollout-*.jsonl`), and a resumed run must reach the same
+     * rollouts the original run wrote — so they live in the login home, never in the per-run home
+     * that is removed after the run. The directory is created on first use. As with `auth.json`, the
+     * credential/session data is never copied.
+     */
+    private function linkSessions(string $dir): void
+    {
+        $source = $this->sourceHome().'/sessions';
+        if (!is_dir($source) && !@mkdir($source, 0700, true) && !is_dir($source)) {
+            throw new \RuntimeException('Cannot create the Codex sessions directory in the login home.');
+        }
+        @chmod($source, 0700);
+        if (!@symlink($source, $dir.'/sessions')) {
+            throw new \RuntimeException('Cannot link sessions into the Codex run home.');
         }
     }
 
@@ -756,6 +776,10 @@ final class CodexRunner implements AgentRunner
 
         $limitClass = $isError ? CodexLimit::classify($engineError, new ClaudeErrorText($this->locale)) : null;
         $errorText = ($isError && $engineError !== null) ? $engineError : null;
+        // A resume of a thread whose rollout is gone must clear the stored session id (the same
+        // `session_not_found` class Kimi uses), so the next message starts a new session instead of
+        // failing forever on the stale id.
+        $errorClass = ($isError && $engineError !== null) ? CodexErrorClass::classify($engineError)?->value : null;
 
         return new RunAnswer(
             isError: $isError,
@@ -764,6 +788,7 @@ final class CodexRunner implements AgentRunner
             totals: $turn->usage,
             exitedWithoutResult: $exitedWithoutResult,
             limitClass: $limitClass,
+            errorClass: $errorClass,
             errorText: $errorText,
         );
     }

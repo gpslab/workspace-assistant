@@ -88,8 +88,8 @@
     <p>Besides chatting with a repository, the bot can carry a set of tasks to completion. Claude handles
       the steps that need judgement, the bot's <code>Orchestrator</code> handles the deterministic ones, an
       external executor writes the code, and the author keeps the decisions that must stay human. Epics run
-      on any of the four engines: Claude Code, OpenCode with <code>ENGINE=opencode</code>, the Kimi Code
-      CLI with <code>ENGINE=kimi</code>, or the Codex CLI with <code>ENGINE=codex</code>.</p>
+      on any of the three engines: Claude Code, OpenCode with <code>ENGINE=opencode</code>, or the Kimi Code
+      CLI with <code>ENGINE=kimi</code>.</p>
     <ol class="pipeline">
       <li><strong>Architect</strong><span>Claude in the <code>pm</code> mode designs the change, runs it
         through cold critique, verification, editing and a scope check, and opens the issues.</span></li>
@@ -170,7 +170,9 @@
     <h2>Get started</h2>
     <p>You need PHP 8.4+, the Claude Code CLI (or the OpenCode, Kimi Code or Codex CLI with
       <code>ENGINE=opencode</code> / <code>ENGINE=kimi</code> / <code>ENGINE=codex</code>), git with
-      access to the repository's remote, and <code>gh</code> (or <code>glab</code> for GitLab).</p>
+      access to the repository's remote, and <code>gh</code> (or <code>glab</code> for GitLab). The
+      Codex engine runs chat mode only for now: the gated modes, epics and the secret guard that
+      Claude Code, OpenCode and Kimi carry are not wired for it yet.</p>
     <ul class="links">
       <li><a href="https://github.com/gpslab/workspace-assistant/blob/master/INSTALL.md">Installation and configuration</a></li>
       <li><a href="https://github.com/gpslab/workspace-assistant/blob/master/README.md">README: how it works, commands</a></li>

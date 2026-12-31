@@ -7,9 +7,9 @@ namespace GpsLab\WorkspaceAssistant\FileSystem;
 /**
  * Removal of a file or a directory tree.
  *
- * A symlink is removed as a link, never followed: a run home holds symlinks into the user's Kimi
- * home (`credentials/`, `sessions/`, `oauth/`), and removing its target tree would delete the
- * login and the sessions of every topic.
+ * A symlink is removed as a link, never followed: a run home holds symlinks into the user's login
+ * home (Kimi's `credentials/`, `sessions/`, `oauth/`, Codex's `sessions/`), and removing their
+ * target tree would delete the login and the sessions of every topic.
  */
 final class Removal
 {

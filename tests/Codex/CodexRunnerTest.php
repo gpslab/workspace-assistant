@@ -173,6 +173,65 @@ final class CodexRunnerTest extends TestCase
         self::assertSame('codex: the model is not configured', $result->text);
     }
 
+    /** A resume of a thread whose rollout is gone is classified `session_not_found`. */
+    public function testAMissingRolloutOnResumeIsClassifiedAsSessionNotFound(): void
+    {
+        $bin = $this->fake('no-rollout.jsonl', exitCode: 1);
+        $runner = $this->runner($bin);
+
+        $runner->start('continue', 'thread-1');
+        $this->waitDone($runner);
+
+        $result = $runner->result();
+        self::assertTrue($result->isError);
+        self::assertSame('session_not_found', $result->errorClass);
+        self::assertSame('No rollout found for thread id thread-1', $result->text);
+    }
+
+    /** The run home symlinks the login home's sessions dir, so a resume can reach the rollout. */
+    public function testSessionsAreLinkedIntoTheLoginHomeSoAResumeCanFindThem(): void
+    {
+        $loginHome = $this->root.'/login-home';
+        mkdir($loginHome, 0775, true);
+        $seen = $this->root.'/seen';
+        $bin = $this->root.'/codex';
+        file_put_contents($bin, $this->sessionFake($seen));
+        chmod($bin, 0o755);
+
+        // Run 1 writes a rollout under CODEX_HOME/sessions (the symlink) and ends with a session.
+        $first = $this->runner($bin, codexHome: $loginHome);
+        $first->start('hello', null);
+        $this->waitDone($first);
+        // The rollout landed in the login home, not in the per-run home that is removed after the run.
+        self::assertFileExists($loginHome.'/sessions/rollout-run1.jsonl');
+
+        // Run 2 resumes the first run's thread: its per-run home symlinks the same login-home
+        // sessions dir, so the rollout written by run 1 is still visible.
+        $second = $this->runner($bin, codexHome: $loginHome);
+        $second->start('continue', 'thread-1');
+        $this->waitDone($second);
+        self::assertSame('visible', (string) file_get_contents($seen));
+    }
+
+    /** The fake `codex` of {@see testSessionsAreLinkedIntoTheLoginHomeSoAResumeCanFindThem}. */
+    private function sessionFake(string $seen): string
+    {
+        return '#!'.PHP_BINARY."\n<?php\n"
+            .'$home = getenv("CODEX_HOME");'."\n"
+            .'$rollout = $home."/sessions/rollout-run1.jsonl";'."\n"
+            .'if (in_array("resume", $argv, true)) {'."\n"
+            .'    file_put_contents('.var_export($seen, true).', is_file($rollout) ? "visible" : "missing");'."\n"
+            .'    echo json_encode(["type" => "item.completed", "item" => ["type" => "agent_message", "phase" => "final_answer", "text" => "resumed"]])."\n";'."\n"
+            .'} else {'."\n"
+            .'    $sessions = $home."/sessions";'."\n"
+            .'    if (!is_dir($sessions)) { mkdir($sessions, 0700, true); }'."\n"
+            .'    file_put_contents($rollout, "rollout");'."\n"
+            .'    echo json_encode(["type" => "thread.started", "thread_id" => "thread-1"])."\n";'."\n"
+            .'    echo json_encode(["type" => "item.completed", "item" => ["type" => "agent_message", "phase" => "final_answer", "text" => "started"]])."\n";'."\n"
+            .'}'."\n"
+            .'exit(0);'."\n";
+    }
+
     public function testThePerRunHomeIsUnderStateDirAndLinksAuthJson(): void
     {
         $loginHome = $this->root.'/login-home';
@@ -327,6 +386,10 @@ final class CodexRunnerTest extends TestCase
             ],
             'thread-only.jsonl' => [
                 '{"type":"thread.started","thread_id":"codex-thread-4"}',
+            ],
+            'no-rollout.jsonl' => [
+                '{"type":"thread.started","thread_id":"codex-thread-5"}',
+                '{"type":"turn.failed","error":{"message":"No rollout found for thread id thread-1"}}',
             ],
             default => throw new \RuntimeException("Unknown fixture {$name}."),
         };
