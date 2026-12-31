@@ -20,7 +20,7 @@ epics are in [../EPICS.md](../EPICS.md).
 | Time zone      | `bootstrap.php` sets UTC; `TIMEZONE` (default UTC) is applied by `bin/bot.php` and, for the review Stop hook, by `Timezone::applyFromEnvFile` |
 | Style          | `@Symfony` without yoda; `declare(strict_types=1)` required                  |
 | Static analysis| phpstan level 8 on `src`, `bin`, `tests`                                     |
-| Tests          | phpunit; real git for `GitManager`, fake `claude` scripts for the flow tests |
+| Tests          | phpunit; real git for `GitManager`, fake engine CLI scripts for the flow tests |
 
 Components are wired top-down: `Bot` knows everyone, the lower classes are standalone, the dependency
 graph is acyclic. `bin/bot.php` builds the base services (`Database`, `TelegramClient`, `GitManager`,
@@ -310,6 +310,58 @@ startup log line, since neither applies here.
 
 ---
 
+## `CodexRunner` — asynchronous codex
+
+The fourth engine (`ENGINE=codex`): the same `AgentRunner` contract again, so `JobRunner` and
+`QueueScheduler` stay engine-neutral. `RunnerFactory` builds it from `CODEX_BIN` / `CODEX_MODEL` /
+`CODEX_HOME` / `CODEX_EXTRA_ARGS`; the `$model` of a job is a Claude Code alias and is deliberately
+dropped, as on OpenCode and Kimi. `Config::engineFingerprint()` is `codex:<CODEX_MODEL>` or
+`codex:default`, so a change of the model (or of the engine) resets the session with the usual notice;
+a set `CLAUDE_MODELS` or `MODEL_EPIC_*` is named in one startup log line, since neither applies here.
+
+- argv: `[CODEX_BIN, exec, (resume <id>), --json, --skip-git-repo-check,
+  --dangerously-bypass-approvals-and-sandbox, --dangerously-bypass-hook-trust, (-m <model>),
+  ...CODEX_EXTRA_ARGS, --, <prompt>]`. The prompt is the last argument, after the end-of-options marker,
+  so a message starting with `-` is never parsed as a flag. The two `--dangerously-*` flags suppress the
+  approval prompt and let the untrusted hooks of a fresh per-run home run headless, so the guard and the
+  gate actually run.
+- Run home: `<STATE_DIR>/codex-<runId>/home/` (0700) passed as `CODEX_HOME`, holding `config.toml` (the
+  `model_instructions_file` pointer, plus `[agents] max_concurrent_threads_per_session = 1` on a gated
+  run), `instructions.md` (the assembled system prompt), `hooks.json` (the native Codex hooks) and
+  `agents/*.toml` (the built-in agents plus the agents the instance defines itself; Codex loads no agent
+  directory of its own). `auth.json` and `sessions/` are **symlinks** into the login home (`CODEX_HOME`,
+  default `~/.codex`), never copied: the credential stays valid and the thread rollouts stay reachable for
+  a resume. The home is always under `STATE_DIR`, never a temp directory — Codex refuses to create its
+  helper binaries when `CODEX_HOME` resolves under the system temp dir — so `start()` throws without a
+  `STATE_DIR`. `Bot::run()` sweeps the homes of dead PIDs (`CodexRunner::purgeRunHomes()`).
+- stdout is JSONL; `CodexJsonlParser` turns it into progress lines, the session id
+  (`thread.started.thread_id`), the final text (the `agent_message` item in the `final_answer` phase),
+  the tool calls (`command_execution` is a shell call; `mcp_tool_call` / `file_change` / `web_search` /
+  `spawn_agent` carry a tool name and no command) and the `RunAnswer` (usage from `turn.completed.usage`:
+  `input_tokens`, `cached_input_tokens`, `output_tokens`; Codex reports no cache-creation figure).
+  `actualModel()` is always `null`: Codex reports no model in its event stream. A failed run leaves the
+  same masked evidence in `<STATE_DIR>/failed-runs/` through `FailedRunEvidence`.
+- Gates and the guard go through the native hooks of `hooks.json`: a `PreToolUse` `Bash` hook runs the
+  secret guard on every run, and a gated run adds the PM gate and the `SubagentStart` / `SubagentStop`
+  recorders, all fail-closed (`onFailure: block`). The gate kind comes from the run environment
+  (`PmGateHook::KIND_ENV` / `RUN_ENV`, set by `JobRunner` for a gated run), and a gated run also pins
+  `max_concurrent_threads_per_session = 1`: the PM contract is strictly sequential, but Codex runs
+  sub-agents in parallel by default, so the pin lets the gate verify the serial start/stop sequence. The
+  gate counts stages from two sources — the session rollout (`transcript_path` of the `PreToolUse` input)
+  and the per-run side file the Subagent hooks write — joined by the sub-agent thread id
+  (`CodexHistoryReader`).
+- Review status: Codex has no Stop hook, so `JobRunner::repeatReviewRun()` takes the decision after the
+  run, exactly as on OpenCode and Kimi.
+- The stall timer is suspended after the first `spawn_agent` of a run: Codex runs sub-agents in the
+  background and stdout stays silent while they work, so silence stops meaning "hung".
+- A failure is classified by `CodexLimit` (plan/quota wording before the shared rate-limit wording) and
+  `CodexErrorClass`: a `codex exec resume` of a thread whose rollout is gone (`no rollout found for
+  thread`) is `SessionNotFound`, which drops the stored id and starts a new session — the same
+  `session_not_found` class Kimi uses.
+- The memory of the instance is injected here, because this engine reads no user scope (see [Memory](#memory)).
+
+---
+
 ## Memory
 
 `MEMORY_3LAYER_BIN` — the absolute path of the `memory-3layer` client — is opt-in and off by default
@@ -318,13 +370,15 @@ startup log line, since neither applies here.
 key changes nothing at all. Two pieces, both best-effort: a client that is missing, fails or hangs leaves
 one line in the log and never delays or fails a run.
 
-- **Injection** — `Memory\MemoryContext`, built by `RunnerFactory::memory()` and passed to `OpencodeRunner`
-  and `KimiRunner` (the two engines that read no user scope; `Config::readsNoUserScope()` is what both the
-  factory and `memoryBin()` answer to). `memory-3layer context` prints the PATHS of L0, the project's
+- **Injection** — `Memory\MemoryContext`, built by `RunnerFactory::memory()` and passed to
+  `OpencodeRunner`, `KimiRunner` and `CodexRunner` (the three engines that read no user scope;
+  `Config::readsNoUserScope()` is what both the factory and `memoryBin()` answer to). `memory-3layer
+  context` prints the PATHS of L0, the project's
   SESSION.md and project.md; the bot reads those files itself and appends their CONTENT, rendered from
   `prompts/memory_context.md.dist`, right after the mode prompt and before `CLAUDE_APPEND_SYSTEM_PROMPT`, so
   an agent needs no read access outside the managed repository. OpenCode gets it through the runner's
-  `system-prompt.md` (re-read on every run); Kimi through the `agent.md` of its run home, a snapshot taken
+  `system-prompt.md` and Codex through the run home's `instructions.md` (both re-read on every run); Kimi
+  through the `agent.md` of its run home, a snapshot taken
   only when a NEW session is created — a resumed session keeps the agent file it was created with, and a
   fresh snapshot arrives after a `/new`, a compaction reseed or an engine fingerprint change. Each call is bounded by
   `MemoryContext::DEFAULT_TIMEOUT_SEC` (the client is SIGKILLed on expiry) and each file is capped at
@@ -446,7 +500,7 @@ Authoritative list with comments: `.env.dist`. Main variables:
 | `CODER_INTAKE_*`        | trusted human approval login and bounded read-only intake schedule, tick/work budgets and request timeout ([coder.md](coder.md)) | off with empty routing |
 | `CODER_GITHUB_*`, `CODER_REVIEWER_GITHUB_*` | separately named coder/reviewer logins, tokens and isolated CLI config; coder scopes must exclude `workflow` ([coder.md](coder.md)) | explicit controller composition only |
 | `CODER_BASE_BRANCH`, `CODER_PROTECTED_PATHS`, `CODER_PUBLICATION_TIMEOUT` | draft PR base (and the base branch the controller pre-fetches over HTTPS so the worker can verify a fix run that merged the base), additional protected diff globs and GitHub request timeout | `master`, empty, `30` |
-| `ENGINE`                | agent engine that runs the jobs: `claude`, `opencode` or `kimi` (any other value fails startup); on `opencode` the factory builds an `OpencodeRunner`, on `kimi` a `KimiRunner`, and on both `/model` is read-only | `claude` |
+| `ENGINE`                | agent engine that runs the jobs: `claude`, `opencode`, `kimi` or `codex` (any other value fails startup); on `opencode` the factory builds an `OpencodeRunner`, on `kimi` a `KimiRunner`, on `codex` a `CodexRunner`, and on all three `/model` is read-only | `claude` |
 | `CLAUDE_BIN`            | path to the claude binary                                      | `claude`                         |
 | `OPENCODE_BIN`          | path to the opencode binary (`ENGINE=opencode`; the installer checks this one instead of `CLAUDE_BIN`) | `opencode` |
 | `OPENCODE_MODEL`        | model of every run, `provider/model`; empty = the OpenCode default; changing it starts a new session | empty      |
@@ -455,14 +509,18 @@ Authoritative list with comments: `.env.dist`. Main variables:
 | `KIMI_HOME`             | home of the logged-in Kimi CLI; its `credentials/`, `sessions/` and `oauth/` are linked into every run home, never copied; empty = the engine's default home | empty |
 | `KIMI_MODEL`            | model alias of every run, as the Kimi `config.toml` defines it; empty = the `default_model` of that file; changing it starts a new session | empty |
 | `KIMI_EXTRA_ARGS`       | extra kimi arguments, comma-separated, after the bot's own flags | empty                        |
-| `MEMORY_3LAYER_BIN`     | absolute path of the `memory-3layer` client; off unless set, handed to `ENGINE=opencode` and `ENGINE=kimi` only, and ignored on `ENGINE=claude` (that engine reads the user scope) — see [Memory](#memory) | empty |
+| `CODEX_BIN`             | path to the codex binary (`ENGINE=codex`; the installer checks this one instead of `CLAUDE_BIN`) | `codex` |
+| `CODEX_HOME`            | login home of the Codex CLI (the directory holding `auth.json`); its `auth.json` and `sessions/` are linked into every run home, never copied; empty = the engine's default home (`~/.codex`) | empty |
+| `CODEX_MODEL`           | model of every run, passed as `-m`; empty = the default model of the engine; changing it starts a new session | empty |
+| `CODEX_EXTRA_ARGS`      | extra codex arguments, comma-separated, after the bot's own flags | empty                        |
+| `MEMORY_3LAYER_BIN`     | absolute path of the `memory-3layer` client; off unless set, handed to `ENGINE=opencode`, `ENGINE=kimi` and `ENGINE=codex` only, and ignored on `ENGINE=claude` (that engine reads the user scope) — see [Memory](#memory) | empty |
 | `MEMORY_3LAYER_CONTEXT_MAX_BYTES` | ceiling of the injected part of one memory file, newest bytes first; 0 = no injection | `32768` |
 | `CLAUDE_TIMEOUT`        | overall call timeout, seconds (`0` = off)                      | `0`                              |
 | `CLAUDE_STALL_TIMEOUT`  | no output for N seconds → hung, kill (`0` = off)               | `900`                            |
 | `CLAUDE_EXTRA_ARGS`     | extra claude arguments, comma-separated                        | `--dangerously-skip-permissions` |
 | `CLAUDE_APPEND_SYSTEM_PROMPT` | text appended to the system prompt (not split on commas) | empty                            |
 | `PROMPTS_DIR`           | persona files, relative to `REPO_PATH`                         | empty (texts from `prompts/`)    |
-| `STATE_DIR`             | SQLite, outbox, inbox, epic signals, log, claude `runs/` and `agents/`, failed-run `failed-runs/`, the per-run `opencode-<runId>/` config directories, the memory `memory-3layer.lock` / `.log` | `./state` |
+| `STATE_DIR`             | SQLite, outbox, inbox, epic signals, log, claude `runs/` and `agents/`, failed-run `failed-runs/`, the per-run `opencode-<runId>/` config directories and `codex-<runId>/` homes, the memory `memory-3layer.lock` / `.log` | `./state` |
 | `FAILED_RUN_EVIDENCE_DAYS` | days the masked evidence of a failed run is kept (0 = no age limit; at most the newest 20 failed runs are kept) | `14` |
 | `POLL_TIMEOUT`          | idle long-poll timeout, seconds                                | `30`                             |
 | `GIT_TIMEOUT`           | network git timeout, seconds                                   | `120`                            |
@@ -637,4 +695,4 @@ rely on. `wire.jsonl` is private and undocumented: any of this can change with a
 The coder worker's local full check (see [coder.md](coder.md)) runs `composer cs:check`, `composer stan` and a
 diff-scoped `composer test -- --filter=…`; `cs:check` and `stan` are blocking gates there, while the diff-scoped
 test is advisory — the full CI run on the published PR is the authoritative test gate.
-The flow tests (`QueueFlowTest`, `Epic\FlowTest`) drive `Bot` with fake `claude`, `opencode` and `kimi` shell scripts.
+The flow tests (`QueueFlowTest`, `Epic\FlowTest`) drive `Bot` with fake `claude`, `opencode`, `kimi` and `codex` shell scripts.
