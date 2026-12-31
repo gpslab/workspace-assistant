@@ -45,7 +45,7 @@ final class CodexRunnerTest extends TestCase
         $this->waitDone($runner);
 
         self::assertSame(
-            ['exec', '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox', '-m', 'gpt-5-codex', '--foo', 'bar', '--', 'hello'],
+            ['exec', '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust', '-m', 'gpt-5-codex', '--foo', 'bar', '--', 'hello'],
             $this->recordedArgv(),
         );
     }
@@ -59,7 +59,7 @@ final class CodexRunnerTest extends TestCase
         $this->waitDone($runner);
 
         self::assertSame(
-            ['exec', 'resume', 'thread-1', '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox', '-m', 'gpt-5-codex', '--', 'hello again'],
+            ['exec', 'resume', 'thread-1', '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust', '-m', 'gpt-5-codex', '--', 'hello again'],
             $this->recordedArgv(),
         );
     }
@@ -110,6 +110,7 @@ final class CodexRunnerTest extends TestCase
         self::assertSame($bin, $this->recordedBin());
         self::assertContains('--json', $argv);
         self::assertContains('--dangerously-bypass-approvals-and-sandbox', $argv);
+        self::assertContains('--dangerously-bypass-hook-trust', $argv);
         $modelAt = array_search('-m', $argv, true);
         self::assertIsInt($modelAt);
         self::assertSame('gpt-5-codex', $argv[$modelAt + 1]);
