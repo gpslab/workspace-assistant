@@ -248,6 +248,8 @@ final class IntakeControllerTest extends TestCase
     private float $now = 100.0;
     /** @var list<string> temp git directories to remove in tearDown */
     private array $tmpDirs = [];
+    /** @var array<string, string|null> git-config env values saved by neutralizeGitConfigEnvironment() */
+    private array $savedGitConfigEnvironment = [];
 
     protected function setUp(): void
     {
@@ -258,6 +260,7 @@ final class IntakeControllerTest extends TestCase
 
     protected function tearDown(): void
     {
+        $this->restoreGitConfigEnvironment();
         $this->store->disconnect();
         exec('rm -rf '.escapeshellarg($this->dir));
         foreach ($this->tmpDirs as $tmpDir) {
@@ -265,8 +268,8 @@ final class IntakeControllerTest extends TestCase
         }
     }
 
-    /** @param array<string, string> $routing */
-    private function controller(array $routing, int $work = 4, int $budget = 2, int $timeout = 1, ?GithubClient $reactor = null, ?GitManager $git = null): IntakeController
+    /** @param array<string, string> $routing @param \Closure():bool|null $refreshAllowed */
+    private function controller(array $routing, int $work = 4, int $budget = 2, int $timeout = 1, ?GithubClient $reactor = null, ?GitManager $git = null, ?\Closure $refreshAllowed = null): IntakeController
     {
         return new IntakeController(
             new IntakeConfig(new Routing($routing), 'peter', 5, $budget, $work, $timeout),
@@ -275,6 +278,7 @@ final class IntakeControllerTest extends TestCase
             fn (): float => $this->now,
             $reactor,
             $git,
+            $refreshAllowed,
         );
     }
 
@@ -335,15 +339,29 @@ final class IntakeControllerTest extends TestCase
      * with an empty `GIT_CONFIG_VALUE_0` (an empty `credential.helper`). PHP's `proc_open` drops
      * empty-valued entries when it forwards `getenv()` to the child, so a real `GitManager` git call
      * fails with "missing config value GIT_CONFIG_VALUE_0". Unsetting the override lets the real git
-     * operations in this test run; it is a no-op in a clean CI environment.
+     * operations in this test run; the saved values are restored in tearDown() so no other test in the
+     * same process runs under a changed git environment. It is a no-op in a clean CI environment.
      */
     private function neutralizeGitConfigEnvironment(): void
     {
-        putenv('GIT_CONFIG_COUNT');
+        $names = ['GIT_CONFIG_COUNT'];
         for ($i = 0; $i < 8; ++$i) {
-            putenv('GIT_CONFIG_KEY_'.$i);
-            putenv('GIT_CONFIG_VALUE_'.$i);
+            $names[] = 'GIT_CONFIG_KEY_'.$i;
+            $names[] = 'GIT_CONFIG_VALUE_'.$i;
         }
+        foreach ($names as $name) {
+            $value = getenv($name);
+            $this->savedGitConfigEnvironment[$name] = $value === false ? null : $value;
+            putenv($name);
+        }
+    }
+
+    private function restoreGitConfigEnvironment(): void
+    {
+        foreach ($this->savedGitConfigEnvironment as $name => $value) {
+            putenv($value === null ? $name : $name.'='.$value);
+        }
+        $this->savedGitConfigEnvironment = [];
     }
 
     /** @return array<string, mixed> */
@@ -878,10 +896,68 @@ final class IntakeControllerTest extends TestCase
         $this->api->issues['acme/one'] = [self::issue(1)];
         $this->api->events['acme/one#1'] = [self::approval(9001)];
 
-        self::assertSame(1, $this->controller(['acme/one' => 'coder'], git: $git)->poll());
+        self::assertSame(1, $this->controller(['acme/one' => 'coder'], git: $git, refreshAllowed: fn (): bool => true)->poll());
 
         // pullRebase refreshed the checkout before the job was enqueued: HEAD is the later merge.
         self::assertSame($mergedHead, $git->headHash());
+        self::assertCount(1, $this->store->jobs());
+    }
+
+    public function testAdmitSkipsRefreshWhenTheCheckoutMayNotBeRewritten(): void
+    {
+        $this->neutralizeGitConfigEnvironment();
+        [$work, $remote] = $this->seedStaleClone();
+        $git = new GitManager($work, 30);
+        $staleHead = $git->headHash();
+        $this->pushMergeToRemote($remote);
+
+        $this->api->issues['acme/one'] = [self::issue(1)];
+        $this->api->events['acme/one#1'] = [self::approval(9001)];
+
+        self::assertSame(1, $this->controller(['acme/one' => 'coder'], git: $git, refreshAllowed: fn (): bool => false)->poll());
+
+        // The refresh gate is closed (for example a chat run is active): HEAD stays put, but the job is still admitted.
+        self::assertSame($staleHead, $git->headHash());
+        self::assertCount(1, $this->store->jobs());
+    }
+
+    public function testFailedRefreshStillAdmitsTheJobAndLogsTheWarning(): void
+    {
+        $this->neutralizeGitConfigEnvironment();
+        [$work] = $this->seedStaleClone();
+        $git = new GitManager($work, 30);
+        // An unreachable remote makes pullRebase fail, exercising the best-effort path.
+        exec('git -C '.escapeshellarg($work).' remote set-url origin /nonexistent-'.uniqid('', true));
+
+        $this->api->issues['acme/one'] = [self::issue(1)];
+        $this->api->events['acme/one#1'] = [self::approval(9001)];
+
+        $log = $this->capturedLog(fn (): int => $this->controller(['acme/one' => 'coder'], git: $git, refreshAllowed: fn (): bool => true)->poll());
+
+        self::assertCount(1, $this->store->jobs(), 'A failed refresh must not block admission.');
+        self::assertStringContainsString('coder intake refresh failed for acme/one#1', $log);
+    }
+
+    public function testRepeatedPollOfAnAdmittedIssueDoesNotRefreshTheCheckout(): void
+    {
+        $this->neutralizeGitConfigEnvironment();
+        [$work, $remote] = $this->seedStaleClone();
+        $git = new GitManager($work, 30);
+        $mergedHead = $this->pushMergeToRemote($remote);
+
+        $this->api->issues['acme/one'] = [self::issue(1)];
+        $this->api->events['acme/one#1'] = [self::approval(9001)];
+        $controller = $this->controller(['acme/one' => 'coder'], git: $git, refreshAllowed: fn (): bool => true);
+
+        self::assertSame(1, $controller->poll());
+        self::assertSame($mergedHead, $git->headHash());
+
+        // A second merge lands; a re-scan of the already-admitted issue must not pull again.
+        $this->pushMergeToRemote($remote);
+        $this->now += 5;
+        self::assertSame(1, $controller->poll());
+
+        self::assertSame($mergedHead, $git->headHash(), 'The refresh must not run for an already-admitted issue.');
         self::assertCount(1, $this->store->jobs());
     }
 

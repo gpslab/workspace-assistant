@@ -49,6 +49,7 @@ try {
             new GhClient($config->forgeOwners, timeout: $config->coderIntake->requestTimeoutSeconds),
             reactor: $reactor,
             git: $git,
+            refreshAllowed: fn (): bool => $config->autoCommit && $db->queueRunning() === [] && $db->queueHead() === null,
         );
     }
     $coderController = $config->forge === Config::FORGE_GITHUB

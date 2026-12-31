@@ -2197,6 +2197,32 @@ final class Store
     }
 
     /**
+     * Whether a fresh intake admission would create a job for this (repository, issue, event) triple:
+     * there is no active job for the issue and the event key has not been processed yet. This mirrors
+     * the two admission gates inside {@see enqueueIntake()} / {@see retryIntake()} so the intake
+     * controller can refresh the shared checkout only when admission will actually happen.
+     */
+    public function intakeWouldAdmit(string $repository, int $issueNumber, string $eventKey): bool
+    {
+        $active = $this->connection()->prepare(
+            <<<'SQL'
+            SELECT 1 FROM coder_jobs
+             WHERE repository = :repository AND issue_number = :issue
+               AND state IN ('queued', 'starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action')
+             LIMIT 1
+            SQL
+        );
+        $active->execute(['repository' => $repository, 'issue' => $issueNumber]);
+        if ($active->fetchColumn() !== false) {
+            return false;
+        }
+        $processed = $this->connection()->prepare('SELECT 1 FROM coder_processed_events WHERE repository = :repository AND event_key = :key LIMIT 1');
+        $processed->execute(['repository' => $repository, 'key' => $eventKey]);
+
+        return $processed->fetchColumn() === false;
+    }
+
+    /**
      * An explicit trusted-author retry is a fresh intake identity and job. The old terminal job and all
      * of its processed publication keys remain immutable.
      *
