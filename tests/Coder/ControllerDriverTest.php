@@ -174,6 +174,52 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertSame([], $this->transport->writes('remove_label'));
     }
 
+    public function testEpicFixRunPushesTheNewHeadToTheBoundPullRequest(): void
+    {
+        $request = $this->job(source: Store::SOURCE_EPIC);
+        $driver = $this->driver();
+        $driver->poll(); // publish -> awaiting_action with a bound pull request
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertIsInt($job['pull_request_number'], 'The epic draft PR is published and associated before the fix run.');
+        $number = $job['pull_request_number'];
+        $head = (string) $job['current_head'];
+
+        // The orchestrator requests the epic fix run, the worker commits a second change and returns
+        // the job to awaiting_action with a fresh publication request for the new head.
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['epic_review'] = ['verdict' => 'request_changes', 'head' => $head, 'at' => $this->now];
+        self::assertTrue($this->store->requestEpicFixRun(
+            $request->jobId, $head, ['kind' => 'epic', 'head' => $head, 'epic' => 'epic'], $diagnostics, null, $this->now,
+        ));
+        $lease = $this->store->assignFixRun($request->workerId, 300, $this->now);
+        self::assertNotNull($lease);
+        $file = $request->worktree.'/src/second.txt';
+        if (!is_dir(dirname($file))) {
+            mkdir(dirname($file), 0700, true);
+        }
+        file_put_contents($file, "second change\n");
+        $this->git($request->worktree, ['add', '-A']);
+        $this->git($request->worktree, ['commit', '-q', '-m', 'Second change']);
+        $newHead = $this->git($request->worktree, ['rev-parse', 'HEAD']);
+        $diagnostics = $this->store->job($request->jobId)['diagnostics'] ?? [];
+        $diagnostics['local_commit'] = ['head' => $newHead, 'committed' => true];
+        $diagnostics['local_result'] = ['kind' => 'publication_request', 'lease_generation' => $lease['lease_generation']];
+        self::assertTrue($this->store->updateContext(
+            $request->jobId, $request->workerId, $lease['lease_token'], currentHead: $newHead, diagnostics: $diagnostics, now: $this->now, branch: $request->branch,
+        ));
+        self::assertTrue($this->store->transition($request->jobId, Store::AWAITING_ACTION, $request->workerId, $lease['lease_token'], $this->now));
+
+        // The next controller pass pushes the new head to the already-bound draft pull request.
+        $this->now = 120;
+        $driver->poll();
+
+        self::assertSame($newHead, $this->transport->branches['acme/repo:'.$request->branch] ?? null, 'The follow-up head is pushed to the deterministic branch.');
+        $pr = $this->transport->pullRequests['acme/repo#'.$number] ?? null;
+        self::assertNotNull($pr);
+        self::assertSame($newHead, $pr['head']['sha'] ?? null, 'The bound pull request now points at the new head.');
+    }
+
     public function testPublishesEngineSummaryInTheBody(): void
     {
         $request = $this->job(extraDiagnostics: ['answer' => "Refactored the controller pass.\n"]);

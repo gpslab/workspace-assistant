@@ -673,10 +673,15 @@ final class ControllerDriver
     }
 
     /**
-     * Epic-owned jobs awaiting their draft pull request, least-recently-renewed first. The standalone
+     * Epic-owned jobs awaiting their pull request, least-recently-renewed first. The standalone
      * controller publishes only the push + draft PR for these (no labels, comment or transition), then
      * leaves the job in `awaiting_action` for the orchestrator to terminate. `controllerJobs()` excludes
      * them, so the standalone CI/review/terminal lifecycle never touches an epic job.
+     *
+     * A follow-up epic fix run re-records a `publication_request` for a new head that must be pushed to
+     * the already-bound draft pull request, so the candidate check is {@see self::isPublishCandidate()}
+     * (a fresh run has no PR yet; a fix run has a PR and a not-yet-published head) rather than the
+     * stricter `pull_request_number === null` the first publish needed.
      *
      * @return list<array<string, mixed>>
      */
@@ -685,8 +690,7 @@ final class ControllerDriver
         $jobs = [];
         foreach ($this->store->jobs(Store::AWAITING_ACTION) as $job) {
             if ($job['controller_worker_id'] !== null && ($job['source'] ?? Store::SOURCE_STANDALONE) === Store::SOURCE_EPIC
-                && $job['pull_request_number'] === null
-                && ($job['diagnostics']['local_result']['kind'] ?? null) === 'publication_request') {
+                && $this->isPublishCandidate($job)) {
                 $jobs[] = $job;
             }
         }
