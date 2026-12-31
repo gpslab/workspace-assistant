@@ -25,13 +25,14 @@ The list of changes between versions is on the
 ### Installer (`bin/install.php`)
 
 `bin/install.php` writes `.env`, checks the environment and the network and prints a systemd unit and a cron
-line. It installs no packages, does not log in to the agent CLI (`claude`, `opencode` or `kimi`) or `gh`, does not
+line. It installs no packages, does not log in to the agent CLI (`claude`, `opencode`, `kimi` or `codex`) or `gh`, does not
 touch `/etc` or `systemctl` and does not start the bot. The output is in English.
 
 - **Modes.** With `--non-interactive`, or when stdin is not a terminal, nothing is asked: values come from the
   options and the existing `.env`. Otherwise the installer is interactive: it asks for every key (except
-  `STATE_DIR`, and except the `OPENCODE_*` keys unless `ENGINE=opencode` and the `KIMI_*` keys unless
-  `ENGINE=kimi`) with the current value as the default (an empty answer keeps it) and repeats a question on
+  `STATE_DIR`, and except the `OPENCODE_*` keys unless `ENGINE=opencode`, the `KIMI_*` keys unless
+  `ENGINE=kimi` and the `CODEX_*` keys unless `ENGINE=codex`) with the current value as the default
+  (an empty answer keeps it) and repeats a question on
   an invalid answer. `CLAUDE_EXTRA_ARGS` is a
   separate question preceded by the security warning. The bot token is typed without echo; the terminal echo
   is restored even on Ctrl+C.
@@ -42,7 +43,7 @@ touch `/etc` or `systemctl` and does not start the bot. The output is in English
 | `--bot-token-file=PATH`     | read `BOT_TOKEN` from a file (a trailing line break is trimmed)    |
 | `--allowed-user-ids`        | `ALLOWED_USER_IDS` (required; digits separated by commas)          |
 | `--repo-path`               | `REPO_PATH` (required)                                             |
-| `--forge`, `--forge-host`, `--forge-owners`, `--forge-repo` (`--github-owners` and `--github-repo` are accepted as aliases), `--engine`, `--claude-bin`, `--opencode-bin`, `--opencode-model`, `--opencode-extra-args`, `--kimi-bin`, `--kimi-home`, `--kimi-model`, `--kimi-extra-args`, `--bot-locale`, `--timezone`, `--coder-logins` (`--openronin-logins` is accepted as an alias), `--claude-extra-args` | the key of the same name (optional) |
+| `--forge`, `--forge-host`, `--forge-owners`, `--forge-repo` (`--github-owners` and `--github-repo` are accepted as aliases), `--engine`, `--claude-bin`, `--opencode-bin`, `--opencode-model`, `--opencode-extra-args`, `--kimi-bin`, `--kimi-home`, `--kimi-model`, `--kimi-extra-args`, `--codex-bin`, `--codex-home`, `--codex-model`, `--codex-extra-args`, `--bot-locale`, `--timezone`, `--coder-logins` (`--openronin-logins` is accepted as an alias), `--claude-extra-args` | the key of the same name (optional) |
 | `--non-interactive`         | never ask questions (implied when stdin is not a terminal)         |
 | `--skip-network-checks`     | report a failed `getMe` / `git ls-remote` as a warning, not an error |
 | `--unit-file=PATH`          | also write the systemd unit to `PATH` (the directory must exist)   |
@@ -64,7 +65,8 @@ touch `/etc` or `systemctl` and does not start the bot. The output is in English
   stderr and in the summary; see [Security](README.md#security). With `ENGINE=opencode` that warning does not
   apply (there is no `OPENCODE_EXTRA_ARGS` value that makes OpenCode stricter) and is replaced by the
   `--auto` warning described in [OpenCode](#opencode); with `ENGINE=kimi` the same happens with the
-  `auto` permission warning described in [Kimi](#kimi).
+  `auto` permission warning described in [Kimi](#kimi); with `ENGINE=codex` the same happens with the
+  `--dangerously-bypass-approvals-and-sandbox` warning described in [Codex](#codex).
 - The installer refuses to run as root unless `--allow-root` is given; files it creates then belong to root,
   so `chown` them to the bot's user if that is a different one.
 - `REPO_PATH` must be an absolute path to a git repository.
@@ -75,7 +77,7 @@ touch `/etc` or `systemctl` and does not start the bot. The output is in English
   |-------------------------------------------------------------------------|-------------------------------------------------|
   | PHP version from `composer.json`; extensions `curl`, `pdo_sqlite`, `pcntl`, `posix` | error                           |
   | `FORGE` is `github` or `gitlab`                                         | error                                           |
-  | `git`, the forge CLI (`gh`, or `glab` for `FORGE=gitlab`) and the agent binary (`CLAUDE_BIN`, `OPENCODE_BIN` with `ENGINE=opencode`, `KIMI_BIN` with `ENGINE=kimi`) run (`--version`) | error |
+  | `git`, the forge CLI (`gh`, or `glab` for `FORGE=gitlab`) and the agent binary (`CLAUDE_BIN`, `OPENCODE_BIN` with `ENGINE=opencode`, `KIMI_BIN` with `ENGINE=kimi`, `CODEX_BIN` with `ENGINE=codex`) run (`--version`) | error |
   | `BOT_LOCALE` is in the catalog; `TIMEZONE` is valid; `REPO_PATH` is a git repository | error                      |
   | Bot API `getMe` accepts the token                                       | error (warning with `--skip-network-checks`)    |
   | `git -C REPO_PATH ls-remote` works without prompts                      | error (warning with `--skip-network-checks`)    |
@@ -261,20 +263,80 @@ What differs from a Claude instance:
 - Memory: like OpenCode, a Kimi run reads no user scope, so `MEMORY_3LAYER_BIN` is what brings the memory of
   the instance into a new session ([Memory](#memory)).
 
+### Codex
+
+With `ENGINE=codex` the jobs run through the [Codex CLI](https://github.com/openai/codex) (`codex`)
+instead of Claude Code. Install the CLI on the host that runs the bot and authorize it with ChatGPT
+there, as the bot's user: the bot never logs in for you, and every run starts in a private home under
+`STATE_DIR`. The verified version is **0.180.0**: the bot parses the `codex exec --json` event stream,
+which is undocumented upstream, so a newer version works only once it has been verified against that
+format.
+
+```bash
+php bin/install.php ... --engine=codex --codex-model=gpt-5-codex
+```
+
+Log in once, as the bot's user, so `auth.json` is written where `CODEX_HOME` points:
+
+```bash
+codex login
+```
+
+What differs from a Claude instance:
+
+- The installer checks `CODEX_BIN` (`codex` by default) instead of `CLAUDE_BIN` and warns about the
+  automatic approval of a Codex run instead of about `--dangerously-skip-permissions`.
+- The model of every run is `CODEX_MODEL`, passed as `-m`; with it empty the model of the engine's own
+  configuration applies. `/model` is read-only, and `CLAUDE_MODELS`, `MODEL_EPIC_*` and a `--model` in
+  `CLAUDE_EXTRA_ARGS` do not apply; the keys that are set are named in one startup log line. Changing
+  `CODEX_MODEL` starts a new session, like changing `ENGINE`.
+- **Chat and `/compact` work.** The secret guard and the issue-creation gate are wired through Codex's
+  native hooks (the `hooks.json` of the per-run home); the review gate and the epics are not wired yet.
+- **Deployment prerequisite.** The Codex CLI must be installed and ChatGPT-authorized on the host that
+  runs the bot. Run `codex login` as the bot's user so `auth.json` is written to the login home
+  (`CODEX_HOME`, default `~/.codex`); the bot never logs in for you. `CODEX_HOME` must be an
+  **absolute** path when set: the per-run home links `auth.json` from it, and a relative symlink target
+  would dangle.
+- **Per-run home.** Every run gets its own home `STATE_DIR/codex-<runId>/home/` (mode 0700), passed as
+  `CODEX_HOME`, holding the rendered `config.toml` (the `model_instructions_file` pointer and, on a
+  gated run, `max_concurrent_threads_per_session = 1`), `instructions.md` (the assembled system
+  prompt), `hooks.json` (the native hooks) and `agents/*.toml`. The home lives under `STATE_DIR`,
+  never under `/tmp`: Codex refuses to create its helper binaries when `CODEX_HOME` resolves under the
+  system temp dir. `auth.json` and the `sessions/` directory of the login home are linked into it,
+  never copied, so the credential and the thread rollouts stay valid.
+- **Every run is approved automatically.** The bot passes `--dangerously-bypass-approvals-and-sandbox`
+  (and `--dangerously-bypass-hook-trust`, so the native hooks of a fresh per-run home run headless) on
+  every `codex exec`, so every action the configuration does not explicitly deny is approved and
+  whatever a Telegram message asks for runs with the rights of the bot's system user and its forge
+  token. `CODEX_EXTRA_ARGS` cannot make that stricter: run the bot as a dedicated unprivileged user
+  with a narrowly scoped forge token.
+- Built-in agents are rendered as `agents/<name>.toml` in the run home. Codex loads no agent directory
+  of its own, so the instance's own agents are rendered too (the same `.claude/agents/`,
+  `.agents/agents/` and `~/.claude/agents/` as on OpenCode). Codex has no per-tool allowlist, so an
+  agent's `tools:` maps to nothing and the renderer logs a warning for it.
+- Codex has no Stop hook, so the review decision is taken after the run (`repeatReviewRun`), exactly as
+  on OpenCode and Kimi.
+- `CLAUDE_TIMEOUT` and `CLAUDE_STALL_TIMEOUT` bound a Codex run as well. The stall timer stops counting
+  after the run has launched its first sub-agent: Codex runs sub-agents in the background and stdout
+  stays silent while they work.
+- Memory: like OpenCode and Kimi, a Codex run reads no user scope, so `MEMORY_3LAYER_BIN` is what
+  brings the memory of the instance into the run home's `instructions.md` ([Memory](#memory)).
+
 ### Memory
 
-An OpenCode or Kimi run reads no user scope, so it gets no memory of the instance the way a Claude Code run
-does from the hooks and the `~/.claude/CLAUDE.md` of the deployment. `MEMORY_3LAYER_BIN` closes that gap:
-with the **absolute** path of the `memory-3layer` client set (a non-interactive shell has no `~/.local/bin`
-on `PATH`, so a bare name does not resolve), the bot
+An OpenCode, Kimi or Codex run reads no user scope, so it gets no memory of the instance the way a
+Claude Code run does from the hooks and the `~/.claude/CLAUDE.md` of the deployment. `MEMORY_3LAYER_BIN`
+closes that gap: with the **absolute** path of the `memory-3layer` client set (a non-interactive shell
+has no `~/.local/bin` on `PATH`, so a bare name does not resolve), the bot
 
 - runs `memory-3layer context`, which prints the **paths** of the memory files — L0 (`IDENTITY.md`), the
   project's `SESSION.md` and `project.md`;
 - reads those files itself (they live outside the managed repository, in the data directory of
-  memory-3layer) and puts their **content**, never the paths, into the system prompt of an OpenCode run
-  and of a new Kimi session as the memory block ([PROMPTS.md](PROMPTS.md#memory)); a resumed Kimi session
-  keeps the snapshot it was created with. The run needs no permission to read anything outside the
-  repository. A file larger than `MEMORY_3LAYER_CONTEXT_MAX_BYTES` is injected from its newest end;
+  memory-3layer) and puts their **content**, never the paths, into the system prompt of an OpenCode run,
+  of a Codex run and of a new Kimi session as the memory block ([PROMPTS.md](PROMPTS.md#memory)); a
+  resumed Kimi session keeps the snapshot it was created with. The run needs no permission to read
+  anything outside the repository. A file larger than `MEMORY_3LAYER_CONTEXT_MAX_BYTES` is injected from
+  its newest end;
 - pulls the memory before a run — that is, the data is refreshed for the **next** run, never for the one
   already started — and pushes it when a run ends (finishes, is cancelled or is killed), both in the
   background. One sync at a time for the whole instance (`state/memory-3layer.lock`): a sync the bot wants
@@ -312,7 +374,7 @@ Claude; nothing filters the injected memory. The same holds for a Kimi run and t
 | `CODER_CONTROLLER_TICK_BUDGET` | `10` | Time budget of one controller pass, seconds |
 | `CODER_CONTROLLER_MAX_JOBS` | `2` | Maximum controller-owned jobs processed per pass (maximum `100`) |
 | `CODER_CONTROLLER_MAX_ATTEMPTS` | `3` | Publication attempts before a transient failure becomes terminal |
-| `ENGINE` | `claude` | Agent engine that runs the jobs: `claude`, `opencode` or `kimi`; anything else is a startup error. See [OpenCode](#opencode) and [Kimi](#kimi) |
+| `ENGINE` | `claude` | Agent engine that runs the jobs: `claude`, `opencode`, `kimi` or `codex`; anything else is a startup error. See [OpenCode](#opencode), [Kimi](#kimi) and [Codex](#codex) |
 | `CLAUDE_BIN` | `claude` | Path or name of the `claude` binary (`ENGINE=claude`) |
 | `OPENCODE_BIN` | `opencode` | Path or name of the `opencode` binary (`ENGINE=opencode`) |
 | `OPENCODE_MODEL` | empty | Model of every OpenCode run as `provider/model[#variant]`; empty = the model of your OpenCode configuration. Changing it starts a new session |
@@ -321,15 +383,19 @@ Claude; nothing filters the injected memory. The same holds for a Kimi run and t
 | `KIMI_HOME` | empty | Home of the logged-in Kimi CLI; empty = the default home. Every run links the credentials, sessions and OAuth state of this home into its own run home. Needs a restart |
 | `KIMI_MODEL` | empty | Model of every Kimi run, as the alias your Kimi `config.toml` defines; empty = the `default_model` of that file. Changing it starts a new session |
 | `KIMI_EXTRA_ARGS` | empty | Extra `kimi` arguments, comma-separated; they are added after the ones the bot passes itself |
-| `MEMORY_3LAYER_BIN` | empty | Absolute path of the `memory-3layer` client. Set = the bot injects the memory of the instance into the system prompt of an OpenCode run and of a new Kimi session (a resume keeps that snapshot) and syncs it in the background; with `ENGINE=claude` the setting changes nothing. Empty = off (default). See [Memory](#memory). Needs a restart |
+| `CODEX_BIN` | `codex` | Path or name of the `codex` binary (`ENGINE=codex`) |
+| `CODEX_HOME` | empty | Login home of the Codex CLI (the directory holding `auth.json`); empty = the default home (`~/.codex`). Every run links `auth.json` and `sessions/` from this home into its own run home, never copied. Must be an absolute path. Needs a restart |
+| `CODEX_MODEL` | empty | Model of every Codex run, passed as `-m`; empty = the default model of the engine. Changing it starts a new session |
+| `CODEX_EXTRA_ARGS` | empty | Extra `codex` arguments, comma-separated; they are added after the ones the bot passes itself |
+| `MEMORY_3LAYER_BIN` | empty | Absolute path of the `memory-3layer` client. Set = the bot injects the memory of the instance into the system prompt of an OpenCode run, of a Codex run and of a new Kimi session (a resume keeps that snapshot) and syncs it in the background; with `ENGINE=claude` the setting changes nothing. Empty = off (default). See [Memory](#memory). Needs a restart |
 | `MEMORY_3LAYER_CONTEXT_MAX_BYTES` | `32768` | Ceiling of the injected part of ONE memory file, bytes; above it only the newest part is injected. 0 = no injection. Needs a restart |
 | `CLAUDE_TIMEOUT` | `0` | Overall limit of one Claude call, seconds (0 = off) |
 | `CLAUDE_STALL_TIMEOUT` | `900` | Kill Claude after this many silent seconds (0 = off) |
 | `CLAUDE_EXTRA_ARGS` | `--dangerously-skip-permissions` | Extra `claude` arguments, comma-separated |
-| `CLAUDE_MODELS` | `fable,opus[1m],opus,sonnet,haiku` | Models selectable with `/model`, comma-separated; values are passed to `claude --model` as they are. A `--model` in `CLAUDE_EXTRA_ARGS` pins the model and `/model` becomes read-only. Not applied with `ENGINE=opencode` or `ENGINE=kimi` |
-| `MODEL_EPIC_TICK` | empty | Model of the Orchestrator `tick` epic run, passed to `claude --model`; empty = the model for all topics; must be in `CLAUDE_MODELS`. Not applied with `ENGINE=opencode`; on `ENGINE=kimi` the model of an epic run is `KIMI_MODEL` |
-| `MODEL_EPIC_FINAL` | empty | Model of the `final` (acceptance) epic run, passed to `claude --model`; empty = the model for all topics; must be in `CLAUDE_MODELS`. Not applied with `ENGINE=opencode`; on `ENGINE=kimi` the model of an epic run is `KIMI_MODEL` |
-| `MODEL_EPIC_REVIEW` | empty | Model of the `review` epic run, passed to `claude --model`; empty = the model for all topics; must be in `CLAUDE_MODELS`. Not applied with `ENGINE=opencode`; on `ENGINE=kimi` the model of an epic run is `KIMI_MODEL` |
+| `CLAUDE_MODELS` | `fable,opus[1m],opus,sonnet,haiku` | Models selectable with `/model`, comma-separated; values are passed to `claude --model` as they are. A `--model` in `CLAUDE_EXTRA_ARGS` pins the model and `/model` becomes read-only. Not applied with `ENGINE=opencode`, `ENGINE=kimi` or `ENGINE=codex` |
+| `MODEL_EPIC_TICK` | empty | Model of the Orchestrator `tick` epic run, passed to `claude --model`; empty = the model for all topics; must be in `CLAUDE_MODELS`. Not applied with `ENGINE=opencode` or `ENGINE=codex`; on `ENGINE=kimi` the model of an epic run is `KIMI_MODEL` |
+| `MODEL_EPIC_FINAL` | empty | Model of the `final` (acceptance) epic run, passed to `claude --model`; empty = the model for all topics; must be in `CLAUDE_MODELS`. Not applied with `ENGINE=opencode` or `ENGINE=codex`; on `ENGINE=kimi` the model of an epic run is `KIMI_MODEL` |
+| `MODEL_EPIC_REVIEW` | empty | Model of the `review` epic run, passed to `claude --model`; empty = the model for all topics; must be in `CLAUDE_MODELS`. Not applied with `ENGINE=opencode` or `ENGINE=codex`; on `ENGINE=kimi` the model of an epic run is `KIMI_MODEL` |
 | `ANTHROPIC_BASE_URL` | empty | Base URL of the Anthropic-compatible API; empty, `api.anthropic.com` and `*.anthropic.com` mean Anthropic, any other host switches on foreign-provider limit handling (see below) |
 | `ANTHROPIC_MODEL` | empty | Model recorded in the engine fingerprint of a stored session on a foreign provider, when the run has no pinned `--model`; empty = no model is appended to the fingerprint |
 | `ANTHROPIC_AUTH_TOKEN` | empty | Auth token for an external Anthropic-compatible provider; replaces the Claude Code subscription (see below) |
@@ -617,7 +683,8 @@ model for all topics (`/model <name> all`), and with all three empty only that m
 `CLAUDE_EXTRA_ARGS` overrides them all (one warning is logged at startup). These are Claude Code keys: with
 `ENGINE=opencode` the model of every run, epic runs included, is `OPENCODE_MODEL`, and a set key is named in
 one startup log line; on `ENGINE=kimi` the model of every run is `KIMI_MODEL`, so the keys are named in that
-line and do not apply ([Kimi](#kimi)). Built-in agents of the bot declare
+line and do not apply ([Kimi](#kimi)); on `ENGINE=codex` the model of every run is `CODEX_MODEL`, so the
+keys are named in that line and do not apply ([Codex](#codex)). Built-in agents of the bot declare
 `model: inherit`, so an epic key also moves every built-in agent that run calls, unless
 `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` is set. `opus` and `opus[1m]` are different context windows — pick the one
 your endpoint actually resolves.
