@@ -980,39 +980,60 @@ final class StoreTest extends TestCase
         $reloaded->disconnect();
     }
 
-    public function testTerminateEpicMovesAnActiveEpicJobToDoneOrCancelledAndSchedulesCleanup(): void
+    public function testTerminateEpicMarksAControllerOwnedJobDoneAndSchedulesCleanup(): void
     {
         $this->store->registerWorker(1);
-        $done = $this->store->enqueue('example/repo', 'coder/issue-7', 7, worktree: '/tmp/worktree-7', diagnostics: ['epic' => 'epic', 'task' => 'r#7'], source: Store::SOURCE_EPIC, now: 100);
+        $id = $this->store->enqueue('example/repo', 'coder/issue-7', 7, worktree: '/tmp/worktree-7', diagnostics: ['epic' => 'epic', 'task' => 'r#7'], source: Store::SOURCE_EPIC, now: 100);
         $lease = $this->store->assign(1, 300, 100);
         self::assertNotNull($lease);
-        self::assertSame($done, $lease['job_id']);
-        self::assertTrue($this->store->transition($done, Store::RUNNING, 1, $lease['lease_token'], 101));
+        self::assertSame($id, $lease['job_id']);
+        // The draft PR was published: the worker released its slot and the job is controller-owned.
+        self::assertTrue($this->store->updateContext($id, 1, $lease['lease_token'], currentHead: 'head', diagnostics: [
+            'epic' => 'epic', 'task' => 'r#7', 'local_result' => ['kind' => 'publication_request'],
+        ], now: 101));
+        self::assertTrue($this->store->transition($id, Store::AWAITING_ACTION, 1, $lease['lease_token'], 102));
 
-        self::assertSame($done, $this->store->terminateEpic('example/repo', 7, Store::DONE, 110));
+        self::assertSame($id, $this->store->terminateEpic('example/repo', 7, Store::DONE, 110));
 
-        $job = $this->job($done);
+        $job = $this->job($id);
         self::assertSame(Store::DONE, $job['state']);
         self::assertNull($job['worker_id']);
-        self::assertNull($job['lease_expires_at']);
-        self::assertNull($this->worker(1)['active_job_id'], 'The worker slot is released on an epic terminal transition.');
         self::assertSame(110, $job['completed_at']);
-        self::assertSame(110, $job['cleanup_scheduled_at'], 'An epic job with a worktree schedules cleanup.');
+        self::assertSame(110, $job['cleanup_scheduled_at'], 'A parked job with a worktree schedules cleanup.');
         self::assertSame('/tmp/worktree-7', $job['cleanup_path']);
 
         // A second terminate is a no-op: the job is already terminal.
         self::assertNull($this->store->terminateEpic('example/repo', 7, Store::DONE, 111));
+    }
 
-        $cancelled = $this->store->enqueue('example/repo', 'coder/issue-8', 8, worktree: '/tmp/worktree-8', source: Store::SOURCE_EPIC, now: 120);
-        $lease2 = $this->store->assign(1, 300, 120);
-        self::assertNotNull($lease2);
-        self::assertSame($cancelled, $this->store->terminateEpic('example/repo', 8, Store::CANCELLED, 130));
+    public function testTerminateEpicCancelsAQueuedJobWithoutCleanup(): void
+    {
+        $queued = $this->store->enqueue('example/repo', 'coder/issue-8', 8, source: Store::SOURCE_EPIC, now: 120);
+        self::assertSame($queued, $this->store->terminateEpic('example/repo', 8, Store::CANCELLED, 130));
 
-        $job2 = $this->job($cancelled);
-        self::assertSame(Store::CANCELLED, $job2['state']);
-        self::assertTrue($job2['cancellation_requested']);
-        self::assertSame(130, $job2['cancelled_at']);
-        self::assertSame(130, $job2['cleanup_scheduled_at']);
+        $job = $this->job($queued);
+        self::assertSame(Store::CANCELLED, $job['state']);
+        self::assertTrue($job['cancellation_requested']);
+        self::assertSame(130, $job['cancelled_at']);
+        self::assertNull($job['cleanup_scheduled_at'], 'A job that never prepared a worktree schedules no cleanup.');
+    }
+
+    public function testTerminateEpicRoutesALiveJobThroughCancel(): void
+    {
+        $this->store->registerWorker(1);
+        $id = $this->store->enqueue('example/repo', 'coder/issue-9', 9, worktree: '/tmp/worktree-9', source: Store::SOURCE_EPIC, now: 100);
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->transition($id, Store::RUNNING, 1, $lease['lease_token'], 101));
+
+        self::assertSame($id, $this->store->terminateEpic('example/repo', 9, Store::CANCELLED, 110));
+
+        $job = $this->job($id);
+        self::assertSame(Store::CANCELLED, $job['state']);
+        self::assertTrue($job['cancellation_requested']);
+        self::assertSame(1, $job['worker_id'], 'A live job keeps its worker_id so the worker reconciles the engine process.');
+        self::assertNull($job['cleanup_scheduled_at'], 'A live job schedules no cleanup: the worker does it after reconciling.');
+        self::assertSame(['reason' => 'epic stop', 'requested_at' => 110], $job['diagnostics']['cancellation']);
     }
 
     public function testTerminateEpicLeavesStandaloneJobsAndQueuedWorktreesAlone(): void
@@ -1036,7 +1057,7 @@ final class StoreTest extends TestCase
         $this->store->terminateEpic('example/repo', 7, Store::FAILED);
     }
 
-    public function testFailedEpicJobFindsOnlyFailedEpicJobs(): void
+    public function testUnprojectedEpicFailureAndProjectionAreOneShot(): void
     {
         $this->store->registerWorker(1);
         $id = $this->store->enqueue('example/repo', 'coder/issue-11', 11, diagnostics: ['epic' => 'epic', 'task' => 'r#11', 'failure' => ['reason' => 'engine exploded']], source: Store::SOURCE_EPIC, now: 100);
@@ -1044,18 +1065,35 @@ final class StoreTest extends TestCase
         self::assertNotNull($lease);
         self::assertTrue($this->store->fail($id, 1, $lease['lease_token'], 'engine exploded', null, 110));
 
-        $failed = $this->store->failedEpicJob('example/repo', 11);
+        $failed = $this->store->unprojectedEpicFailure('example/repo', 11);
         self::assertNotNull($failed);
         self::assertSame($id, $failed['id']);
         self::assertSame('engine exploded', $failed['diagnostics']['failure']['reason']);
         self::assertSame('engine exploded', $failed['last_error']);
 
-        // A standalone failed job on a different issue is not returned.
+        // Once projected, the failure is no longer returned and is never projected twice.
+        self::assertTrue($this->store->projectEpicFailure($id, 120));
+        self::assertNull($this->store->unprojectedEpicFailure('example/repo', 11));
+        self::assertFalse($this->store->projectEpicFailure($id, 121), 'Projection is exactly once.');
+    }
+
+    public function testUnprojectedEpicFailureSkipsStandaloneAndSupersededJobs(): void
+    {
+        $this->store->registerWorker(1);
+        // A standalone failed job is never matched.
         $standalone = $this->store->enqueue('example/repo', 'coder/issue-12', 12, source: Store::SOURCE_STANDALONE, now: 120);
-        $lease2 = $this->store->assign(1, 300, 120);
+        $lease = $this->store->assign(1, 300, 120);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->fail($standalone, 1, $lease['lease_token'], 'standalone failed', null, 130));
+        self::assertNull($this->store->unprojectedEpicFailure('example/repo', 12));
+
+        // A failed epic job that is no longer the latest (a newer epic job exists) is not projected.
+        $failed = $this->store->enqueue('example/repo', 'coder/issue-13', 13, source: Store::SOURCE_EPIC, now: 140);
+        $lease2 = $this->store->assign(1, 300, 140);
         self::assertNotNull($lease2);
-        self::assertTrue($this->store->fail($standalone, 1, $lease2['lease_token'], 'standalone failed', null, 130));
-        self::assertNull($this->store->failedEpicJob('example/repo', 12));
+        self::assertTrue($this->store->fail($failed, 1, $lease2['lease_token'], 'old failure', null, 150));
+        $this->store->enqueue('example/repo', 'coder/issue-13', 13, source: Store::SOURCE_EPIC, now: 160);
+        self::assertNull($this->store->unprojectedEpicFailure('example/repo', 13));
     }
 
     public function testProcessedKeysAreIdempotentAndRetriesAndDisputesAreExplicitRows(): void

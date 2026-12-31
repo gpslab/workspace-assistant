@@ -2089,30 +2089,28 @@ final class Store
         }
         $now ??= time();
 
-        $terminated = $this->transaction(function (\PDO $pdo) use ($repository, $issueNumber, $state, $now): ?array {
-            $select = $pdo->prepare(
-                <<<'SQL'
-                SELECT id, worktree, diagnostics FROM coder_jobs
-                 WHERE repository = :repository AND issue_number = :issue AND source = 'epic'
-                   AND state IN ('queued', 'starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action')
-                 ORDER BY id DESC
-                 LIMIT 1
-                SQL
-            );
-            $select->execute(['repository' => $repository, 'issue' => $issueNumber]);
-            $row = $select->fetch();
-            if ($row === false) {
-                return null;
-            }
-            $jobId = (int) $row['id'];
-            $worktree = $row['worktree'] === null ? null : (string) $row['worktree'];
-            $diagnostics = json_decode((string) $row['diagnostics'], true, 512, JSON_THROW_ON_ERROR);
-            $diagnostics = is_array($diagnostics) ? $diagnostics : [];
-            $diagnostics['terminal'] = [
-                'state' => $state,
-                'reason' => $state === self::DONE ? 'merged' : 'epic stopped',
-                'at' => $now,
-            ];
+        $job = $this->activeEpicJob($repository, $issueNumber);
+        if ($job === null) {
+            return null;
+        }
+        // A live `starting`/`running` job still has an engine process in its worktree. Directly
+        // releasing the worker slot and scheduling cleanup would free the worker for a new job while
+        // the engine still runs (it could commit or push), and the janitor could remove the worktree
+        // under it. Route those through cancel(), which keeps worker_id so the worker's lease check
+        // observes the cancelled state, reconciles (kills) the process and schedules cleanup itself.
+        if (in_array($job['state'], [self::STARTING, self::RUNNING], true)) {
+            return $this->cancel($job['id'], $now, 'epic stop') ? $job['id'] : null;
+        }
+
+        // No live lease (queued, reconciling, waiting_ci_review, awaiting_action): terminate directly.
+        $jobId = $job['id'];
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['terminal'] = [
+            'state' => $state,
+            'reason' => $state === self::DONE ? 'merged' : 'epic stopped',
+            'at' => $now,
+        ];
+        $updated = $this->transaction(function (\PDO $pdo) use ($jobId, $state, $diagnostics, $now): bool {
             $stmt = $pdo->prepare(
                 <<<'SQL'
                 UPDATE coder_jobs
@@ -2134,19 +2132,40 @@ final class Store
                 'job' => $jobId,
             ]);
             if ($stmt->rowCount() !== 1) {
-                return null;
+                return false;
             }
             $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE active_job_id = :job')
                 ->execute(['now' => $now, 'job' => $jobId]);
 
-            return ['id' => $jobId, 'worktree' => $worktree];
+            return true;
         });
-
-        if ($terminated !== null && $terminated['worktree'] !== null && $terminated['worktree'] !== '') {
-            $this->scheduleCleanup($terminated['id'], $terminated['worktree'], $now);
+        if (!$updated) {
+            return null;
+        }
+        if ($job['worktree'] !== null && $job['worktree'] !== '') {
+            $this->scheduleCleanup($jobId, $job['worktree'], $now);
         }
 
-        return $terminated['id'] ?? null;
+        return $jobId;
+    }
+
+    /**
+     * The latest active `source=epic` job of an issue, with diagnostics decoded, or null.
+     *
+     * @return array<string, mixed>|null
+     */
+    private function activeEpicJob(string $repository, int $issueNumber): ?array
+    {
+        $stmt = $this->connection()->prepare(
+            "SELECT * FROM coder_jobs
+              WHERE repository = :repository AND issue_number = :issue AND source = 'epic'
+                AND state IN ('queued', 'starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action')
+              ORDER BY id DESC LIMIT 1"
+        );
+        $stmt->execute(['repository' => $repository, 'issue' => $issueNumber]);
+        $row = $stmt->fetch();
+
+        return $row === false ? null : self::jobRow($row);
     }
 
     /** Schedule, rather than perform, safe worktree cleanup after the terminal state is durable. */
@@ -2343,22 +2362,56 @@ final class Store
     }
 
     /**
-     * The latest `failed` `source=epic` job of an issue, or null. The orchestrator reads it to block
-     * the epic with the job's diagnostic reason, so a real failure is distinguishable from stagnation.
+     * The failure the orchestrator has not projected yet: the latest `source=epic` job of an issue,
+     * when that job is `failed` and its failure has not been recorded as projected. A newer job (any
+     * state) or an already-projected failure returns null, so a resume or a superseded job never
+     * re-blocks the epic on the same failure.
      *
      * @return array<string, mixed>|null
      */
-    public function failedEpicJob(string $repository, int $issueNumber): ?array
+    public function unprojectedEpicFailure(string $repository, int $issueNumber): ?array
     {
         $stmt = $this->connection()->prepare(
             "SELECT * FROM coder_jobs
-              WHERE repository = :repository AND issue_number = :issue AND source = 'epic' AND state = 'failed'
+              WHERE repository = :repository AND issue_number = :issue AND source = 'epic'
               ORDER BY id DESC LIMIT 1"
         );
         $stmt->execute(['repository' => $repository, 'issue' => $issueNumber]);
         $row = $stmt->fetch();
+        if ($row === false) {
+            return null;
+        }
+        $job = self::jobRow($row);
+        if ($job['state'] !== self::FAILED || array_key_exists('epic_failure_projected', $job['diagnostics'])) {
+            return null;
+        }
 
-        return $row === false ? null : self::jobRow($row);
+        return $job;
+    }
+
+    /**
+     * Record that an epic job's failure has been projected by the orchestrator, so it is never
+     * projected again (a resume or a later poll must not re-block the epic on the same failure).
+     */
+    public function projectEpicFailure(int $jobId, ?int $now = null): bool
+    {
+        $now ??= time();
+        $job = $this->job($jobId);
+        if ($job === null || $job['state'] !== self::FAILED || array_key_exists('epic_failure_projected', $job['diagnostics'])) {
+            return false;
+        }
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['epic_failure_projected'] = $now;
+        $stmt = $this->connection()->prepare(
+            "UPDATE coder_jobs SET diagnostics = :diagnostics, updated_at = :now WHERE id = :job AND state = 'failed'"
+        );
+        $stmt->execute([
+            'diagnostics' => json_encode($diagnostics, JSON_THROW_ON_ERROR),
+            'now' => $now,
+            'job' => $jobId,
+        ]);
+
+        return $stmt->rowCount() === 1;
     }
 
     /**
