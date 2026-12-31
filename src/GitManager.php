@@ -372,11 +372,12 @@ final class GitManager
     /**
      * git pull --rebase. Returns true on success. On conflict/error
      * aborts the rebase and returns false. With `$autostash` the uncommitted changes are set aside
-     * for the pull and put back after it (a pull refuses to rebase over unstaged changes).
+     * for the pull and put back after it (a pull refuses to rebase over unstaged changes). `$timeout`
+     * overrides the network timeout for this one call (the caller can bound it by its own budget).
      */
-    public function pullRebase(string &$error, bool $autostash = false): bool
+    public function pullRebase(string &$error, bool $autostash = false, ?int $timeout = null): bool
     {
-        $res = $this->git(['pull', '--rebase', ...($autostash ? ['--autostash'] : [])], $this->netTimeout);
+        $res = $this->git(['pull', '--rebase', ...($autostash ? ['--autostash'] : [])], $timeout ?? $this->netTimeout);
         if ($res['exit'] === 0) {
             return true;
         }
