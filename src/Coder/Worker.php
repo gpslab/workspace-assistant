@@ -24,10 +24,9 @@ final class Worker
     private readonly \Closure $diagnosisRunnerFactory;
     /** @var \Closure():int */
     private readonly \Closure $clock;
-    private readonly Worktree $worktrees;
+    private readonly Checkout $checkoutResolver;
     private readonly ProcessSupervisor $supervisor;
     private readonly CheckRunner $checks;
-    private readonly CleanupScheduler $cleanup;
     private readonly ?ResourceAdmission $admission;
     private readonly FailureHandler $failures;
     private readonly FailureRetry $retry;
@@ -36,6 +35,8 @@ final class Worker
     private int $workerId = 0;
     /** @var resource|null */
     private $jobLock;
+    /** @var array<string, string> resolved checkout paths keyed by repository, so a job's helpers share one resolution. */
+    private array $resolvedCheckouts = [];
 
     /**
      * @param \Closure(string):AgentRunner|null $runnerFactory
@@ -49,7 +50,6 @@ final class Worker
         ?ProcessSupervisor $supervisor = null,
         ?CheckRunner $checks = null,
         ?ResourceAdmission $admission = null,
-        ?CleanupScheduler $cleanup = null,
         ?\Closure $clock = null,
         ?int $workerId = null,
         ?\Closure $stopFlag = null,
@@ -67,13 +67,12 @@ final class Worker
         $this->clock = $clock ?? time(...);
         $this->runnerFactory = $runnerFactory ?? fn (string $worktree): AgentRunner => $this->runner($worktree);
         $this->diagnosisRunnerFactory = $diagnosisRunnerFactory ?? fn (string $worktree): AgentRunner => $this->runner($worktree, true);
-        $this->worktrees = new Worktree($config->repository, $config->worktreeDir, $config->authorName, $config->authorEmail, $config->commitTrailers);
+        $this->checkoutResolver = new Checkout($config->checkoutsDirectory());
         $this->supervisor = $supervisor ?? new ProcessSupervisor();
         $this->checks = $checks ?? new CheckRunner($config->checkTimeout);
         $this->admission = $admission;
         $this->failures = new FailureHandler();
         $this->retry = $retry ?? new FailureRetry($config->maxRetries);
-        $this->cleanup = $cleanup ?? new CleanupScheduler($store, $config->repository, $config->worktreeDir);
         $this->stopFlag = $stopFlag;
         $this->workerId = $workerId ?? 0;
     }
@@ -198,6 +197,7 @@ final class Worker
         try {
             // Fail closed at the job level: a job without an issue number must reach ``store->fail()``
             // below, never an uncaught exception that would leave it leased in STARTING forever.
+            $worktrees = $this->worktreesFor($job);
             $issueNumber = self::issueNumber($job);
             $this->reconcileProcesses($diagnostics);
             if ($isFixRun) {
@@ -209,9 +209,9 @@ final class Worker
             // foreign commits stay below the author/subject gate and the DiffGuard, and the follow-up
             // fix run can actually publish (the pushed head is then an ancestor of its new head).
             $targetHead = $this->recoveredHead($job);
-            $prepared = $this->worktrees->prepare($jobId, $issueNumber, $targetHead ?? $baseHead, $tick, $targetHead);
+            $prepared = $worktrees->prepare($jobId, $issueNumber, $targetHead ?? $baseHead, $tick, $targetHead);
             $path = $prepared['path'];
-            $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
+            $head = $worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
             $diagnostics = array_merge($diagnostics, $prepared, [
                 'run_id' => $runId, 'phase' => 'prepared', 'engine_pid' => null, 'pgid' => null,
                 'timeouts' => [
@@ -238,7 +238,7 @@ final class Worker
                 // aborts and re-runs a stale in-progress merge left by a crash between the merge and the
                 // commit, so a retry cannot wedge on `fatal: You have not concluded your merge`.
                 if ($isMergeConflictRun) {
-                    $this->worktrees->mergeBaseNoCommit($path, self::mergeConflictEvidence($job)['base_ref'], $tick);
+                    $worktrees->mergeBaseNoCommit($path, self::mergeConflictEvidence($job)['base_ref'], $tick);
                 }
                 $implementationChecks = ImplementationChecks::start(
                     $contract['targeted'],
@@ -302,13 +302,13 @@ final class Worker
                     // never be committed verbatim — the topology guard below checks parents, not content.
                     $mergeEvidence = self::mergeConflictEvidence($job);
                     try {
-                        $this->worktrees->assertMergeResolved($path, $tick);
+                        $worktrees->assertMergeResolved($path, $tick);
                         // The secret scan is skipped for the merge commit: its staged diff is the whole
                         // base delta, which was already scanned when the base's commits were published.
-                        $mergeCommit = $this->worktrees->commit($path, '#'.$issueNumber.': resolve merge conflict with '.$mergeEvidence['base_ref'], $tick, skipSecretScan: true);
+                        $mergeCommit = $worktrees->commit($path, '#'.$issueNumber.': resolve merge conflict with '.$mergeEvidence['base_ref'], $tick, skipSecretScan: true);
                         $head = $mergeCommit['head'];
                         $diagnostics['local_commit'] = $mergeCommit;
-                        $merge = $this->worktrees->verifyMergeConflictResolution($path, $mergeEvidence['head'], $mergeEvidence['base'], $mergeEvidence['base_ref'], 'HEAD', $tick);
+                        $merge = $worktrees->verifyMergeConflictResolution($path, $mergeEvidence['head'], $mergeEvidence['base'], $mergeEvidence['base_ref'], 'HEAD', $tick);
                     } catch (MergeConflictUnresolvable $e) {
                         // A conflict the engine cannot resolve without dropping a side (or a rebase/reset,
                         // or a leftover marker) falls back to `awaiting_action`; only there does a human
@@ -325,7 +325,7 @@ final class Worker
                     ];
                     // Persist the advanced scope immediately, so a crash between here and the next
                     // reconcile cannot leave a resumed run reconciling over the foreign base commits.
-                    $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
+                    $head = $worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
                     $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Merge-conflict base advanced');
                 } elseif ($isFixRun) {
                     // A finding/CI fix run may merge the base to reference a tool or resolve a conflict;
@@ -339,7 +339,7 @@ final class Worker
                         throw new \RuntimeException('A fix run requires its starting head to verify a base merge.');
                     }
                     try {
-                        $merge = $this->worktrees->advancedMergeBase($branch, $preMergeHead, $prepared['base_head'], $this->config->baseBranch, $tick);
+                        $merge = $worktrees->advancedMergeBase($branch, $preMergeHead, $prepared['base_head'], $this->config->baseBranch, $tick);
                     } catch (MergeConflictUnresolvable $e) {
                         // A smuggled second parent or a backwards base is a deterministic topology
                         // violation, never a retryable code failure; escalate to `awaiting_action` where a
@@ -351,7 +351,7 @@ final class Worker
                         $diagnostics['base_head'] = $merge['base_head'];
                         // Persist the advanced scope immediately, so a crash between here and the next
                         // reconcile cannot leave a resumed run reconciling over the foreign base commits.
-                        $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
+                        $head = $worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
                         $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Fix-run base advanced');
                     }
                 }
@@ -359,15 +359,15 @@ final class Worker
                 // leaves foreign base commits at the base of base_head..HEAD. Advance the scope past the
                 // proven foreign prefix so reconcile never rejects them as an unexpected author, exactly
                 // like the merge advance above.
-                if ($this->fastForwardBaseHead($prepared, $tick)) {
+                if ($this->fastForwardBaseHead($worktrees, $prepared, $tick)) {
                     $diagnostics['base_head'] = $prepared['base_head'];
                     // Persist the advanced scope immediately, so a crash between here and the next
                     // reconcile cannot leave a resumed run reconciling over the foreign base commits.
-                    $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
+                    $head = $worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
                     $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Fast-forward base advanced');
                 }
                 // Untrusted engine work may switch branches or create commits with another identity.
-                $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
+                $head = $worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
                 // Pin the gates again after untrusted engine work and before accepting its check report.
                 $contract = CheckContract::forRepository($path, $diagnostics, $tick);
                 $diagnostics['checks']['targeted'] = $implementationChecks->results($contract['targeted']);
@@ -417,7 +417,7 @@ final class Worker
             if (!isset($diagnostics['local_commit'])) {
                 $tick();
                 $diagnostics['phase'] = 'commit';
-                $commit = $this->worktrees->commit($path, self::fallbackSubject($job, $diagnostics), $tick);
+                $commit = $worktrees->commit($path, self::fallbackSubject($job, $diagnostics), $tick);
                 $head = $commit['head'];
                 $diagnostics['local_commit'] = $commit;
                 $diagnostics['phase'] = 'committed';
@@ -866,7 +866,7 @@ final class Worker
         }
         try {
             $baseHead = $diagnostics['base_head'] ?? null;
-            $this->worktrees->prepare(
+            $this->worktreesFor($job)->prepare(
                 $jobId, $issueNumber, is_string($baseHead) && $baseHead !== '' ? $baseHead : null, $tick,
             );
             $diagnostics['failure']['self_healed'] = true;
@@ -953,8 +953,9 @@ final class Worker
                 $this->reconcileProcesses($diagnostics);
                 if ($job !== null && isset($diagnostics['base_head'], $diagnostics['branch']) && is_string($diagnostics['base_head']) && is_string($diagnostics['branch'])) {
                     $baseHead = $this->fixRunResumeBaseHead($job, $diagnostics['base_head']);
-                    $prepared = $this->worktrees->prepare($jobId, self::issueNumber($job), $baseHead);
-                    $this->worktrees->reconcile($prepared['path'], $diagnostics['branch'], $prepared['base_head'], self::issueNumber($job), $jobId);
+                    $worktrees = $this->worktreesFor($job);
+                    $prepared = $worktrees->prepare($jobId, self::issueNumber($job), $baseHead);
+                    $worktrees->reconcile($prepared['path'], $diagnostics['branch'], $prepared['base_head'], self::issueNumber($job), $jobId);
                 }
                 $requeue = true;
             } catch (\Throwable $e) {
@@ -987,6 +988,7 @@ final class Worker
     private function fixRunResumeBaseHead(array $job, ?string $storedBaseHead, ?\Closure $onTick = null): ?string
     {
         $branch = Worktree::branch((int) $job['id']);
+        $worktrees = $this->worktreesFor($job);
         $evidence = $job['fix_run_evidence'] ?? [];
         if (($evidence['kind'] ?? null) === FixRunPrompt::KIND_MERGE_CONFLICT) {
             $base = $evidence['base'] ?? null;
@@ -994,7 +996,7 @@ final class Worker
             $baseRef = $evidence['base_ref'] ?? null;
             if (is_string($base) && $base !== '' && is_string($preMergeHead) && $preMergeHead !== ''
                 && is_string($baseRef) && $baseRef !== '') {
-                $advanced = $this->worktrees->advancedMergeConflictBase($branch, $preMergeHead, $base, $baseRef, $onTick);
+                $advanced = $worktrees->advancedMergeConflictBase($branch, $preMergeHead, $base, $baseRef, $onTick);
 
                 return $advanced['base_head'] ?? $storedBaseHead;
             }
@@ -1011,7 +1013,7 @@ final class Worker
         if ($job['fix_run_requested'] ?? false) {
             $preMergeHead = $job['fix_run_head'] ?? null;
             if (is_string($preMergeHead) && $preMergeHead !== '') {
-                $advanced = $this->worktrees->advancedMergeBase($branch, $preMergeHead, $storedBaseHead, $this->config->baseBranch, $onTick);
+                $advanced = $worktrees->advancedMergeBase($branch, $preMergeHead, $storedBaseHead, $this->config->baseBranch, $onTick);
                 $storedBaseHead = $advanced['base_head'] ?? $storedBaseHead;
             }
         }
@@ -1020,7 +1022,7 @@ final class Worker
         // continuous foreign prefix at the base of base_head..HEAD. Advance past it before prepare()
         // reconciles, so a resumed run never re-validates the foreign base commits as an unexpected author.
         // The advance is gated on provenance and never skips a coder commit, so it is safe on every run kind.
-        return $this->worktrees->advancedFastForwardBase($branch, $storedBaseHead, $this->config->baseBranch, $onTick) ?? $storedBaseHead;
+        return $worktrees->advancedFastForwardBase($branch, $storedBaseHead, $this->config->baseBranch, $onTick) ?? $storedBaseHead;
     }
 
     /**
@@ -1032,9 +1034,9 @@ final class Worker
      * @param array{path:string, branch:string, base_head:string, created:bool} $prepared
      * @param \Closure():void|null                                              $tick
      */
-    private function fastForwardBaseHead(array &$prepared, ?\Closure $tick = null): bool
+    private function fastForwardBaseHead(Worktree $worktrees, array &$prepared, ?\Closure $tick = null): bool
     {
-        $advanced = $this->worktrees->advancedFastForwardBase($prepared['branch'], $prepared['base_head'], $this->config->baseBranch, $tick);
+        $advanced = $worktrees->advancedFastForwardBase($prepared['branch'], $prepared['base_head'], $this->config->baseBranch, $tick);
         if ($advanced === null) {
             return false;
         }
@@ -1061,14 +1063,15 @@ final class Worker
         if ($current === null || $current === '') {
             return null;
         }
-        $branchHead = $this->worktrees->branchHead(Worktree::branch((int) $job['id']));
+        $worktrees = $this->worktreesFor($job);
+        $branchHead = $worktrees->branchHead(Worktree::branch((int) $job['id']));
         if ($branchHead === null || hash_equals(strtolower($current), $branchHead)) {
             return null;
         }
         // A branch that is ahead of the stored head (an engine merge or fix commit interrupted before it
         // was persisted) is resumed by the base-advance path, never reset backwards. Only a stale branch
         // that is behind — or diverged from — the stored head is a recovered conflict the worker adopts.
-        if ($this->worktrees->isAncestor(strtolower($current), $branchHead)) {
+        if ($worktrees->isAncestor(strtolower($current), $branchHead)) {
             return null;
         }
 
@@ -1342,11 +1345,42 @@ final class Worker
         return ($root === false ? $this->config->worktreeDir : $root).'/job-'.$jobId;
     }
 
+    /** @param array<string, mixed> $job
+     *  Resolve (and cache) the checkout path a job runs from. */
+    private function checkout(array $job, ?\Closure $onTick = null): string
+    {
+        $repository = (string) ($job['repository'] ?? '');
+
+        return $this->resolvedCheckouts[$repository] ??= $this->checkoutResolver->resolve($repository, $onTick);
+    }
+
+    /** @param array<string, mixed> $job
+     *  The deterministic checkout path for a job, without cloning or fetching. */
+    private function checkoutPath(array $job): string
+    {
+        return $this->checkoutResolver->path((string) ($job['repository'] ?? ''));
+    }
+
+    /** A fresh {@see Worktree} over the given checkout, sharing the worker's worktree root and identity. */
+    private function worktrees(string $checkout): Worktree
+    {
+        return new Worktree($checkout, $this->config->worktreeDir, $this->config->authorName, $this->config->authorEmail, $this->config->commitTrailers);
+    }
+
+    /** @param array<string, mixed> $job
+     *  The per-job {@see Worktree} for a job's repository checkout. */
+    private function worktreesFor(array $job): Worktree
+    {
+        return $this->worktrees($this->checkout($job));
+    }
+
     /** Best-effort: a cleanup scheduling failure must never hide the durable terminal outcome. */
     private function scheduleCleanup(int $jobId, string $path): void
     {
         try {
-            $this->cleanup->schedule($jobId, $path);
+            $job = $this->store->job($jobId);
+            $checkout = $job === null ? $this->config->repository : $this->checkoutPath($job);
+            (new CleanupScheduler($this->store, $checkout, $this->config->worktreeDir))->schedule($jobId, $path);
         } catch (\Throwable $e) {
             Log::line('warning: coder cleanup scheduling failed for job '.$jobId.': '.$e->getMessage());
         }

@@ -48,6 +48,8 @@ final class EndToEndTest extends TestCase
 
     private string $root;
     private string $repository;
+    private string $repoPath;
+    private string $checkoutsDir;
     private string $stateDir;
     private string $worktreeDir;
     private string $logDir;
@@ -62,11 +64,14 @@ final class EndToEndTest extends TestCase
     {
         $this->originalEnvironment = getenv();
         $this->root = sys_get_temp_dir().'/coder-e2e-'.uniqid('', true);
-        $this->repository = $this->root.'/repository';
+        $this->checkoutsDir = $this->root.'/checkouts';
+        $this->repository = $this->checkoutsDir.'/example/repo';
+        $this->repoPath = $this->root.'/repository';
         $this->stateDir = $this->root.'/state';
         $this->worktreeDir = $this->root.'/worktrees';
         $this->logDir = $this->root.'/logs';
         mkdir($this->repository, 0700, true);
+        mkdir($this->repoPath, 0700, true);
         mkdir($this->logDir, 0700, true);
         $this->writeComposerScripts();
         $this->git($this->repository, ['init', '-q']);
@@ -185,7 +190,7 @@ final class EndToEndTest extends TestCase
         $publication = new PublicationController($this->store, $this->clients, new DiffGuard(), new PublicationConfig('master'), $clock);
         $lifecycle = new LifecycleController(
             $this->store, $this->clients, $publication,
-            new CleanupScheduler($this->store, $this->repository, $this->worktreeDir), $clock,
+            new CleanupScheduler($this->store, $this->repoPath, $this->worktreeDir), $clock,
         );
         $ci = new CiController($this->store, $this->clients, $publication, new CheckClassifier(), new CiConfig(), $clock);
         $review = new ReviewController($this->store, $this->clients, $publication, new ReviewTrust('human', $this->clients), new ReviewConfig(), $clock);
@@ -221,7 +226,7 @@ final class EndToEndTest extends TestCase
     private function config(): Config
     {
         return new Config(
-            repository: $this->repository,
+            repository: $this->repoPath,
             stateDir: $this->stateDir,
             worktreeDir: $this->worktreeDir,
             authorName: self::AUTHOR_NAME,
@@ -229,6 +234,7 @@ final class EndToEndTest extends TestCase
             runTimeout: 30,
             leaseSeconds: 300,
             checkTimeout: 30,
+            checkoutsDir: $this->checkoutsDir,
         );
     }
 

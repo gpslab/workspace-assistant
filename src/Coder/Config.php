@@ -62,6 +62,8 @@ final readonly class Config
         public ?int $maxConcurrentJobsPerRepository = null,
         /** Base branch name (`CODER_BASE_BRANCH`), used to verify a fix run that merged the base; mirrors `Publication\Config::$baseBranch`. */
         public string $baseBranch = 'master',
+        /** Directory of per-repository coder checkouts (`CODER_CHECKOUTS_DIR`); '' means the default sibling of `repository`. */
+        public string $checkoutsDir = '',
     ) {
         if ($runTimeout < 1 || $leaseSeconds < 1 || $checkTimeout < 1) {
             throw new \InvalidArgumentException('Coder timeouts and leases must be positive.');
@@ -95,6 +97,7 @@ final readonly class Config
         $stateDir = BotConfig::resolvePath((string) $env->get('STATE_DIR', $baseDir.'/state'), $baseDir);
         $stateDir = BotConfig::resolvePath((string) $env->get('CODER_STATE_DIR', dirname($stateDir).'/coder-state'), $baseDir);
         $worktreeDir = BotConfig::resolvePath((string) $env->get('CODER_WORKTREE_DIR', dirname($repository).'/coder-worktrees'), $baseDir);
+        $checkoutsDir = BotConfig::resolvePath((string) $env->get('CODER_CHECKOUTS_DIR', dirname($repository).'/coder-checkouts'), $baseDir);
 
         // The coder engine: `CODER_ENGINE` wins, then `ENGINE` from the coder env file (kept in sync
         // with the assistant's `.env` by the deployment), then claude. Both override keys accept only
@@ -149,7 +152,14 @@ final readonly class Config
             maxConcurrentJobs: self::optionalPositiveInt($env, 'CODER_MAX_CONCURRENT_JOBS'),
             maxConcurrentJobsPerRepository: self::optionalPositiveInt($env, 'CODER_MAX_CONCURRENT_JOBS_PER_REPOSITORY'),
             baseBranch: (string) $env->get('CODER_BASE_BRANCH', 'master'),
+            checkoutsDir: rtrim($checkoutsDir, '/'),
         );
+    }
+
+    /** The per-repository checkout directory, defaulting to `dirname(repository)/coder-checkouts` when unset. */
+    public function checkoutsDirectory(): string
+    {
+        return $this->checkoutsDir !== '' ? $this->checkoutsDir : dirname($this->repository).'/coder-checkouts';
     }
 
     /** @return array<string, string> */

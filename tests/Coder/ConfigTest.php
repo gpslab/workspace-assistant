@@ -245,6 +245,19 @@ final class ConfigTest extends TestCase
         $this->config('CODER_TMP_PHPSTAN_MAX_BYTES=0');
     }
 
+    public function testCheckoutsDirDefaultsToASiblingOfRepoPath(): void
+    {
+        $file = $this->root.'/coder.env';
+        file_put_contents($file, "REPO_PATH=/var/www/repo\nCODER_GIT_USER_NAME=Fixture\nCODER_GIT_USER_EMAIL=fixture@example.test\n");
+
+        self::assertSame('/var/www/coder-checkouts', Config::fromEnv(Env::load($file, true), '/base', $file)->checkoutsDirectory());
+    }
+
+    public function testCheckoutsDirIsReadFromTheCoderEnv(): void
+    {
+        self::assertSame('/var/lib/coder-checkouts', $this->config('CODER_CHECKOUTS_DIR=/var/lib/coder-checkouts')->checkoutsDirectory());
+    }
+
     private function config(string $extra): Config
     {
         $file = $this->root.'/coder.env';
