@@ -27,6 +27,18 @@ final class PromptsDocTest extends TestCase
         self::assertStringContainsString('The '.count(PromptFiles::CONTRACT).' names', $doc);
     }
 
+    public function testCodexAssemblyIsDocumented(): void
+    {
+        $doc = (string) file_get_contents(dirname(__DIR__).'/PROMPTS.md');
+
+        // #403: the Codex prompt assembly (model_instructions_file) and the AGENTS.md coexistence are
+        // part of the Assembly section, and the engine tokens name the Codex wording.
+        self::assertStringContainsString('model_instructions_file', $doc);
+        self::assertStringContainsString('`AGENTS.md` is still loaded', $doc);
+        self::assertStringContainsString('CodexRunner', $doc);
+        self::assertStringContainsString('`ENGINE=codex`: `a Codex session`', $doc);
+    }
+
     public function testWrongPlaceholderIsReported(): void
     {
         $dir = sys_get_temp_dir().'/prompts-doc-'.bin2hex(random_bytes(4));
