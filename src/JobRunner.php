@@ -54,6 +54,8 @@ final class JobRunner implements JobLauncher, RunControl
         private readonly MemorySync $memorySync,
         /** Overrides the gate shim path for the timeout test; the real `bin/kimi-hook.php` in production. */
         private readonly ?string $kimiHookShim = null,
+        /** @var ?\Closure(string): void cancel the epic's active coder jobs (pause) */
+        private readonly ?\Closure $stopJobs = null,
     ) {
         $this->claudeErrorText = new ClaudeErrorText($locale);
     }
@@ -101,6 +103,9 @@ final class JobRunner implements JobLauncher, RunControl
         $pausedEpic = null;
         if ($epic !== null && $epic['status'] === self::EPIC_RUNNING) {
             $this->db->epicSetStatus($epic['slug'], self::EPIC_PAUSED);
+            if ($this->stopJobs !== null) {
+                ($this->stopJobs)($epic['slug']);
+            }
             $this->epicCard->update($epic['slug']);
             $pausedEpic = $epic['slug'];
         }

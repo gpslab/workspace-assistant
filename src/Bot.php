@@ -94,7 +94,7 @@ final class Bot implements LoopControl
     private readonly JobRunner $jobRunner;
     private readonly MemorySync $memorySync;
     private readonly KimiGateGuard $kimiGate;
-    private readonly ?Orchestrator $orchestrator;
+    private ?Orchestrator $orchestrator;
     private readonly Locales $locales;
     private readonly QueueScheduler $queueScheduler;
     private readonly RunLifecycle $runLifecycle;
@@ -139,14 +139,19 @@ final class Bot implements LoopControl
         $this->kimiGate = $kimiGate ?? new KimiGateGuard($config, $this->locale);
         $this->albumBuffer = new AlbumBuffer();
         $this->epicCard = new Card($db, $tg, $config->repoPath, $config->epicsDir, $config->epicTickMinutes * 60, $this->locale);
-        $this->epicChat = new ChatSurface($db, $tg, $config, $git, $this->epicCard, $this->locale, $this->kimiGate);
+        // The epic pause/cancel seams stop the epic's active coder jobs. The orchestrator is built later
+        // in this constructor, so the closure dereferences it lazily at invocation time.
+        $stopEpicJobs = function (string $slug): void {
+            $this->orchestrator?->stopEpicJobs($slug);
+        };
+        $this->epicChat = new ChatSurface($db, $tg, $config, $git, $this->epicCard, $this->locale, $this->kimiGate, $stopEpicJobs);
         $this->queueTexts = new QueueTexts($this->locale);
         // Memory of the instance: off unless MEMORY_3LAYER_BIN is set, and off on Claude Code whatever the
         // setting says, because that engine reads the user scope itself (Config::memoryBin()) — OpenCode
         // and Kimi read none, so both get it. JobRunner starts a pull before a run and a push after it;
         // the loop reaps them here, outside the job.
         $this->memorySync = new MemorySync($config->memoryBin(), $config->stateDir, $config->repoPath);
-        $this->jobRunner = new JobRunner($config, $db, $tg, $git, $this->delivery, $this->locale, $this->inbox, $this->subRepoSync, $this->queueTexts, $this->epicCard, $this->runState, $runnerFactory ?? new RunnerFactory($config, $this->locale), $this->memorySync);
+        $this->jobRunner = new JobRunner($config, $db, $tg, $git, $this->delivery, $this->locale, $this->inbox, $this->subRepoSync, $this->queueTexts, $this->epicCard, $this->runState, $runnerFactory ?? new RunnerFactory($config, $this->locale), $this->memorySync, stopJobs: $stopEpicJobs);
         $this->modeAndLang = new ModeAndLang($db, $tg, $this->locale, $this->jobRunner, $this->locales);
         $this->modelSwitcher = new ModelSwitcher($config, $db, $tg, $this->locale, $this->jobRunner);
         $this->dirtyTree = new DirtyTreeDecision($config, $db, $tg, $git, $this->delivery, $this->locale, $this->queueTexts, $this->runResult, $this->secretBlocker);
