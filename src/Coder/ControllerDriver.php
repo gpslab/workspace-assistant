@@ -217,6 +217,19 @@ final class ControllerDriver
                 }
             }
         }
+        foreach ($this->epicJobs() as $job) {
+            if ($processed >= $this->config->maxJobs || ($this->clock)() >= $deadline) {
+                break;
+            }
+            ++$processed;
+            try {
+                $this->publishEpic($this->publicationRequest($job), $job);
+            } catch (\Throwable $e) {
+                // An epic publication failure never cancels the job, posts a comment or touches labels:
+                // the epic job stays in `awaiting_action` and is retried on the next pass.
+                Log::line("warning: coder epic job {$job['id']} publish failed: ".$e->getMessage());
+            }
+        }
         foreach ($this->controllerJobs() as $job) {
             if ($processed >= $this->config->maxJobs || ($this->clock)() >= $deadline) {
                 break;
@@ -393,6 +406,27 @@ final class ControllerDriver
 
             return;
         }
+    }
+
+    /**
+     * Publish an epic job's draft pull request and leave it: only the push + draft PR, with no label
+     * change, no comment and no state transition. The orchestrator owns the epic task's labels and
+     * terminal lifecycle, so this is the whole controller-side responsibility for an epic job.
+     *
+     * @param array<string, mixed> $job
+     */
+    private function publishEpic(PublicationRequest $request, array $job): void
+    {
+        $this->renew($job);
+        $repository = (string) $job['repository'];
+        $number = $job['issue_number'];
+        if (!is_int($number)) {
+            throw new \RuntimeException('An epic coder publication requires an issue.');
+        }
+        $issue = $this->clients->polling()->issue($repository, $number);
+        $title = (string) ($issue['title'] ?? "Implement {$repository}#{$number}");
+        $body = $this->prBody($job, $repository, $number);
+        $this->publication->publishEpic($request, $title, $body);
     }
 
     /**
@@ -577,9 +611,36 @@ final class ControllerDriver
         $jobs = [];
         foreach ([Store::AWAITING_ACTION, Store::WAITING_CI_REVIEW] as $state) {
             foreach ($this->store->jobs($state) as $job) {
-                if ($job['controller_worker_id'] !== null) {
+                // Epic jobs are handed off to the orchestrator after their draft PR is published: the
+                // standalone controller never drives CI, readiness, review or the terminal lifecycle on
+                // them. Their draft PR is published by the separate {@see self::epicJobs()} pass.
+                if ($job['controller_worker_id'] !== null && ($job['source'] ?? Store::SOURCE_STANDALONE) !== Store::SOURCE_EPIC) {
                     $jobs[] = $job;
                 }
+            }
+        }
+        usort($jobs, static fn (array $a, array $b): int => [$a['controller_lease_expires_at'] ?? 0, $a['id']]
+            <=> [$b['controller_lease_expires_at'] ?? 0, $b['id']]);
+
+        return $jobs;
+    }
+
+    /**
+     * Epic-owned jobs awaiting their draft pull request, least-recently-renewed first. The standalone
+     * controller publishes only the push + draft PR for these (no labels, comment or transition), then
+     * leaves the job in `awaiting_action` for the orchestrator to terminate. `controllerJobs()` excludes
+     * them, so the standalone CI/review/terminal lifecycle never touches an epic job.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function epicJobs(): array
+    {
+        $jobs = [];
+        foreach ($this->store->jobs(Store::AWAITING_ACTION) as $job) {
+            if ($job['controller_worker_id'] !== null && ($job['source'] ?? Store::SOURCE_STANDALONE) === Store::SOURCE_EPIC
+                && $job['pull_request_number'] === null
+                && ($job['diagnostics']['local_result']['kind'] ?? null) === 'publication_request') {
+                $jobs[] = $job;
             }
         }
         usort($jobs, static fn (array $a, array $b): int => [$a['controller_lease_expires_at'] ?? 0, $a['id']]
