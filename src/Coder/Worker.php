@@ -838,6 +838,8 @@ final class Worker
         $jobId = $job['id'];
         // A single self-heal per job: a second environmental failure after a restore is terminal.
         if (($diagnostics['failure']['self_healed'] ?? false) === true) {
+            $diagnostics['failure']['reason'] = 'environmental';
+
             return $this->terminalFailure(
                 $job, $lease, $diagnostics,
                 new FailureAction(FailureAction::TERMINAL, reason: 'environmental', notifyKind: Failure::ENVIRONMENTAL),
@@ -852,6 +854,7 @@ final class Worker
             $diagnostics['failure']['self_healed'] = true;
         } catch (\Throwable $e) {
             $diagnostics['failure']['self_heal_error'] = $e->getMessage();
+            $diagnostics['failure']['reason'] = 'self_heal_failed';
 
             return $this->terminalFailure(
                 $job, $lease, $diagnostics,
