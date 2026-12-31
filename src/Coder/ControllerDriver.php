@@ -324,6 +324,21 @@ final class ControllerDriver
 
                 return;
             }
+            // A no-commit fix run on an already-published pull request (the engine found nothing to act
+            // on, e.g. an empty finding body) leaves the head unchanged, so its publication request is
+            // not publishable and it would otherwise wedge in `awaiting_action` forever. Short-circuit it
+            // back to `waiting_ci_review` so the review pass can collect fresh findings against the same
+            // head. The worker still emits `publication_request`: it is what established controller
+            // ownership here, and only a fix run — never a fresh run, whose `pull_request_number` is null —
+            // reaches this branch with a stored commit marker.
+            if ($job['pull_request_number'] !== null
+                && ($job['diagnostics']['local_commit']['committed'] ?? null) === false) {
+                $this->store->transitionToWaitingCiReview(
+                    $job['id'], (int) $job['controller_worker_id'], $this->controllerToken($job), ($this->clock)(),
+                );
+
+                return;
+            }
             // A merge-conflict fix run the engine could not resolve parks the job for a human. Post one
             // idempotent author-visible comment before polling lifecycle, so the author is told exactly
             // once that manual base-merge work is required. The terminal-cleanup flag skips the diff

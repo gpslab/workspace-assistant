@@ -18,6 +18,7 @@ use GpsLab\WorkspaceAssistant\Coder\Publication\LabelReconciler;
 use GpsLab\WorkspaceAssistant\Coder\Publication\LifecycleController;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationController;
 use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationRefused;
+use GpsLab\WorkspaceAssistant\Coder\PublicationRequest;
 use GpsLab\WorkspaceAssistant\Coder\Review\Config as ReviewConfig;
 use GpsLab\WorkspaceAssistant\Coder\Review\MentionReactor;
 use GpsLab\WorkspaceAssistant\Coder\Review\ReviewController;
@@ -429,6 +430,60 @@ final class ControllerDriverTest extends PublicationTestCase
         $job = $this->store->job($request->jobId);
         self::assertNotNull($job);
         self::assertSame(Store::DONE, $job['state'], 'The escalated job reaches done after the PR is merged.');
+    }
+
+    public function testNoCommitFixRunMovesToWaitingCiReview(): void
+    {
+        $request = $this->job();
+        $driver = $this->driver();
+        $driver->poll(); // publish -> waiting_ci_review with an associated pull request
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertIsInt($job['pull_request_number'], 'The fixture job must publish a pull request before the fix run.');
+
+        $this->now = 110;
+        $this->noCommitFixRun($request);
+        $driver->poll();
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state'], 'A no-commit fix run must leave awaiting_action for the CI/review loop.');
+    }
+
+    public function testNoCommitFixRunReadsCommittedFromLocalCommitNotLocalResult(): void
+    {
+        $request = $this->job();
+        $driver = $this->driver();
+        $driver->poll(); // publish -> waiting_ci_review with an associated pull request
+
+        $this->now = 110;
+        $token = $this->store->controllerLease($request->jobId, $request->workerId)['token']
+            ?? throw new \RuntimeException('The coder job is not owned by the controller.');
+        $diagnostics = $this->store->job($request->jobId)['diagnostics'] ?? [];
+        // A decoy `committed` on `local_result` must be ignored: the flag lives on `local_commit`.
+        $diagnostics['local_commit'] = ['head' => $request->head, 'committed' => false];
+        $diagnostics['local_result'] = ['kind' => 'publication_request', 'committed' => true];
+        self::assertTrue($this->store->transitionWaitingCi(
+            $request->jobId, Store::AWAITING_ACTION, $request->workerId, $token, $diagnostics, null, $this->now,
+        ));
+
+        $driver->poll();
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state'], 'The transition must read `committed` from local_commit, not local_result.');
+    }
+
+    public function testFreshRunWithNoCommitIsPublishedNotShortCircuited(): void
+    {
+        $request = $this->job(extraDiagnostics: ['local_commit' => ['committed' => false]]);
+        self::assertSame(2, $this->driver()->poll());
+
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::WAITING_CI_REVIEW, $job['state']);
+        self::assertIsInt($job['pull_request_number'], 'A fresh run with no commit must publish, not be short-circuited.');
+        self::assertCount(1, $this->transport->writes('create_pr'), 'The fresh run must go through the publish path.');
     }
 
     public function testMergeConflictRecoveryStartsTheFixRunForALaterReview(): void
@@ -875,5 +930,22 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertTrue($this->store->transition($id, Store::AWAITING_ACTION, $workerId, $lease['lease_token'], 103));
 
         return $id;
+    }
+
+    /**
+     * Move a published, controller-owned job back into `awaiting_action` with a stored no-commit marker,
+     * the state a fix run leaves behind when the engine found nothing to act on (the head is unchanged).
+     */
+    private function noCommitFixRun(PublicationRequest $request): void
+    {
+        $token = $this->store->controllerLease($request->jobId, $request->workerId)['token']
+            ?? throw new \RuntimeException('The coder job is not owned by the controller.');
+        $job = $this->store->job($request->jobId);
+        self::assertNotNull($job);
+        $diagnostics = $job['diagnostics'] ?? [];
+        $diagnostics['local_commit'] = ['head' => $request->head, 'committed' => false];
+        self::assertTrue($this->store->transitionWaitingCi(
+            $request->jobId, Store::AWAITING_ACTION, $request->workerId, $token, $diagnostics, null, $this->now,
+        ));
     }
 }
