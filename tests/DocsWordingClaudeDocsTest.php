@@ -11,11 +11,11 @@ use PHPUnit\Framework\TestCase;
  * Guards the internal docs (.claude-docs/*) and the package description against engine-specific
  * wording on the generic path.
  *
- * The generic path describes one mechanism that any of the three engines — Claude Code, OpenCode, Kimi
- * Code — can take, so a claim that the mechanism is `claude -p`, that a session is a Claude Code
- * session, or that the product runs Claude Code is false for the other two engines. Each pair below pins
- * one such stale literal; the test asserts only the absence of the exact phrase, so any engine-neutral
- * rewording passes and reverting a fix reds the test.
+ * The generic path describes one mechanism that any of the four engines — Claude Code, OpenCode, Kimi
+ * Code, Codex — can take, so a claim that the mechanism is `claude -p`, that a session is a Claude Code
+ * session, or that the product runs Claude Code is false for the other three engines. Each pair below
+ * pins one such stale literal; the test asserts only the absence of the exact phrase, so any
+ * engine-neutral rewording passes and reverting a fix reds the test.
  *
  * Claude-specific prose that stays (config keys such as `CLAUDE_EXTRA_ARGS`, the `ClaudeRunner` class
  * and its gotchas, and the per-engine sections) is out of scope here and is deliberately not pinned.

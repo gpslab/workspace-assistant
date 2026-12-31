@@ -430,13 +430,13 @@ verdict.
 - A verdict without PR work in the turn (a retelling of an old one) is skipped, otherwise it would force
   an approve of an unchecked head.
 - The decision itself is engine-neutral: `ReviewStatusHook` reads it off a `TurnRecord` (the shell calls of
-  the turn with their status plus the final text), which the Claude Code hook builds from its transcript and
-  `OpencodeRunner` from the run's stream. On an engine with no Stop hooks `JobRunner::repeatReviewRun()`
-  makes that decision after the run: the same reason text becomes the prompt of exactly one repeated run in
-  the same session, a second miss leaves the same marker as `stop_hook_active`. That post-run path is the
-  only one OpenCode has (`repeatReviewRun()` is guarded by `Config::isOpencode()`), and it is reachable
-  since `review` runs on OpenCode. Do not "fix" the `isOpencode()` guard: on Claude Code the Stop hook has
-  already made the decision, so the same turn would repeat twice.
+  the turn with their status plus the final text), which the Claude Code hook builds from its transcript,
+  the Codex hook from the bot's captured `--json` stdout, and `OpencodeRunner` from the run's stream. On an
+  engine whose Stop hook cannot continue a turn — OpenCode and Kimi — `JobRunner::repeatReviewRun()` makes
+  that decision after the run: the same reason text becomes the prompt of exactly one repeated run in the
+  same session, a second miss leaves the same marker as `stop_hook_active`. That post-run path is guarded
+  by `Config::hasContinuableStopHook()` (false on OpenCode and Kimi). Do not "fix" the guard: on Claude Code
+  and Codex the Stop hook has already made the decision, so the same turn would repeat twice.
 - A second pass (`stop_hook_active`) without a status is released (no loops) but leaves a marker
   `STATE_DIR/review-status-missing/<session>`; the bot appends a warning to the reply. Decisions are in
   `STATE_DIR/review-hook.log`. The hook is fail-open: a script error releases the turn and is logged.
@@ -629,3 +629,30 @@ was never published on this head, so do not remove the comparison with `coverage
   run starts and, before an issue is created, checks the completed calls of the required stages against
   that snapshot. Map a run to its `skip_allowed` key only through `PmRunbook::skipKeyForMode` /
   `skipKeyForEpicRun`: the epic run `review` is the `epic_review` key, not `review`.
+
+---
+
+## Codex: the run home, the login home and the `AGENTS.md` coexistence
+
+- **The per-run home is `STATE_DIR/codex-<runId>/home/`, never a temp directory.** Codex refuses to create
+  its helper binaries when `CODEX_HOME` resolves under the system temp dir, so the runner has no temp
+  fallback and `CodexRunner::start()` throws without a `STATE_DIR`. Do not "fix" the state-dir
+  requirement into a `sys_get_temp_dir()` fallback.
+- **`CODEX_HOME` must be absolute, and the credential is never copied.** The run home links `auth.json` and
+  `sessions/` from the login home (default `~/.codex`); a relative home resolves the symlink target
+  against the run home's own directory and dangles. Sessions (the thread rollouts) live in the login
+  home's `sessions/`, never in the per-run home that is removed after the run, so a `resume` can still
+  reach the rollouts the original run wrote.
+- **The repo `AGENTS.md` is loaded by Codex itself, alongside `model_instructions_file`.** Codex has no
+  system-prompt flag: the assembled system prompt reaches the model through the `model_instructions_file`
+  pointer of the per-run `config.toml`, while Codex still reads the managed repository's `AGENTS.md` on
+  its own. The two coexist — the config references `AGENTS.md` nowhere (and there is no OpenCode-style
+  "`CLAUDE.md` only when there is no `AGENTS.md`" rule).
+- **Codex has no per-tool allowlist.** An agent's `tools:` frontmatter maps to nothing on this engine; the
+  renderer logs a warning for it rather than restricting the agent. A built-in agent keeps its `tools:`
+  in code, but they are advisory, not an allowlist.
+- **The stall timer suspends after the first `spawn_agent`.** Codex runs sub-agents in the background and
+  stdout stays silent while they work, so silence stops meaning "hung" once a sub-agent has launched.
+- **Every run is approved automatically** (`--dangerously-bypass-approvals-and-sandbox`), and
+  `--dangerously-bypass-hook-trust` is what lets the native hooks of a fresh per-run home run headless.
+  There is no stricter `CODEX_EXTRA_ARGS` value, exactly as on OpenCode and Kimi.

@@ -42,7 +42,7 @@ There are three kinds of file:
 | `role_pm`                           | persona  | Role block of the `pm` mode (`SystemPrompt`)                        |                                 |
 | `default_file_prompt`               | setting  | A file sent without text (`Inbox`)                                  |                                 |
 | `forge_gitlab`                      | setting  | End of the system prompt of every mode when `FORGE=gitlab` (`SystemPrompt`) |                         |
-| `memory_context`                    | setting  | System prompt of an OpenCode or Kimi run with `MEMORY_3LAYER_BIN` set (`Memory\MemoryContext`) | `{memory_context}`     |
+| `memory_context`                    | setting  | System prompt of an OpenCode, Kimi or Codex run with `MEMORY_3LAYER_BIN` set (`Memory\MemoryContext`) | `{memory_context}`     |
 | `agents/acceptor`                   | setting  | Built-in agent (`BuiltinAgents`)                                    |                                 |
 | `agents/critic`                     | setting  | Built-in agent (`BuiltinAgents`)                                    |                                 |
 | `agents/editor`                     | setting  | Built-in agent (`BuiltinAgents`)                                    |                                 |
@@ -74,7 +74,7 @@ parts, in order:
 6. `forge_gitlab` (only with `FORGE=gitlab`; it maps the `gh` commands of the prompts to `glab`, and with
    `FORGE=github` nothing is added);
 7. `memory_context` — the memory of the instance (`MEMORY_3LAYER_BIN`), on the engines that read no user
-   scope (OpenCode, Kimi) and only when the setting is set (see [Memory](#memory)); nothing is added
+   scope (OpenCode, Kimi, Codex) and only when the setting is set (see [Memory](#memory)); nothing is added
    otherwise;
 8. `CLAUDE_APPEND_SYSTEM_PROMPT` from `.env`;
 9. `language_line`, always last, so it wins over a persona.
@@ -84,7 +84,11 @@ parts, in order:
 `instructions` of the rendered `opencode.json`; it also adds the managed repository's `CLAUDE.md` to the
 same list, but only when there is no `AGENTS.md` (OpenCode reads `AGENTS.md` itself and never `CLAUDE.md`).
 `KimiRunner` renders the same parts into the run home's `agent.md`, the file the run passes to
-`--agent-file`, right after the `${base_prompt}` token Kimi substitutes. The parts and the order are the
+`--agent-file`, right after the `${base_prompt}` token Kimi substitutes. `CodexRunner` writes the same
+parts to `instructions.md` in its per-run home (`state/codex-<runId>/home/`) and points `config.toml`'s
+`model_instructions_file` at it — Codex has no system-prompt flag, so the prompt reaches the model through
+that file. The managed repository's `AGENTS.md` is still loaded by Codex itself alongside it (they coexist),
+so it is not referenced in the config. The parts and the order are the
 same on every engine. OpenCode takes no command hooks, so the run directory
 also lists the plugin (`opencode-plugin/`) in the `plugins` of `explicit.json`: a gated run (`pm`, `review`
 and the epic runs) gets the same PHP hooks there as on Claude Code, so the gates hold on both engines. Every
@@ -98,28 +102,30 @@ run starts the secret guard: before the gate in a gated run, alone in a run with
 
 - `{engine_session}` — how the session is identified to the model. `ENGINE=claude` (the default):
   `a Claude Code session`; `ENGINE=opencode`: `an OpenCode session`; `ENGINE=kimi`:
-  `a Kimi Code session`.
+  `a Kimi Code session`; `ENGINE=codex`: `a Codex session`.
 - `{engine_review_check}` — what enforces that the ids of the cold findings are in the published review
-  body. `ENGINE=claude`: `the Stop hook does not read a body from a file (\`-F body=@file\`, \`--input\`) and
-  blocks the turn until every id is in the body`; on `ENGINE=opencode` and `ENGINE=kimi`: `the bot reads
-  the published review after the run and does not see a body from a file (\`-F body=@file\`, \`--input\`):
-  it repeats the turn once when an id is missing from the body`. The wording follows the mechanism:
-  Kimi's Stop hook cannot continue a `-p` turn, so the Bot takes that decision after the run there,
-  exactly as on OpenCode.
+  body. `ENGINE=claude` and `ENGINE=codex`: `the Stop hook does not read a body from a file
+  (\`-F body=@file\`, \`--input\`) and blocks the turn until every id is in the body`; on `ENGINE=opencode`
+  and `ENGINE=kimi`: `the bot reads the published review after the run and does not see a body from a file
+  (\`-F body=@file\`, \`--input\`): it repeats the turn once when an id is missing from the body`. The
+  wording follows the mechanism: Codex's Stop hook continues a `codex exec` turn exactly like Claude
+  Code's, so it blocks in-run; Kimi's Stop hook cannot continue a `-p` turn, so the Bot takes that
+  decision after the run there, exactly as on OpenCode.
 - `{engine_subagent}` — how a sub-agent is called. Empty on `ENGINE=claude` and `ENGINE=opencode`, so
   their prompt is unchanged; on `ENGINE=kimi`: `A sub-agent is called with the \`Agent\` tool, naming the
-  agent in \`subagent_type\`; wait for its result before the next step.`
+  agent in \`subagent_type\`; wait for its result before the next step.`; on `ENGINE=codex`: `A sub-agent
+  is called with the \`spawn_agent\` tool, naming the agent; wait for its result before the next step.`
 
 These texts are why the tokens exist: `common` and `contract_review` are `load`-ed, not rendered
 (`PromptFiles::render`), so without that step a placeholder in them would reach the model unfilled. The
 substitution runs over the whole assembled text, so a persona file may use the tokens as well. On Claude
-Code the values are that text exactly as it was before the tokens, byte for byte; on OpenCode and Kimi
-the wording names the mechanics of those engines, which have no Stop hook that can continue a turn (and
-no `run_in_background` wording in the shared text).
+Code and Codex the values are that text exactly as it was before the tokens, byte for byte; on OpenCode
+and Kimi the wording names the mechanics of those engines, which have no Stop hook that can continue a
+turn (and no `run_in_background` wording in the shared text).
 
 #### Memory
 
-OpenCode and Kimi read no user scope: a run of either gets no memory from the hooks or the
+OpenCode, Kimi and Codex read no user scope: a run of any of them gets no memory from the hooks or the
 `~/.claude/CLAUDE.md` of the deployment, the way a Claude Code run does. With `MEMORY_3LAYER_BIN` set the
 bot fills that gap. It runs
 `memory-3layer context`, which prints the PATHS of the instance's memory files (L0, the project's
@@ -138,8 +144,9 @@ of the instance there. The block is not part of the prompt hash of a Kimi sessio
 changes between runs, so hashing it would make every resume look like a changed prompt. On Kimi the memory
 is a snapshot taken when the session is created — it goes into the agent file of a new session and stays
 there — and a fresh snapshot arrives only after a `/new`, a compaction reseed or an engine fingerprint
-change; a resumed session keeps the snapshot it was created with. OpenCode re-reads its `instructions` on
-every run, so there the block is always part of the rendered prompt. The background pull before a run and
+change; a resumed session keeps the snapshot it was created with. OpenCode re-reads its `instructions` and
+Codex its `model_instructions_file` on every run, so there the block is always part of the rendered prompt.
+The background pull before a run and
 push after it are in [internals.md](.claude-docs/internals.md#memory); they do not touch the prompt of a
 run.
 
@@ -149,7 +156,9 @@ In the `pm` mode the message is prefixed by the PM runbook line. It is built in 
 the path of `pm_runbook` plus `PROMPTS_DIR/pm_runbook.md` if it exists. No file overrides the line itself.
 A resumed session whose system prompt changed gets `session_update` (the whole new prompt is `{prompt}`) in
 front of the message. On OpenCode it is never used: the runner renders the instructions anew on every run
-and OpenCode applies the change to a resumed session itself. On Kimi it is used: `--agent-file` is rejected
+and OpenCode applies the change to a resumed session itself. On Codex it is also never used: the run
+re-reads its `model_instructions_file` itself, so a changed instructions file reaches a resumed session
+the same way it does on OpenCode. On Kimi it is used: `--agent-file` is rejected
 together with `-S`, so a resumed session keeps the prompt it was created with and the update block is the
 only way a changed instructions file reaches it (it arrives as a user message, and the role it names holds
 on the following runs).

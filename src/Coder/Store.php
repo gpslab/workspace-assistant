@@ -1015,6 +1015,54 @@ final class Store
     }
 
     /**
+     * Orchestrator-owned request of an epic fix run. Unlike {@see self::requestFixRun()} it has no
+     * `waiting_ci_review` or controller-identity preconditions: an epic job stays in `awaiting_action`
+     * after its draft pull request is published and the orchestrator owns its labels and terminal
+     * lifecycle, so the orchestrator — which never sees the controller token — requests the fix run
+     * directly on the `(repository, issue)` job. The durable fix-run machinery (`fix_run_requested`,
+     * the leasable flag and the re-lease) is the same as the standalone path; only the prompt source
+     * differs. The head is the reviewed head the hot review requested changes on.
+     *
+     * @param array<string, mixed> $evidence    immutable epic hot-review evidence ids (verdict + head)
+     * @param array<string, mixed> $diagnostics
+     */
+    public function requestEpicFixRun(
+        int $jobId,
+        string $head,
+        array $evidence,
+        array $diagnostics,
+        ?string $lastError = null,
+        ?int $now = null,
+    ): bool {
+        if ($head === '') {
+            throw new \InvalidArgumentException('An epic fix run needs the head it fixes.');
+        }
+        $now ??= time();
+        $stmt = $this->connection()->prepare(
+            <<<'SQL'
+            UPDATE coder_jobs
+               SET state = 'running', fix_run_requested = 1, fix_run_head = :head,
+                   fix_run_base_head = current_head,
+                   fix_run_base_generation = lease_generation,
+                   fix_run_evidence = :evidence, diagnostics = :diagnostics, last_error = :error, updated_at = :now
+             WHERE id = :job AND source = 'epic'
+               AND state IN ('running', 'awaiting_action')
+               AND cancellation_requested = 0
+            SQL
+        );
+        $stmt->execute([
+            'head' => strtolower($head),
+            'evidence' => json_encode($evidence, JSON_THROW_ON_ERROR),
+            'diagnostics' => json_encode($diagnostics, JSON_THROW_ON_ERROR),
+            'error' => $lastError,
+            'now' => $now,
+            'job' => $jobId,
+        ]);
+
+        return $stmt->rowCount() === 1;
+    }
+
+    /**
      * Controller-owned request of a merge-conflict fix run. It records the leasable fix-run flag and the
      * per-head attempt counter in ONE transaction, so the per-job ceiling can never be bypassed by a crash
      * between the two writes: either the fix run is requested and the attempt is counted, or neither happens.
@@ -2248,6 +2296,27 @@ final class Store
     public function latestIssueJob(string $repository, int $issueNumber): ?array
     {
         $stmt = $this->connection()->prepare('SELECT id FROM coder_jobs WHERE repository = :repository AND issue_number = :issue ORDER BY id DESC LIMIT 1');
+        $stmt->execute(['repository' => $repository, 'issue' => $issueNumber]);
+        $id = $stmt->fetchColumn();
+
+        return $id === false ? null : $this->job((int) $id);
+    }
+
+    /**
+     * The active (non-terminal) job of an issue, newest first. The epic orchestrator uses this to find
+     * the `source=epic` job that executed a task, so it can request an epic fix run on a REQUEST_CHANGES
+     * verdict. At most one active job exists per `(repository, issue)` (intake and the epic enqueue both
+     * refuse a second active job), so the newest active row is the owning job.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function jobForIssue(string $repository, int $issueNumber): ?array
+    {
+        $stmt = $this->connection()->prepare(
+            "SELECT id FROM coder_jobs WHERE repository = :repository AND issue_number = :issue
+              AND state IN ('queued', 'starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action')
+              ORDER BY id DESC LIMIT 1"
+        );
         $stmt->execute(['repository' => $repository, 'issue' => $issueNumber]);
         $id = $stmt->fetchColumn();
 

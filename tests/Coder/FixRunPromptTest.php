@@ -137,7 +137,22 @@ final class FixRunPromptTest extends TestCase
     public function testMissingEvidenceKindIsRejected(): void
     {
         $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage('requires stored CI or finding evidence');
+        $this->expectExceptionMessage('requires stored CI, finding, merge-conflict or epic evidence');
         FixRunPrompt::build($this->store, ['id' => 1, 'fix_run_evidence' => []], []);
+    }
+
+    public function testEpicPromptIsBuiltFromTheStoredEpicEvidence(): void
+    {
+        $prompt = FixRunPrompt::build($this->store, [
+            'id' => 1,
+            'issue_number' => 7,
+            'fix_run_evidence' => ['kind' => 'epic', 'head' => self::SHA, 'epic' => 'ship-it'],
+        ], []);
+
+        self::assertStringContainsString('epic hot review requested changes', $prompt);
+        self::assertStringContainsString(self::SHA, $prompt);
+        self::assertStringContainsString('ship-it', $prompt);
+        self::assertStringContainsString('#7: <short description of what this commit does>', $prompt);
+        self::assertStringContainsString('targeted checks', $prompt);
     }
 }

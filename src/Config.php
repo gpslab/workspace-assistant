@@ -657,14 +657,15 @@ final class Config
 
     /**
      * Whether the engine has a Stop hook that can continue a turn: Claude Code's Stop hook blocks and
-     * continues a review turn until its status is set. OpenCode's plugin hook and Kimi's Stop hook
-     * cannot continue a `-p` turn (an exiting hook starts no continuation), so on those engines the
-     * Bot takes the same decision after the run ({@see JobRunner::repeatReviewRun()}). Codex has no
-     * Stop hook either.
+     * continues a review turn until its status is set, and Codex's Stop hook does the same in
+     * non-interactive `codex exec` (a `{"decision":"block"}` answer continues the turn). OpenCode's
+     * plugin hook and Kimi's Stop hook cannot continue a `-p` turn (an exiting hook starts no
+     * continuation), so on those engines the Bot takes the same decision after the run
+     * ({@see JobRunner::repeatReviewRun()}).
      */
     public function hasContinuableStopHook(): bool
     {
-        return !$this->isOpencode() && !$this->isKimi() && !$this->isCodex();
+        return !$this->isOpencode() && !$this->isKimi();
     }
 
     /**

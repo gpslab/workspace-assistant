@@ -35,6 +35,7 @@ final class WorkerRunnerTest extends TestCase
 {
     private string $root;
     private string $repository;
+    private string $checkoutsDir;
     private string $stateDir;
     private string $worktreeDir;
     private string $logDir;
@@ -71,6 +72,7 @@ final class WorkerRunnerTest extends TestCase
         $this->originalEnviron = $_ENV;
         $this->originalServer = $_SERVER;
         $this->root = sys_get_temp_dir().'/coder-worker-cmd-'.uniqid('', true);
+        $this->checkoutsDir = $this->root.'/checkouts';
         $this->repository = $this->root.'/repository';
         $this->stateDir = $this->root.'/state';
         $this->worktreeDir = $this->root.'/worktrees';
@@ -406,6 +408,7 @@ final class WorkerRunnerTest extends TestCase
             authorName: 'Coder Fixture',
             authorEmail: 'coder@example.test',
             claudeBin: $this->claude,
+            checkoutsDir: $this->checkoutsDir,
         );
         $resources = new class implements SystemResources {
             public int $admitCalls = 0;
@@ -485,6 +488,7 @@ final class WorkerRunnerTest extends TestCase
             tmpDir: $tmpDir,
             tmpRetentionSeconds: 3600,
             phpstanCacheMaxBytes: 1500,
+            checkoutsDir: $this->checkoutsDir,
         );
         $calls = 0;
         $runner = new WorkerRunner(
@@ -561,7 +565,9 @@ final class WorkerRunnerTest extends TestCase
         $lines = [
             'REPO_PATH='.$this->repository,
             'CODER_STATE_DIR='.$this->stateDir,
+            'CODER_CHECKOUTS_DIR='.$this->checkoutsDir,
             'CODER_WORKTREE_DIR='.$this->worktreeDir,
+            'FORGE_REPO=example/repo',
             'CODER_GIT_USER_NAME=Coder Fixture',
             'CODER_GIT_USER_EMAIL=coder@example.test',
             'CODER_CLAUDE_BIN='.$this->claude,

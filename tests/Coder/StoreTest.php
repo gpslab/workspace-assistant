@@ -532,6 +532,51 @@ final class StoreTest extends TestCase
         self::assertSame(Store::STARTING, $this->job($id)['state']);
     }
 
+    public function testEpicFixRunSucceedsOnAnEpicJobWithoutWaitingCiOrControllerIdentity(): void
+    {
+        $this->store->registerWorker(1);
+        $id = $this->store->enqueue('example/repo', 'coder/issue-7', 7, diagnostics: ['epic' => 'epic', 'task' => 'a#7'], source: Store::SOURCE_EPIC);
+        $lease = $this->store->assign(1, 20, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->updateContext($id, 1, $lease['lease_token'], currentHead: 'head-sha', now: 101));
+        self::assertTrue($this->store->transition($id, Store::RUNNING, 1, $lease['lease_token'], 102));
+
+        // The job is `running` (not `waiting_ci_review`) and carries no controller identity: the epic
+        // fix-run request still succeeds, because it has neither precondition.
+        self::assertTrue($this->store->requestEpicFixRun(
+            $id, 'head-sha',
+            ['kind' => 'epic', 'head' => 'head-sha'],
+            ['epic' => 'epic', 'task' => 'a#7', 'epic_review' => ['verdict' => 'request_changes', 'head' => 'head-sha']],
+            'Epic review: request_changes', 103,
+        ));
+        $job = $this->job($id);
+        self::assertSame(Store::RUNNING, $job['state']);
+        self::assertTrue($job['fix_run_requested']);
+        self::assertSame('head-sha', $job['fix_run_head']);
+        self::assertSame('head-sha', $job['fix_run_base_head']);
+        self::assertSame(['kind' => 'epic', 'head' => 'head-sha'], $job['fix_run_evidence']);
+
+        // The epic fix run reuses the worker's durable fix-run machinery: it is re-leased, never reconciled.
+        self::assertSame([], $this->store->reconcileExpiredLeases(120));
+        $released = $this->store->assignFixRun(1, 20, 121);
+        self::assertNotNull($released);
+        self::assertSame($id, $released['job_id']);
+    }
+
+    public function testEpicFixRunRejectsAStandaloneJob(): void
+    {
+        $this->store->registerWorker(1);
+        $id = $this->store->enqueue('example/repo', 'coder/issue-7', 7);
+        $lease = $this->store->assign(1, 20, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->transition($id, Store::RUNNING, 1, $lease['lease_token'], 101));
+
+        self::assertFalse($this->store->requestEpicFixRun(
+            $id, 'head-sha', ['kind' => 'epic', 'head' => 'head-sha'], [], null, 102,
+        ));
+        self::assertFalse($this->job($id)['fix_run_requested']);
+    }
+
     public function testLiveFixRunLeaseIsNotReleasableByItsOwningWorker(): void
     {
         $this->store->registerWorker(1);
