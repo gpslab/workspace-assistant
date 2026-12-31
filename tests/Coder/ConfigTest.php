@@ -248,9 +248,9 @@ final class ConfigTest extends TestCase
     public function testCheckoutsDirDefaultsToASiblingOfRepoPath(): void
     {
         $file = $this->root.'/coder.env';
-        file_put_contents($file, "REPO_PATH=/var/www/repo\nCODER_GIT_USER_NAME=Fixture\nCODER_GIT_USER_EMAIL=fixture@example.test\n");
+        file_put_contents($file, "REPO_PATH=/srv/repo\nCODER_GIT_USER_NAME=Fixture\nCODER_GIT_USER_EMAIL=fixture@example.test\n");
 
-        self::assertSame('/var/www/coder-checkouts', Config::fromEnv(Env::load($file, true), '/base', $file)->checkoutsDirectory());
+        self::assertSame('/srv/coder-checkouts', Config::fromEnv(Env::load($file, true), '/base', $file)->checkoutsDirectory());
     }
 
     public function testCheckoutsDirIsReadFromTheCoderEnv(): void
