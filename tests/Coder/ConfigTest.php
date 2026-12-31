@@ -258,6 +258,21 @@ final class ConfigTest extends TestCase
         self::assertSame('/var/lib/coder-checkouts', $this->config('CODER_CHECKOUTS_DIR=/var/lib/coder-checkouts')->checkoutsDirectory());
     }
 
+    public function testForgeRepoDefaultsToEmpty(): void
+    {
+        self::assertSame('', $this->config('')->forgeRepo);
+    }
+
+    public function testForgeRepoIsReadFromTheCoderEnv(): void
+    {
+        self::assertSame('acme/widget', $this->config('FORGE_REPO=acme/widget')->forgeRepo);
+    }
+
+    public function testGithubRepoIsADeprecatedAliasForForgeRepo(): void
+    {
+        self::assertSame('acme/widget', $this->config('GITHUB_REPO=acme/widget')->forgeRepo);
+    }
+
     private function config(string $extra): Config
     {
         $file = $this->root.'/coder.env';

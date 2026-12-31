@@ -35,8 +35,6 @@ final class Worker
     private int $workerId = 0;
     /** @var resource|null */
     private $jobLock;
-    /** @var array<string, string> resolved checkout paths keyed by repository, so a job's helpers share one resolution. */
-    private array $resolvedCheckouts = [];
 
     /**
      * @param \Closure(string):AgentRunner|null $runnerFactory
@@ -1346,19 +1344,18 @@ final class Worker
     }
 
     /** @param array<string, mixed> $job
-     *  Resolve (and cache) the checkout path a job runs from. */
-    private function checkout(array $job, ?\Closure $onTick = null): string
+     *  The checkout path a job runs from: the managed repository reuses `REPO_PATH` (which already
+     *  owns any in-flight worktrees and refs), every other repository maps to its pre-provisioned
+     *  checkout under `CODER_CHECKOUTS_DIR`. The worker never clones or fetches — it is
+     *  credential-free, so checkout freshness is the deployment's job. */
+    private function checkout(array $job): string
     {
         $repository = (string) ($job['repository'] ?? '');
+        if ($this->config->forgeRepo !== '' && $repository === $this->config->forgeRepo) {
+            return $this->config->repository;
+        }
 
-        return $this->resolvedCheckouts[$repository] ??= $this->checkoutResolver->resolve($repository, $onTick);
-    }
-
-    /** @param array<string, mixed> $job
-     *  The deterministic checkout path for a job, without cloning or fetching. */
-    private function checkoutPath(array $job): string
-    {
-        return $this->checkoutResolver->path((string) ($job['repository'] ?? ''));
+        return $this->checkoutResolver->path($repository);
     }
 
     /** A fresh {@see Worktree} over the given checkout, sharing the worker's worktree root and identity. */
@@ -1379,7 +1376,7 @@ final class Worker
     {
         try {
             $job = $this->store->job($jobId);
-            $checkout = $job === null ? $this->config->repository : $this->checkoutPath($job);
+            $checkout = $job === null ? $this->config->repository : $this->checkout($job);
             (new CleanupScheduler($this->store, $checkout, $this->config->worktreeDir))->schedule($jobId, $path);
         } catch (\Throwable $e) {
             Log::line('warning: coder cleanup scheduling failed for job '.$jobId.': '.$e->getMessage());

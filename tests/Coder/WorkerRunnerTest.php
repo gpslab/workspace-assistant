@@ -35,7 +35,6 @@ final class WorkerRunnerTest extends TestCase
 {
     private string $root;
     private string $repository;
-    private string $repoPath;
     private string $checkoutsDir;
     private string $stateDir;
     private string $worktreeDir;
@@ -74,13 +73,11 @@ final class WorkerRunnerTest extends TestCase
         $this->originalServer = $_SERVER;
         $this->root = sys_get_temp_dir().'/coder-worker-cmd-'.uniqid('', true);
         $this->checkoutsDir = $this->root.'/checkouts';
-        $this->repository = $this->checkoutsDir.'/example/repo';
-        $this->repoPath = $this->root.'/repository';
+        $this->repository = $this->root.'/repository';
         $this->stateDir = $this->root.'/state';
         $this->worktreeDir = $this->root.'/worktrees';
         $this->logDir = $this->root.'/logs';
         mkdir($this->repository, 0700, true);
-        mkdir($this->repoPath, 0700, true);
         mkdir($this->worktreeDir, 0700, true);
         mkdir($this->logDir, 0700, true);
         file_put_contents($this->repository.'/composer.json', json_encode([
@@ -405,7 +402,7 @@ final class WorkerRunnerTest extends TestCase
     public function testAnIterationThrowDoesNotStopTheLoop(): void
     {
         $config = new Config(
-            repository: $this->repoPath,
+            repository: $this->repository,
             stateDir: $this->stateDir,
             worktreeDir: $this->worktreeDir,
             authorName: 'Coder Fixture',
@@ -482,7 +479,7 @@ final class WorkerRunnerTest extends TestCase
         file_put_contents($phpstan.'/cache/ab/cd/blob', str_repeat('x', 1000));
 
         $config = new Config(
-            repository: $this->repoPath,
+            repository: $this->repository,
             stateDir: $this->stateDir,
             worktreeDir: $this->worktreeDir,
             authorName: 'Coder Fixture',
@@ -566,10 +563,11 @@ final class WorkerRunnerTest extends TestCase
     private function writeEnv(array $extra = []): void
     {
         $lines = [
-            'REPO_PATH='.$this->repoPath,
+            'REPO_PATH='.$this->repository,
             'CODER_STATE_DIR='.$this->stateDir,
             'CODER_CHECKOUTS_DIR='.$this->checkoutsDir,
             'CODER_WORKTREE_DIR='.$this->worktreeDir,
+            'FORGE_REPO=example/repo',
             'CODER_GIT_USER_NAME=Coder Fixture',
             'CODER_GIT_USER_EMAIL=coder@example.test',
             'CODER_CLAUDE_BIN='.$this->claude,

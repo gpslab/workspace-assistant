@@ -64,6 +64,8 @@ final readonly class Config
         public string $baseBranch = 'master',
         /** Directory of per-repository coder checkouts (`CODER_CHECKOUTS_DIR`); '' means the default sibling of `repository`. */
         public string $checkoutsDir = '',
+        /** The managed repository as `owner/repo` (`FORGE_REPO`/`GITHUB_REPO`); its jobs run from `repository`, not a checkout. */
+        public string $forgeRepo = '',
     ) {
         if ($runTimeout < 1 || $leaseSeconds < 1 || $checkTimeout < 1) {
             throw new \InvalidArgumentException('Coder timeouts and leases must be positive.');
@@ -153,6 +155,7 @@ final readonly class Config
             maxConcurrentJobsPerRepository: self::optionalPositiveInt($env, 'CODER_MAX_CONCURRENT_JOBS_PER_REPOSITORY'),
             baseBranch: (string) $env->get('CODER_BASE_BRANCH', 'master'),
             checkoutsDir: rtrim($checkoutsDir, '/'),
+            forgeRepo: trim((string) $env->get('FORGE_REPO', (string) $env->get('GITHUB_REPO', '')), '/'),
         );
     }
 
