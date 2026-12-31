@@ -2024,6 +2024,83 @@ final class Store
         });
     }
 
+    /**
+     * Lease-free terminal transition for an epic-owned job. The orchestrator holds neither a worker
+     * lease nor a controller token for an epic job — the epic owns the issue — so the terminal
+     * transition is keyed by repository and issue, never by an identity. Only an active
+     * `source=epic` job matches. `done` records a merged pull request; `cancelled` records an
+     * epic-level stop (cancel, pause or block). A job that already prepared a worktree also gets its
+     * cleanup scheduled, exactly like the standalone terminal lifecycle.
+     *
+     * @return int|null the id of the terminated job, or null when the issue has no active epic job
+     */
+    public function terminateEpic(string $repository, int $issueNumber, string $state, ?int $now = null): ?int
+    {
+        if (!in_array($state, [self::DONE, self::CANCELLED], true)) {
+            throw new \InvalidArgumentException('An epic terminal transition must be done or cancelled.');
+        }
+        $now ??= time();
+
+        $terminated = $this->transaction(function (\PDO $pdo) use ($repository, $issueNumber, $state, $now): ?array {
+            $select = $pdo->prepare(
+                <<<'SQL'
+                SELECT id, worktree, diagnostics FROM coder_jobs
+                 WHERE repository = :repository AND issue_number = :issue AND source = 'epic'
+                   AND state IN ('queued', 'starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action')
+                 ORDER BY id DESC
+                 LIMIT 1
+                SQL
+            );
+            $select->execute(['repository' => $repository, 'issue' => $issueNumber]);
+            $row = $select->fetch();
+            if ($row === false) {
+                return null;
+            }
+            $jobId = (int) $row['id'];
+            $worktree = $row['worktree'] === null ? null : (string) $row['worktree'];
+            $diagnostics = json_decode((string) $row['diagnostics'], true, 512, JSON_THROW_ON_ERROR);
+            $diagnostics = is_array($diagnostics) ? $diagnostics : [];
+            $diagnostics['terminal'] = [
+                'state' => $state,
+                'reason' => $state === self::DONE ? 'merged' : 'epic stopped',
+                'at' => $now,
+            ];
+            $stmt = $pdo->prepare(
+                <<<'SQL'
+                UPDATE coder_jobs
+                   SET state = :state, diagnostics = :diagnostics, completed_at = :now, updated_at = :now,
+                       worker_id = NULL, lease_token = NULL, leased_at = NULL, heartbeat_at = NULL,
+                       lease_expires_at = NULL,
+                       controller_worker_id = NULL, controller_lease_token = NULL, controller_lease_expires_at = NULL,
+                       cancelled_at = CASE WHEN :state = 'cancelled' THEN :now ELSE cancelled_at END,
+                       cancellation_requested = CASE WHEN :state = 'cancelled' THEN 1 ELSE cancellation_requested END,
+                       cancellation_requested_at = CASE WHEN :state = 'cancelled' THEN COALESCE(cancellation_requested_at, :now) ELSE cancellation_requested_at END
+                 WHERE id = :job
+                   AND state IN ('queued', 'starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action')
+                SQL
+            );
+            $stmt->execute([
+                'state' => $state,
+                'diagnostics' => json_encode($diagnostics, JSON_THROW_ON_ERROR),
+                'now' => $now,
+                'job' => $jobId,
+            ]);
+            if ($stmt->rowCount() !== 1) {
+                return null;
+            }
+            $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE active_job_id = :job')
+                ->execute(['now' => $now, 'job' => $jobId]);
+
+            return ['id' => $jobId, 'worktree' => $worktree];
+        });
+
+        if ($terminated !== null && $terminated['worktree'] !== null && $terminated['worktree'] !== '') {
+            $this->scheduleCleanup($terminated['id'], $terminated['worktree'], $now);
+        }
+
+        return $terminated['id'] ?? null;
+    }
+
     /** Schedule, rather than perform, safe worktree cleanup after the terminal state is durable. */
     public function scheduleCleanup(int $jobId, string $path, ?int $now = null): bool
     {
@@ -2194,6 +2271,25 @@ final class Store
         $stmt->execute(['repository' => $repository, 'issue' => $issueNumber]);
 
         return $stmt->fetchColumn() !== false;
+    }
+
+    /**
+     * The latest `failed` `source=epic` job of an issue, or null. The orchestrator reads it to block
+     * the epic with the job's diagnostic reason, so a real failure is distinguishable from stagnation.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function failedEpicJob(string $repository, int $issueNumber): ?array
+    {
+        $stmt = $this->connection()->prepare(
+            "SELECT * FROM coder_jobs
+              WHERE repository = :repository AND issue_number = :issue AND source = 'epic' AND state = 'failed'
+              ORDER BY id DESC LIMIT 1"
+        );
+        $stmt->execute(['repository' => $repository, 'issue' => $issueNumber]);
+        $row = $stmt->fetch();
+
+        return $row === false ? null : self::jobRow($row);
     }
 
     /**
