@@ -772,7 +772,7 @@ final class InstallerTest extends TestCase
         [$code, , $err] = $this->install([...$this->required(), '--engine=opencod']);
 
         self::assertNotSame(0, $code);
-        self::assertStringContainsString('ENGINE=opencod is not supported (expected claude, opencode or kimi)', $err);
+        self::assertStringContainsString('ENGINE=opencod is not supported (expected claude, opencode, kimi or codex)', $err);
         self::assertFileDoesNotExist($this->root.'/.env');
     }
 

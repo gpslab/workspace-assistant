@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant;
 
+use GpsLab\WorkspaceAssistant\Codex\CodexRunner;
 use GpsLab\WorkspaceAssistant\Memory\MemoryContext;
 
 /**
@@ -12,11 +13,12 @@ use GpsLab\WorkspaceAssistant\Memory\MemoryContext;
  * The engine is a property of the instance (see {@see Config::$engine}), not of a
  * chat: it is set once in `.env` and never switched at runtime. The selection is delegated to
  * {@see EngineRunnerFactory}: this factory only resolves the instance's engine-specific settings
- * (binary, extra args, pinned model and Kimi home) into a neutral {@see EngineRunnerParams}, then
- * hands the engine name and the params to the shared registry. `claude` builds a
- * {@see ClaudeRunner}, `opencode` an {@see OpencodeRunner} and `kimi` a {@see KimiRunner}; every
- * other value is rejected by {@see Config::fromEnv()} at startup, and the factory fails loudly
- * rather than falling back to an engine the instance did not ask for.
+ * (binary, extra args, pinned model, and the Kimi/Codex login home) into a neutral
+ * {@see EngineRunnerParams}, then hands the engine name and the params to the shared registry.
+ * `claude` builds a {@see ClaudeRunner}, `opencode` an {@see OpencodeRunner}, `kimi` a
+ * {@see KimiRunner} and `codex` a {@see CodexRunner}; every other value is rejected by
+ * {@see Config::fromEnv()} at startup, and the factory fails loudly rather than falling back to an
+ * engine the instance did not ask for.
  */
 class RunnerFactory
 {
@@ -130,6 +132,31 @@ class RunnerFactory
     }
 
     /**
+     * The Codex runner for the current configuration.
+     *
+     * As on OpenCode, the topic's `$model` is a Claude Code alias and is ignored — the model of a
+     * Codex run is pinned by `CODEX_MODEL` (`-m`). `$settingsJson`, `$savedPromptHash` and
+     * `$updateOnResume` are not wired: Codex takes its system prompt from the rendered per-run home
+     * (`model_instructions_file`), which it re-reads on every run, so a resumed session applies the
+     * changed instructions itself.
+     *
+     * Like OpenCode and Kimi, Codex reads no user scope, so the memory of the instance reaches it as
+     * the injected block in the run home's `instructions.md` ({@see memory()}).
+     *
+     * @param array<string, string> $extraEnv
+     */
+    protected function createCodexRunner(string $mode, array $extraEnv, string $localeCode, bool $withAgents): CodexRunner
+    {
+        $runner = EngineRunnerFactory::create(
+            Config::ENGINE_CODEX,
+            $this->params(Config::ENGINE_CODEX, $mode, '', $extraEnv, $localeCode, $withAgents, false, null, null),
+        );
+        \assert($runner instanceof CodexRunner);
+
+        return $runner;
+    }
+
+    /**
      * The neutral params of a run of $engine, resolved from the instance configuration.
      *
      * @param array<string, string> $extraEnv
@@ -167,7 +194,7 @@ class RunnerFactory
             providerEnv: $this->config->providerEnv,
             failedRunEvidenceDays: $this->config->failedRunEvidenceDays,
             memory: $this->memory(),
-            home: $this->config->kimiHome,
+            home: $this->home($engine),
             claudeModel: $model,
         );
     }
@@ -177,6 +204,7 @@ class RunnerFactory
         return match ($engine) {
             Config::ENGINE_OPENCODE => $this->config->opencodeBin,
             Config::ENGINE_KIMI => $this->config->kimiBin,
+            Config::ENGINE_CODEX => $this->config->codexBin,
             default => $this->config->claudeBin,
         };
     }
@@ -187,6 +215,7 @@ class RunnerFactory
         return match ($engine) {
             Config::ENGINE_OPENCODE => $this->config->opencodeExtraArgs,
             Config::ENGINE_KIMI => $this->config->kimiExtraArgs,
+            Config::ENGINE_CODEX => $this->config->codexExtraArgs,
             default => array_values($this->config->claudeExtraArgs),
         };
     }
@@ -196,6 +225,17 @@ class RunnerFactory
         return match ($engine) {
             Config::ENGINE_OPENCODE => $this->config->opencodeModel,
             Config::ENGINE_KIMI => $this->config->kimiModel,
+            Config::ENGINE_CODEX => $this->config->codexModel,
+            default => '',
+        };
+    }
+
+    /** The login home of an engine that links its credentials from one (KIMI_HOME / CODEX_HOME). */
+    private function home(string $engine): string
+    {
+        return match ($engine) {
+            Config::ENGINE_KIMI => $this->config->kimiHome,
+            Config::ENGINE_CODEX => $this->config->codexHome,
             default => '',
         };
     }

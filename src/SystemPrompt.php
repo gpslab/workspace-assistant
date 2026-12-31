@@ -137,6 +137,13 @@ final class SystemPrompt
                 '{engine_subagent}' => '',
             ];
         }
+        if ($engine === Config::ENGINE_CODEX) {
+            return [
+                '{engine_session}' => 'a Codex session',
+                '{engine_review_check}' => 'the bot reads the published review after the run and does not see a body from a file (`-F body=@file`, `--input`): it repeats the turn once when an id is missing from the body',
+                '{engine_subagent}' => ' A sub-agent is called with the `spawn_agent` tool, naming the agent; wait for its result before the next step.',
+            ];
+        }
 
         return [
             '{engine_session}' => 'a Claude Code session',

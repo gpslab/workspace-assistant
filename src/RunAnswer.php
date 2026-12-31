@@ -27,9 +27,10 @@ final class RunAnswer
          */
         public readonly ?string $limitClass = null,
         /**
-         * The engine parser's error class (`KimiErrorClass` value), null when the engine reported
-         * none or the run is not an error. {@see JobRunner} reacts to `session_not_found` (drop the
-         * stored session and start a new one); every other class is only shown in the chat.
+         * The engine parser's error class (a {@see KimiErrorClass} or Codex error-class value), null
+         * when the engine reported none or the run is not an error. {@see JobRunner} reacts to
+         * `session_not_found` (drop the stored session and start a new one); every other class is
+         * only shown in the chat.
          */
         public readonly ?string $errorClass = null,
         /**

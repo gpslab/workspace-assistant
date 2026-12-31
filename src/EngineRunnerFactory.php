@@ -4,15 +4,18 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant;
 
+use GpsLab\WorkspaceAssistant\Codex\CodexRunner;
+
 /**
  * Builds the runner for an engine NAME.
  *
  * The engine is a parameter, not a {@see Config} property: the bot's {@see RunnerFactory} and the
  * coder's {@see Coder\Worker} resolve the engine name and hand it here with a neutral
  * {@see EngineRunnerParams}. The registry below is the single place that maps a name to its runner —
- * `claude` builds a {@see ClaudeRunner}, `opencode` an {@see OpencodeRunner} and `kimi` a
- * {@see KimiRunner}. Registering a new engine means adding one entry here, never editing a selection
- * `match`; an unknown name fails loudly instead of falling back to an engine nobody asked for.
+ * `claude` builds a {@see ClaudeRunner}, `opencode` an {@see OpencodeRunner}, `kimi` a
+ * {@see KimiRunner} and `codex` a {@see CodexRunner}. Registering a new engine means adding one entry
+ * here, never editing a selection `match`; an unknown name fails loudly instead of falling back to an
+ * engine nobody asked for.
  */
 final class EngineRunnerFactory
 {
@@ -28,6 +31,7 @@ final class EngineRunnerFactory
             Config::DEFAULT_ENGINE_FINGERPRINT => self::claude(...),
             Config::ENGINE_OPENCODE => self::opencode(...),
             Config::ENGINE_KIMI => self::kimi(...),
+            Config::ENGINE_CODEX => self::codex(...),
         ];
     }
 
@@ -114,6 +118,30 @@ final class EngineRunnerFactory
             kimiModel: $p->model,
             kimiHome: $p->home,
             hookShimPath: $p->hookShimPath,
+            memory: $p->memory,
+        );
+    }
+
+    private static function codex(EngineRunnerParams $p): CodexRunner
+    {
+        return new CodexRunner(
+            codexBin: $p->bin,
+            repoPath: $p->repoPath,
+            timeout: $p->timeout,
+            extraArgs: $p->extraArgs,
+            stallTimeout: $p->stallTimeout,
+            appendSystemPrompt: $p->appendSystemPrompt,
+            mode: $p->mode,
+            extraEnv: $p->extraEnv,
+            promptsDir: $p->promptsDir,
+            locale: $p->locale,
+            stateDir: $p->stateDir,
+            withAgents: $p->withAgents,
+            homeDir: $p->homeDir,
+            forge: $p->forge,
+            codexModel: $p->model,
+            codexHome: $p->home,
+            failedRunEvidenceDays: $p->failedRunEvidenceDays,
             memory: $p->memory,
         );
     }

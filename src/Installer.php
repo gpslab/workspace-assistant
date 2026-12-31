@@ -29,6 +29,10 @@ final class Installer
         'KIMI_HOME',
         'KIMI_MODEL',
         'KIMI_EXTRA_ARGS',
+        'CODEX_BIN',
+        'CODEX_HOME',
+        'CODEX_MODEL',
+        'CODEX_EXTRA_ARGS',
         'BOT_LOCALE',
         'TIMEZONE',
         'CODER_LOGINS',
@@ -71,6 +75,19 @@ final class Installer
         ."does not explicitly deny and executes whatever a Telegram message makes it do, with the rights of the bot's system "
         .'user and its forge CLI token. This is not configurable through the bot: use a dedicated unprivileged user, a narrowly '
         .'scoped forge token, and deny what a run must never do in the [[permission.rules]] of your Kimi configuration.';
+
+    /**
+     * The Codex counterpart of {@see self::KIMI_WARNING}: every `codex exec` run carries
+     * `--dangerously-bypass-approvals-and-sandbox`, so there is no stricter `CODEX_EXTRA_ARGS` value to
+     * suggest. Unlike the other engines, a Codex run has no secret guard yet: nothing scans each shell
+     * command for secrets before it runs, so only the pre-push scan stands between a prompt and a
+     * committed secret.
+     */
+    private const CODEX_WARNING = 'WARNING: Codex runs with --dangerously-bypass-approvals-and-sandbox: it approves every '
+        ."action and executes whatever a Telegram message makes it do, with the rights of the bot's system user and its forge "
+        .'CLI token. A Codex run has no secret guard yet: no hook scans each shell command for secrets before it runs, so only '
+        .'the pre-push scan remains. This is not configurable through the bot: use a dedicated unprivileged user and a narrowly '
+        .'scoped forge token.';
 
     private const DANGEROUS_FLAG = '--dangerously-skip-permissions';
 
@@ -242,6 +259,8 @@ final class Installer
             $warnings[] = self::OPENCODE_WARNING;
         } elseif (self::engineOf($values) === Config::ENGINE_KIMI) {
             $warnings[] = self::KIMI_WARNING;
+        } elseif (self::engineOf($values) === Config::ENGINE_CODEX) {
+            $warnings[] = self::CODEX_WARNING;
         } else {
             $extraArgs = $values['CLAUDE_EXTRA_ARGS'] ?? self::DANGEROUS_FLAG;
             if (in_array(self::DANGEROUS_FLAG, array_map('trim', explode(',', $extraArgs)), true)) {
@@ -332,6 +351,7 @@ final class Installer
             $key === 'REPO_PATH' && !str_starts_with($value, '/') => 'REPO_PATH: must be an absolute path (the bot resolves it relative to its own working directory).',
             $key === 'REPO_PATH' && !is_dir($value.'/.git') => "REPO_PATH={$value} does not look like a git repository.",
             $key === 'KIMI_HOME' && $engine === Config::ENGINE_KIMI && $value !== '' && !str_starts_with($value, '/') => 'KIMI_HOME: must be an absolute path (the run links its credentials, sessions and oauth to it: a relative home never works).',
+            $key === 'CODEX_HOME' && $engine === Config::ENGINE_CODEX && $value !== '' && !str_starts_with($value, '/') => 'CODEX_HOME: must be an absolute path (the run links its auth.json from it: a relative home never works).',
             $key === 'ALLOWED_USER_IDS' && preg_match('/^\d+(,\d+)*$/', $value) !== 1 => 'ALLOWED_USER_IDS: must contain only digits separated by commas (e.g. 1001,1002).',
             $key === 'FORGE' && $value !== '' && !isset(Config::DEFAULT_HOSTS[$value]) => "FORGE={$value} is not supported (expected ".implode(' or ', array_keys(Config::DEFAULT_HOSTS)).').',
             $key === 'ENGINE' && trim($value) !== '' && !in_array(trim($value), Config::ENGINES, true) => "ENGINE={$value} is not supported (expected ".Config::engineListText().').',
@@ -414,9 +434,9 @@ final class Installer
     }
 
     /**
-     * Whether the interactive mode asks for this key. The OpenCode and Kimi keys are asked only once the
-     * answers select that engine (`ENGINE` is asked before them), so an instance is not interrogated
-     * about a binary, a home and a model of an engine it will never run.
+     * Whether the interactive mode asks for this key. The OpenCode, Kimi and Codex keys are asked only
+     * once the answers select that engine (`ENGINE` is asked before them), so an instance is not
+     * interrogated about a binary, a home and a model of an engine it will never run.
      *
      * @param array<string, string> $values answers already given
      */
@@ -425,6 +445,7 @@ final class Installer
         return match ($key) {
             'OPENCODE_BIN', 'OPENCODE_MODEL', 'OPENCODE_EXTRA_ARGS' => self::engineOf($values) === Config::ENGINE_OPENCODE,
             'KIMI_BIN', 'KIMI_HOME', 'KIMI_MODEL', 'KIMI_EXTRA_ARGS' => self::engineOf($values) === Config::ENGINE_KIMI,
+            'CODEX_BIN', 'CODEX_HOME', 'CODEX_MODEL', 'CODEX_EXTRA_ARGS' => self::engineOf($values) === Config::ENGINE_CODEX,
             default => true,
         };
     }
@@ -475,6 +496,7 @@ final class Installer
         [$binKey, $binDefault] = match (self::engineOf($values)) {
             Config::ENGINE_OPENCODE => ['OPENCODE_BIN', 'opencode'],
             Config::ENGINE_KIMI => ['KIMI_BIN', 'kimi'],
+            Config::ENGINE_CODEX => ['CODEX_BIN', 'codex'],
             default => ['CLAUDE_BIN', 'claude'],
         };
         $agentBin = ($values[$binKey] ?? '') !== '' ? $values[$binKey] : $binDefault;

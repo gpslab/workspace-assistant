@@ -1,0 +1,476 @@
+<?php
+
+declare(strict_types=1);
+
+namespace GpsLab\WorkspaceAssistant\Tests\Codex;
+
+use GpsLab\WorkspaceAssistant\Codex\CodexRunner;
+use GpsLab\WorkspaceAssistant\Config;
+use GpsLab\WorkspaceAssistant\Locale;
+use GpsLab\WorkspaceAssistant\Memory\MemoryContext;
+use GpsLab\WorkspaceAssistant\RunnerFactory;
+use GpsLab\WorkspaceAssistant\RunnerState;
+use GpsLab\WorkspaceAssistant\SystemPrompt;
+use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * The Codex runner against a fake `codex` executable that replays committed JSONL. No real Codex is
+ * needed.
+ */
+#[CoversClass(CodexRunner::class)]
+final class CodexRunnerTest extends TestCase
+{
+    private string $root;
+
+    protected function setUp(): void
+    {
+        $this->root = sys_get_temp_dir().'/codex-runner-'.uniqid('', true);
+        mkdir($this->root.'/state', 0775, true);
+        mkdir($this->root.'/repo', 0775, true);
+    }
+
+    protected function tearDown(): void
+    {
+        self::removeTree($this->root);
+    }
+
+    public function testArgvHasFixedFlagsModelResumeAndExtraArgs(): void
+    {
+        $bin = $this->fake('plain.jsonl');
+        $runner = $this->runner($bin, codexModel: 'gpt-5-codex', extraArgs: ['--foo', 'bar']);
+
+        $runner->start('hello', null);
+        $this->waitDone($runner);
+
+        self::assertSame(
+            ['exec', '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox', '-m', 'gpt-5-codex', '--foo', 'bar', '--', 'hello'],
+            $this->recordedArgv(),
+        );
+    }
+
+    public function testArgvResumesAThreadAndKeepsTheSameFlags(): void
+    {
+        $bin = $this->fake('plain.jsonl');
+        $runner = $this->runner($bin, codexModel: 'gpt-5-codex');
+
+        $runner->start('hello again', 'thread-1');
+        $this->waitDone($runner);
+
+        self::assertSame(
+            ['exec', 'resume', 'thread-1', '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox', '-m', 'gpt-5-codex', '--', 'hello again'],
+            $this->recordedArgv(),
+        );
+    }
+
+    /** The factory builds a CodexRunner that launches with the fixed argv and the instance keys. */
+    public function testFactoryBuildsACodexRunnerWithTheInstanceKeys(): void
+    {
+        $bin = $this->fake('plain.jsonl');
+        $config = new Config(
+            botToken: 't',
+            allowedUserIds: [1],
+            repoPath: $this->root.'/repo',
+            forgeRepo: '',
+            claudeBin: 'claude',
+            claudeTimeout: 0,
+            claudeStallTimeout: 0,
+            claudeExtraArgs: [],
+            claudeAppendSystemPrompt: '',
+            stateDir: $this->root.'/state',
+            outboxDir: $this->root.'/state/outbox',
+            inboxDir: $this->root.'/state/inbox',
+            pollTimeout: 30,
+            gitTimeout: 30,
+            engine: Config::ENGINE_CODEX,
+            codexBin: $bin,
+            codexModel: 'gpt-5-codex',
+            codexExtraArgs: ['--foo'],
+        );
+
+        $runner = (new RunnerFactory($config, new Locale()))->create(
+            SystemPrompt::MODE_ARCH,
+            '',
+            [],
+            Locale::DEFAULT,
+            true,
+            false,
+            null,
+            null,
+        );
+
+        self::assertInstanceOf(CodexRunner::class, $runner);
+        $runner->start('hello', null);
+        while ($runner->poll() === RunnerState::Running) {
+            usleep(50000);
+        }
+
+        $argv = $this->recordedArgv();
+        self::assertSame($bin, $this->recordedBin());
+        self::assertContains('--json', $argv);
+        self::assertContains('--dangerously-bypass-approvals-and-sandbox', $argv);
+        $modelAt = array_search('-m', $argv, true);
+        self::assertIsInt($modelAt);
+        self::assertSame('gpt-5-codex', $argv[$modelAt + 1]);
+        self::assertContains('--foo', $argv);
+    }
+
+    public function testAPlainRunYieldsTheFinalTextAndSessionId(): void
+    {
+        $bin = $this->fake('plain.jsonl');
+        $runner = $this->runner($bin);
+
+        $runner->start('hello', null);
+        $this->waitDone($runner);
+
+        $result = $runner->result();
+        self::assertFalse($result->isError);
+        self::assertSame('There is one file: README.md.', $result->text);
+        self::assertSame('codex-thread-1', $result->sessionId);
+    }
+
+    /** A transient `error` event with a clean exit and a final answer is not a run failure. */
+    public function testATransientErrorEventIsNotFatal(): void
+    {
+        $bin = $this->fake('transient-error.jsonl');
+        $runner = $this->runner($bin);
+
+        $runner->start('hello', null);
+        $this->waitDone($runner);
+
+        $result = $runner->result();
+        self::assertFalse($result->isError);
+        self::assertSame('Still finished.', $result->text);
+    }
+
+    /** A failed turn surfaces its real reason as the answer and classifies the limit. */
+    public function testAFailedTurnSurfacesItsReasonAndClassifiesTheLimit(): void
+    {
+        $bin = $this->fake('turn-failed.jsonl', exitCode: 1);
+        $runner = $this->runner($bin);
+
+        $runner->start('hello', null);
+        $this->waitDone($runner);
+
+        $result = $runner->result();
+        self::assertTrue($result->isError);
+        self::assertSame('Your plan has reached its usage limit.', $result->text);
+        self::assertSame('quota', $result->limitClass);
+        self::assertSame('Your plan has reached its usage limit.', $result->errorText);
+    }
+
+    /** A non-zero exit with no final answer reports stderr and is an error. */
+    public function testANonZeroExitWithoutAResultReportsStderr(): void
+    {
+        $bin = $this->fake('thread-only.jsonl', exitCode: 2, stderr: 'codex: the model is not configured');
+        $runner = $this->runner($bin);
+
+        $runner->start('hello', null);
+        $this->waitDone($runner);
+
+        $result = $runner->result();
+        self::assertTrue($result->isError);
+        self::assertSame('codex: the model is not configured', $result->text);
+    }
+
+    /** A resume of a thread whose rollout is gone is classified `session_not_found`. */
+    public function testAMissingRolloutOnResumeIsClassifiedAsSessionNotFound(): void
+    {
+        $bin = $this->fake('no-rollout.jsonl', exitCode: 1);
+        $runner = $this->runner($bin);
+
+        $runner->start('continue', 'thread-1');
+        $this->waitDone($runner);
+
+        $result = $runner->result();
+        self::assertTrue($result->isError);
+        self::assertSame('session_not_found', $result->errorClass);
+        self::assertSame('No rollout found for thread id thread-1', $result->text);
+    }
+
+    /** The run home symlinks the login home's sessions dir, so a resume can reach the rollout. */
+    public function testSessionsAreLinkedIntoTheLoginHomeSoAResumeCanFindThem(): void
+    {
+        $loginHome = $this->root.'/login-home';
+        mkdir($loginHome, 0775, true);
+        $seen = $this->root.'/seen';
+        $bin = $this->root.'/codex';
+        file_put_contents($bin, $this->sessionFake($seen));
+        chmod($bin, 0o755);
+
+        // Run 1 writes a rollout under CODEX_HOME/sessions (the symlink) and ends with a session.
+        $first = $this->runner($bin, codexHome: $loginHome);
+        $first->start('hello', null);
+        $this->waitDone($first);
+        // The rollout landed in the login home, not in the per-run home that is removed after the run.
+        self::assertFileExists($loginHome.'/sessions/rollout-run1.jsonl');
+
+        // Run 2 resumes the first run's thread: its per-run home symlinks the same login-home
+        // sessions dir, so the rollout written by run 1 is still visible.
+        $second = $this->runner($bin, codexHome: $loginHome);
+        $second->start('continue', 'thread-1');
+        $this->waitDone($second);
+        self::assertSame('visible', (string) file_get_contents($seen));
+    }
+
+    /** The fake `codex` of {@see testSessionsAreLinkedIntoTheLoginHomeSoAResumeCanFindThem}. */
+    private function sessionFake(string $seen): string
+    {
+        return '#!'.PHP_BINARY."\n<?php\n"
+            .'$home = getenv("CODEX_HOME");'."\n"
+            .'$rollout = $home."/sessions/rollout-run1.jsonl";'."\n"
+            .'if (in_array("resume", $argv, true)) {'."\n"
+            .'    file_put_contents('.var_export($seen, true).', is_file($rollout) ? "visible" : "missing");'."\n"
+            .'    echo json_encode(["type" => "item.completed", "item" => ["type" => "agent_message", "phase" => "final_answer", "text" => "resumed"]])."\n";'."\n"
+            .'} else {'."\n"
+            .'    $sessions = $home."/sessions";'."\n"
+            .'    if (!is_dir($sessions)) { mkdir($sessions, 0700, true); }'."\n"
+            .'    file_put_contents($rollout, "rollout");'."\n"
+            .'    echo json_encode(["type" => "thread.started", "thread_id" => "thread-1"])."\n";'."\n"
+            .'    echo json_encode(["type" => "item.completed", "item" => ["type" => "agent_message", "phase" => "final_answer", "text" => "started"]])."\n";'."\n"
+            .'}'."\n"
+            .'exit(0);'."\n";
+    }
+
+    public function testThePerRunHomeIsUnderStateDirAndLinksAuthJson(): void
+    {
+        $loginHome = $this->root.'/login-home';
+        mkdir($loginHome, 0775, true);
+        file_put_contents($loginHome.'/auth.json', '{"OPENAI_API_KEY":"x"}');
+        $bin = $this->fake('plain.jsonl', sleepAfterUs: 3_000_000);
+        $runner = $this->runner($bin, codexHome: $loginHome, withAgents: true);
+
+        $runner->start('hello', null);
+        $this->waitForFile($this->doneFile());
+        $runner->poll();
+
+        $homes = glob($this->root.'/state/codex-*') ?: [];
+        self::assertCount(1, $homes);
+        $home = $homes[0].'/home';
+        // The home is under STATE_DIR (never a temp-directory fallback); the renderer test pins the
+        // "never /tmp" path itself, since this test's STATE_DIR lives under sys_get_temp_dir().
+        self::assertStringStartsWith($this->root.'/state/codex-', $home);
+        self::assertFileExists($home.'/config.toml');
+        self::assertFileExists($home.'/instructions.md');
+        self::assertFileExists($home.'/agents/critic.toml');
+        self::assertTrue(is_link($home.'/auth.json'));
+        self::assertSame($loginHome.'/auth.json', readlink($home.'/auth.json'));
+
+        $env = $this->recordedEnv();
+        self::assertSame($home, $env['CODEX_HOME']);
+
+        $runner->kill();
+    }
+
+    /** This engine reads no user scope, so the memory of the instance reaches instructions.md. */
+    public function testTheMemoryOfTheInstanceIsInjectedIntoInstructions(): void
+    {
+        $memory = $this->root.'/memory-3layer';
+        $session = $this->root.'/memory/SESSION.md';
+        mkdir(dirname($session), 0o777, true);
+        file_put_contents($session, 'the session remembers issue #188');
+        file_put_contents($memory, '#!'.PHP_BINARY."\n<?php\n".'echo "SESSION.md: '.$session.'\n";');
+        chmod($memory, 0o755);
+
+        $bin = $this->fake('plain.jsonl', sleepAfterUs: 3_000_000);
+        $runner = $this->runner($bin, memory: new MemoryContext($memory, $this->root.'/repo', 4096));
+
+        $runner->start('hello', null);
+        $this->waitForFile($this->doneFile());
+        $runner->poll();
+
+        $homes = glob($this->root.'/state/codex-*') ?: [];
+        self::assertCount(1, $homes);
+        self::assertStringContainsString('the session remembers issue #188', (string) file_get_contents($homes[0].'/home/instructions.md'));
+
+        $runner->kill();
+    }
+
+    public function testThePerRunHomeIsRemovedAfterANormalFinish(): void
+    {
+        $bin = $this->fake('plain.jsonl');
+        $runner = $this->runner($bin);
+
+        $runner->start('hello', null);
+        $this->waitDone($runner);
+
+        self::assertSame([], glob($this->root.'/state/codex-*') ?: []);
+        self::assertSame([], glob($this->root.'/state/runs/*') ?: []);
+    }
+
+    public function testPurgeRemovesDeadRunHomesAndKeepsLiveOnes(): void
+    {
+        $dead = $this->root.'/state/codex-20260101-120000-999999-abcd';
+        $live = $this->root.'/state/codex-20260101-120000-'.getmypid().'-abcd';
+        mkdir($dead, 0700, true);
+        file_put_contents($dead.'/config.toml', 'model_instructions_file = "x"');
+        mkdir($live, 0700, true);
+        file_put_contents($live.'/config.toml', 'model_instructions_file = "x"');
+
+        CodexRunner::purgeRunHomes($this->root.'/state');
+
+        self::assertDirectoryDoesNotExist($dead);
+        self::assertDirectoryExists($live);
+    }
+
+    /** @param list<string> $extraArgs */
+    private function runner(
+        string $bin,
+        string $codexModel = '',
+        int $timeout = 0,
+        int $stall = 0,
+        bool $withAgents = false,
+        array $extraArgs = [],
+        string $codexHome = '',
+        ?MemoryContext $memory = null,
+    ): CodexRunner {
+        return new CodexRunner(
+            codexBin: $bin,
+            repoPath: $this->root.'/repo',
+            timeout: $timeout,
+            extraArgs: $extraArgs,
+            stallTimeout: $stall,
+            mode: SystemPrompt::MODE_ARCH,
+            locale: new Locale(),
+            stateDir: $this->root.'/state',
+            withAgents: $withAgents,
+            homeDir: '',
+            codexModel: $codexModel,
+            codexHome: $codexHome,
+            memory: $memory,
+        );
+    }
+
+    /**
+     * A fake `codex` that records its argv and `CODEX_HOME`, replays $fixture and then optionally
+     * stays alive. The done-file is touched after the last line has been written.
+     */
+    private function fake(string $fixture, int $exitCode = 0, int $sleepAfterUs = 0, string $stderr = ''): string
+    {
+        $bin = $this->root.'/codex';
+        $fixturePath = $this->root.'/'.$fixture;
+        $this->writeFixture($fixturePath, $fixture);
+        $script = '#!'.PHP_BINARY."\n<?php\n"
+            .'file_put_contents('.var_export($this->binFile(), true).', $argv[0]);'."\n"
+            .'file_put_contents('.var_export($this->argvFile(), true).', json_encode(array_slice($argv, 1)));'."\n"
+            .'file_put_contents('.var_export($this->envFile(), true).', json_encode(["CODEX_HOME" => getenv("CODEX_HOME")]));'."\n"
+            .'$lines = file('.var_export($fixturePath, true).', FILE_IGNORE_NEW_LINES);'."\n"
+            .'foreach ($lines as $line) { fwrite(STDOUT, $line."\n"); fflush(STDOUT); }'."\n"
+            .($stderr !== '' ? 'fwrite(STDERR, '.var_export($stderr, true).');'."\n" : '')
+            .'touch('.var_export($this->doneFile(), true).');'."\n"
+            .($sleepAfterUs > 0 ? 'usleep('.$sleepAfterUs.');'."\n" : '')
+            .'exit('.$exitCode.');'."\n";
+        file_put_contents($bin, $script);
+        chmod($bin, 0o755);
+
+        return $bin;
+    }
+
+    private function writeFixture(string $path, string $name): void
+    {
+        $lines = match ($name) {
+            'plain.jsonl' => [
+                '{"type":"thread.started","thread_id":"codex-thread-1"}',
+                '{"type":"item.completed","item":{"type":"command_execution","command":"ls","exit_code":0}}',
+                '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"There is one file: README.md."}}',
+                '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5,"cached_input_tokens":2}}',
+            ],
+            'transient-error.jsonl' => [
+                '{"type":"thread.started","thread_id":"codex-thread-2"}',
+                '{"type":"error","error":{"message":"a transient tool error"}}',
+                '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Still finished."}}',
+            ],
+            'turn-failed.jsonl' => [
+                '{"type":"thread.started","thread_id":"codex-thread-3"}',
+                '{"type":"turn.failed","error":{"message":"Your plan has reached its usage limit."}}',
+            ],
+            'thread-only.jsonl' => [
+                '{"type":"thread.started","thread_id":"codex-thread-4"}',
+            ],
+            'no-rollout.jsonl' => [
+                '{"type":"thread.started","thread_id":"codex-thread-5"}',
+                '{"type":"turn.failed","error":{"message":"No rollout found for thread id thread-1"}}',
+            ],
+            default => throw new \RuntimeException("Unknown fixture {$name}."),
+        };
+        file_put_contents($path, implode("\n", $lines)."\n");
+    }
+
+    private function waitDone(CodexRunner $runner): void
+    {
+        for ($i = 0; $i < 500; ++$i) {
+            if ($runner->poll() !== RunnerState::Running) {
+                return;
+            }
+            usleep(20000);
+        }
+        self::fail('the run did not finish');
+    }
+
+    private function waitForFile(string $path): void
+    {
+        for ($i = 0; $i < 500 && !is_file($path); ++$i) {
+            usleep(10000);
+        }
+        self::assertFileExists($path);
+    }
+
+    /** @return list<string> */
+    private function recordedArgv(): array
+    {
+        /** @var list<string> $argv */
+        $argv = json_decode((string) file_get_contents($this->argvFile()), true);
+
+        return $argv;
+    }
+
+    private function recordedBin(): string
+    {
+        return (string) file_get_contents($this->binFile());
+    }
+
+    /** @return array<string, string|null> */
+    private function recordedEnv(): array
+    {
+        /** @var array<string, string|null> $env */
+        $env = json_decode((string) file_get_contents($this->envFile()), true);
+
+        return $env;
+    }
+
+    private function binFile(): string
+    {
+        return $this->root.'/bin.txt';
+    }
+
+    private function argvFile(): string
+    {
+        return $this->root.'/argv.json';
+    }
+
+    private function envFile(): string
+    {
+        return $this->root.'/env.json';
+    }
+
+    private function doneFile(): string
+    {
+        return $this->root.'/done';
+    }
+
+    private static function removeTree(string $path): void
+    {
+        if (is_link($path) || !is_dir($path)) {
+            @unlink($path);
+
+            return;
+        }
+        foreach (scandir($path) ?: [] as $entry) {
+            if ($entry === '.' || $entry === '..') {
+                continue;
+            }
+            self::removeTree($path.'/'.$entry);
+        }
+        @rmdir($path);
+    }
+}
