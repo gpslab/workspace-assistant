@@ -83,6 +83,11 @@ final class FakeCoderRunner implements AgentRunner
             // The same as `merge_default`, but against a fixture whose base branch is `main`, so the
             // worker must read `Config::$baseBranch` (never hard-code `master`) to resolve and verify it.
             $this->git(['merge', '--no-edit', 'main']);
+        } elseif ($this->mode === 'fast_forward') {
+            // Simulate the engine fast-forwarding the branch onto a newer `origin/master` without merging:
+            // the foreign base commits land ahead of any coder commit and must be skipped by the worker's
+            // fast-forward base advance, never re-validated as an unexpected author.
+            $this->git(['merge', '--ff-only', 'origin/master']);
         } elseif ($this->mode === 'merge_smuggled') {
             // Simulate the engine merging a smuggled branch (a second parent not on the base lineage):
             // branch off the base, commit anything, then merge it, so the worker's topology guard must
