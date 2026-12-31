@@ -355,6 +355,17 @@ final class Worker
                         $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Fix-run base advanced');
                     }
                 }
+                // A plain fast-forward (the engine brought the branch up to a newer base without merging)
+                // leaves foreign base commits at the base of base_head..HEAD. Advance the scope past the
+                // proven foreign prefix so reconcile never rejects them as an unexpected author, exactly
+                // like the merge advance above.
+                if ($this->fastForwardBaseHead($prepared, $tick)) {
+                    $diagnostics['base_head'] = $prepared['base_head'];
+                    // Persist the advanced scope immediately, so a crash between here and the next
+                    // reconcile cannot leave a resumed run reconciling over the foreign base commits.
+                    $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
+                    $this->persist($jobId, $lease, $diagnostics, $head, $sessionId, $path, 'Fast-forward base advanced');
+                }
                 // Untrusted engine work may switch branches or create commits with another identity.
                 $head = $this->worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
                 // Pin the gates again after untrusted engine work and before accepting its check report.
@@ -987,16 +998,42 @@ final class Worker
         // past it, using the configured base branch, the fix-run head as the pre-merge head (the coder's
         // side must survive the merge) and the stored base head as the "did not go backwards" anchor. The
         // merge is optional, so a fresh run with no merge keeps the stored base head.
-        if (!($job['fix_run_requested'] ?? false) || $storedBaseHead === null || $storedBaseHead === '') {
+        if ($storedBaseHead === null || $storedBaseHead === '') {
             return $storedBaseHead;
         }
-        $preMergeHead = $job['fix_run_head'] ?? null;
-        if (!is_string($preMergeHead) || $preMergeHead === '') {
-            return $storedBaseHead;
+        if ($job['fix_run_requested'] ?? false) {
+            $preMergeHead = $job['fix_run_head'] ?? null;
+            if (is_string($preMergeHead) && $preMergeHead !== '') {
+                $advanced = $this->worktrees->advancedMergeBase($branch, $preMergeHead, $storedBaseHead, $this->config->baseBranch, $onTick);
+                $storedBaseHead = $advanced['base_head'] ?? $storedBaseHead;
+            }
         }
-        $advanced = $this->worktrees->advancedMergeBase($branch, $preMergeHead, $storedBaseHead, $this->config->baseBranch, $onTick);
 
-        return $advanced['base_head'] ?? $storedBaseHead;
+        // A plain fast-forward (the engine brought the branch up to a newer base without merging) leaves a
+        // continuous foreign prefix at the base of base_head..HEAD. Advance past it before prepare()
+        // reconciles, so a resumed run never re-validates the foreign base commits as an unexpected author.
+        // The advance is gated on provenance and never skips a coder commit, so it is safe on every run kind.
+        return $this->worktrees->advancedFastForwardBase($branch, $storedBaseHead, $this->config->baseBranch, $onTick) ?? $storedBaseHead;
+    }
+
+    /**
+     * Advance a prepared base head past a continuous foreign fast-forward prefix (a plain fast-forward
+     * onto a newer base), so the following {@see Worktree::reconcile()} never re-validates the foreign
+     * base commits as an unexpected author. The advance is gated on provenance and refuses an
+     * engine-forged commit, so it is safe to apply on every run kind. Returns whether the base advanced.
+     *
+     * @param array{path:string, branch:string, base_head:string, created:bool} $prepared
+     * @param \Closure():void|null                                              $tick
+     */
+    private function fastForwardBaseHead(array &$prepared, ?\Closure $tick = null): bool
+    {
+        $advanced = $this->worktrees->advancedFastForwardBase($prepared['branch'], $prepared['base_head'], $this->config->baseBranch, $tick);
+        if ($advanced === null) {
+            return false;
+        }
+        $prepared['base_head'] = $advanced;
+
+        return true;
     }
 
     /**

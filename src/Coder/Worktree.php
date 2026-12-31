@@ -348,6 +348,68 @@ SHELL;
     }
 
     /**
+     * Advance the diff-scope base past a continuous foreign prefix at the base of `baseHead..HEAD`, for
+     * the plain fast-forward case: when the engine brought the branch up to a newer base without merging
+     * (a fast-forward), the foreign base commits — including operator-authored "Merge pull request …"
+     * commits — land ahead of the coder's own commits and would otherwise fail the author gate.
+     *
+     * The prefix is walked oldest-first; only a *continuous* foreign prefix is skipped, so a coder commit
+     * is never skipped and an interleaved foreign/coder range is refused (fail-closed, exactly as
+     * {@see reconcile()} rejects it). The advance is gated on provenance: the tip of the skipped prefix
+     * must be an ancestor of the controller-fetched `origin/<baseRef>` (the same property
+     * {@see verifyMergeConflictResolution()} asserts for a merge's second parent), so an engine-forged
+     * foreign commit — which is not on the base lineage — is never skipped; the advance refuses and the
+     * caller's reconcile rejects it as an unexpected author. Without a fresh `origin/<baseRef>` the
+     * ancestry check can only be false, so the advance refuses and the job fails as it does today, never
+     * silently. A range of only coder commits has no foreign prefix and does not move the base.
+     *
+     * @param string $branch   the deterministic branch (e.g. `coder/job-61`)
+     * @param string $baseHead the stored base head the run started from
+     * @param string $baseRef  the base branch ref (e.g. `master`) the controller already fetched
+     *
+     * @return string|null the advanced base head (lowercased), or null when there is nothing to advance
+     */
+    public function advancedFastForwardBase(string $branch, string $baseHead, string $baseRef, ?\Closure $onTick = null): ?string
+    {
+        $head = 'refs/heads/'.$branch;
+        // A missing branch ref (a manual `git branch -D`, or a re-cloned repository) means there is
+        // nothing to advance: fall back to the stored base head instead of a raw git fatal from the walk.
+        if (Process::run(['git', 'show-ref', '--verify', '--quiet', $head], $this->repository, 30, $this->environment, $onTick)['exit'] !== 0) {
+            return null;
+        }
+        $log = $this->git($this->repository, ['log', '--reverse', '--topo-order', '--format=%H%x09%an%x09%ae', $baseHead.'..'.$head], $onTick);
+        if ($log === '') {
+            return null;
+        }
+        $prefixTip = null;
+        $seenCoder = false;
+        foreach (explode("\n", $log) as $line) {
+            [$hash, $name, $email] = array_pad(explode("\t", $line, 3), 3, '');
+            if ($name === $this->authorName && $email === $this->authorEmail) {
+                $seenCoder = true;
+                continue;
+            }
+            // A foreign commit after a coder commit is an interleaved range, not a continuous foreign
+            // prefix at the base: refuse the advance and let reconcile() reject it.
+            if ($seenCoder) {
+                return null;
+            }
+            $prefixTip = $hash;
+        }
+        if ($prefixTip === null) {
+            // No foreign prefix (a range of only coder commits, or empty): never move the base.
+            return null;
+        }
+        // Provenance: the tip of the skipped prefix must lie on the fetched base lineage. An
+        // engine-forged commit is not an ancestor of `origin/<baseRef>`, so the advance refuses.
+        if (!$this->isAncestor($prefixTip, 'origin/'.$baseRef, $onTick)) {
+            return null;
+        }
+
+        return strtolower($prefixTip);
+    }
+
+    /**
      * @param \Closure():void|null $onTick
      */
     private function assertAncestor(string $path, string $ancestor, string $descendant, string $label, ?\Closure $onTick = null): void

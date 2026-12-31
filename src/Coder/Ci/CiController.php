@@ -563,9 +563,12 @@ final class CiController
     }
 
     /**
-     * Best-effort base pre-fetch for the finding/CI fix runs whose engine may merge the base. Unlike the
-     * merge-conflict path, the merge is optional, so a transient fetch failure is logged and the fix run
-     * still starts; the topology guard then verifies against whatever `origin/<base>` is present.
+     * Best-effort base pre-fetch for the finding/CI fix runs whose engine may merge the base, and the
+     * same fetch anchor behind the fast-forward base advance (the worker verifies a skipped foreign
+     * prefix against a fresh `origin/<base>`). Unlike the merge-conflict path, the merge is optional, so
+     * a transient fetch failure is logged and the fix run still starts; the topology guard then verifies
+     * against whatever `origin/<base>` is present. Without a fresh ref the ancestry check can only be
+     * false, so the advance refuses and the job fails as it does today, never silently.
      */
     private function prefetchBase(string $repository, string $worktree): void
     {
