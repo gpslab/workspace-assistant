@@ -66,6 +66,12 @@ final readonly class ReviewController
      */
     public function collect(int $jobId, string $collectedHead, array $findings, ?string $reviewBody = null, ?string $runId = null): void
     {
+        $job = $this->store->job($jobId);
+        if ($job !== null && ($job['source'] ?? Store::SOURCE_STANDALONE) === Store::SOURCE_EPIC) {
+            // Epic jobs are handed off to the epic orchestrator after their draft pull request is
+            // published: the standalone trusted review loop never collects findings on them.
+            throw new \RuntimeException('The standalone review loop never collects findings on an epic job.');
+        }
         foreach ($findings as $finding) {
             $this->assertFindingTrusted($finding);
         }
@@ -103,6 +109,11 @@ final readonly class ReviewController
         $job = $this->store->job($request->jobId);
         if ($job === null) {
             throw new \RuntimeException('The coder review job disappeared.');
+        }
+        if (($job['source'] ?? Store::SOURCE_STANDALONE) === Store::SOURCE_EPIC) {
+            // The epic orchestrator owns the epic task's review lifecycle; the standalone trusted loop
+            // never touches an epic job (its own REQUEST_CHANGES drives an epic fix run instead).
+            throw new \RuntimeException('The standalone review loop never touches an epic job.');
         }
         if (in_array($job['state'], [Store::DONE, Store::CANCELLED], true)) {
             return $job['state'];

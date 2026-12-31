@@ -238,6 +238,25 @@ final class ReviewControllerTest extends PublicationTestCase
         $this->reviewController()->collect($request->jobId, $request->head, [$finding]);
     }
 
+    public function testCollectRejectsAnEpicJob(): void
+    {
+        $request = $this->job(source: Store::SOURCE_EPIC);
+        $finding = Finding::fromGitHub(Finding::SOURCE_REVIEW, '42', 'reviewer', 'body', null, null, $request->head, $request->head, $request->head);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('never collects findings on an epic job');
+        $this->reviewController()->collect($request->jobId, $request->head, [$finding]);
+    }
+
+    public function testPollRejectsAnEpicJob(): void
+    {
+        $request = $this->job(source: Store::SOURCE_EPIC);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('never touches an epic job');
+        $this->reviewController()->poll($request);
+    }
+
     public function testCollectRejectsAManualReviewWithoutTheAuthenticatedMarker(): void
     {
         $request = $this->job();
