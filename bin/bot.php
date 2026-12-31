@@ -48,6 +48,7 @@ try {
             new Coder\Store($coderStateDir),
             new GhClient($config->forgeOwners, timeout: $config->coderIntake->requestTimeoutSeconds),
             reactor: $reactor,
+            git: $git,
         );
     }
     $coderController = $config->forge === Config::FORGE_GITHUB

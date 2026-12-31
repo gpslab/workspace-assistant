@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace GpsLab\WorkspaceAssistant\Coder;
 
 use GpsLab\WorkspaceAssistant\Coder\Github\GithubClient;
+use GpsLab\WorkspaceAssistant\GitManager;
 use GpsLab\WorkspaceAssistant\Log;
 
 /**
@@ -29,6 +30,7 @@ final class IntakeController
         private readonly IntakeApi $github,
         ?\Closure $clock = null,
         private readonly ?GithubClient $reactor = null,
+        private readonly ?GitManager $git = null,
     ) {
         $this->clock = $clock ?? static fn (): float => microtime(true);
     }
@@ -202,6 +204,13 @@ final class IntakeController
             'label_event_id' => (string) $eventId,
             'approved_by' => $this->config->trustedAuthor,
         ];
+        // Refresh the shared checkout before a fresh job is admitted: the worker runs against this
+        // checkout's HEAD, so a stale HEAD (behind a just-merged base) would start the job from an old
+        // base. Best-effort — a failed pull is logged, never thrown, and never blocks admission.
+        $pullError = '';
+        if ($this->git !== null && !$this->git->pullRebase($pullError)) {
+            Log::line("warning: coder intake refresh failed for {$repository}#{$number}: {$pullError}");
+        }
         $created = false;
         if ($previous !== null && in_array($previous['state'], [Store::CANCELLED, Store::FAILED, Store::DONE], true)) {
             // A fresh trusted label event is an explicit author retry, never revival of processed keys.

@@ -196,7 +196,7 @@ final class Bot implements LoopControl
         $this->runLifecycle = new RunLifecycle($config, $db, $git, $this->delivery, $this->locale, $this->epicCard, $notifier, $this->runResult, $this->dirtyTree, $this->orchestrator, $this->secretBlocker, $github);
         $this->compactFlow = new CompactFlow($config, $db, $tg, $git, $sessionFiles, $this->delivery, $this->locale, $this->dirtyTree, $this->runState, $this->jobRunner, $this->kimiGate);
         $this->coderIntake = $coderIntake ?? ($github instanceof IntakeApi && $config->coderIntake->routing->coderRepositories() !== []
-            ? new IntakeController($config->coderIntake, new CoderStore($config->stateDir), $github)
+            ? new IntakeController($config->coderIntake, new CoderStore($config->stateDir), $github, git: $this->git)
             : null);
         // The controller pass is composed by the entry point (bin/bot.php), where the Env with the
         // coder/reviewer credentials is available, and injected here; the Bot loop only drives it.
