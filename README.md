@@ -11,8 +11,8 @@
   <em>An <a href="EPICS.md">epic</a> from start to finish: design → issues → pull requests → review → merge → final check.</em>
 </p>
 
-A Telegram bot that turns chat messages into runs of the engine CLI (Claude Code by default, OpenCode or
-Kimi Code when `ENGINE` selects them) inside a git repository, the *managed repository*. It is meant to
+A Telegram bot that turns chat messages into runs of the engine CLI (Claude Code by default, OpenCode,
+Kimi Code or Codex when `ENGINE` selects them) inside a git repository, the *managed repository*. It is meant to
 be a knowledge base: a repository of documents that you edit through chat, not a code base. You write to
 the bot from your phone; the message goes to the engine CLI in the context of the managed repository, the
 changes are committed and pushed automatically (unless `AUTO_COMMIT=0`), and the reply contains a link to
@@ -136,7 +136,8 @@ In an epic it runs as a step of the final check, on the merged PR diffs.
 - PHP 8.4+ with the extensions `curl`, `pdo_sqlite`, `pcntl` (and `posix`).
 - Claude Code CLI, authenticated for the account you want to use. With `ENGINE=opencode` the
   [OpenCode CLI](https://opencode.ai) is used instead, see [OpenCode](#opencode); with `ENGINE=kimi` the
-  Kimi Code CLI (`kimi`) is used instead, see [Kimi](#kimi).
+  Kimi Code CLI (`kimi`) is used instead, see [Kimi](#kimi); with `ENGINE=codex` the
+  [Codex CLI](https://github.com/openai/codex) (`codex`) is used instead, see [Codex](#codex).
 - git with access to the workspace's remote (for example an SSH key).
 - [GitHub CLI](https://cli.github.com/) (`gh`), authenticated with `gh auth login` as the user that
   runs the bot. Both Claude (issues, pull requests) and the bot itself (epic polling) call it.
@@ -215,6 +216,34 @@ against Kimi Code **2.7.2** (its `wire.jsonl` protocol version `1.5`).
   a run and are the only thing that can deny a call. See [Security](#security).
 - The `KIMI_*` keys, the installer questions and the checks are in [INSTALL.md](INSTALL.md#kimi); how the
   prompt is assembled on Kimi is in [PROMPTS.md](PROMPTS.md).
+
+### Codex
+
+`ENGINE=codex` runs every request through the [Codex CLI](https://github.com/openai/codex) (`codex`)
+instead of Claude Code. The engine is chosen in `.env` and needs a bot restart; with the default
+`ENGINE=claude` the `CODEX_*` keys are ignored. Verified against Codex **0.180.0** (its
+`codex exec --json` event stream is undocumented upstream, so a newer version works only once it has
+been verified against that format).
+
+- `CODEX_MODEL` is the model of every run, passed as `-m`; with it empty the model of the engine's own
+  configuration applies. `/model` is read-only, and `CLAUDE_MODELS` and `MODEL_EPIC_*` do not apply: the
+  bot logs one line at startup naming each of those keys that is set.
+- Chat and `/compact` work. The secret guard, the issue-creation gate and the review gate are wired
+  through Codex's native hooks rendered in the per-run home; the epics are not wired yet.
+- Every run is approved automatically (Codex's `--dangerously-bypass-approvals-and-sandbox`), with no
+  equivalent of a stricter `CODEX_EXTRA_ARGS`. See [Security](#security).
+- Every run gets its own home under the state directory (`state/codex-<runId>/home/`), never under the
+  system temp dir: Codex refuses its helper binaries when `CODEX_HOME` resolves there. The `auth.json`
+  and `sessions/` of the login home (`CODEX_HOME`, default `~/.codex`) are linked into the run home,
+  never copied.
+- Memory of the instance: a Codex run reads no user scope, so the hooks and the `~/.claude/CLAUDE.md`
+  that give a Claude Code run its memory are out of reach. With `MEMORY_3LAYER_BIN` set the bot injects
+  the same memory block as on OpenCode and Kimi, into the run home's `instructions.md`. See
+  [INSTALL.md](INSTALL.md#memory) and [PROMPTS.md](PROMPTS.md#memory).
+- Changing `CODEX_MODEL` starts a new session, like changing `ENGINE`.
+
+The keys, the installer questions and the checks are in [INSTALL.md](INSTALL.md#codex); how the prompt
+is assembled on Codex is in [PROMPTS.md](PROMPTS.md).
 
 ### Recommended
 
@@ -465,6 +494,9 @@ remote shell for everyone in `ALLOWED_USER_IDS`.
 - **With `ENGINE=kimi` the same holds by construction as well**: `kimi -p` runs under `auto` permission, so
   every run is approved automatically except for what the `[[permission.rules]]` of your Kimi
   configuration deny, and no `KIMI_EXTRA_ARGS` value makes it stricter.
+- **With `ENGINE=codex` the same holds by construction as well**: `codex exec` runs under
+  `--dangerously-bypass-approvals-and-sandbox`, so every run is approved automatically and no
+  `CODEX_EXTRA_ARGS` value makes it stricter.
 - With the default `AUTO_COMMIT=1` every successful run is committed and pushed to the current branch
   automatically with no review (see [How it works](#how-it-works)), including edits to persona and
   locale files. With `AUTO_COMMIT=0` nothing is committed or pushed by the bot.

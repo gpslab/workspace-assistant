@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Tests;
 
+use GpsLab\WorkspaceAssistant\Config;
 use GpsLab\WorkspaceAssistant\PromptFiles;
 use GpsLab\WorkspaceAssistant\SystemPrompt;
 use PHPUnit\Framework\TestCase;
@@ -25,6 +26,54 @@ final class PromptsDocTest extends TestCase
         self::assertStringContainsString(count($files) - 6 .' texts', $doc);
         self::assertStringContainsString('6 built-in agents', $doc);
         self::assertStringContainsString('The '.count(PromptFiles::CONTRACT).' names', $doc);
+    }
+
+    public function testCodexAssemblyIsDocumented(): void
+    {
+        $doc = (string) file_get_contents(dirname(__DIR__).'/PROMPTS.md');
+
+        // #403: the Codex prompt assembly (model_instructions_file) and the AGENTS.md coexistence are
+        // part of the Assembly section, and the engine tokens name the Codex wording.
+        self::assertStringContainsString('model_instructions_file', $doc);
+        self::assertStringContainsString('`AGENTS.md` is still loaded', $doc);
+        self::assertStringContainsString('`ENGINE=codex`: `a Codex session`', $doc);
+    }
+
+    public function testCodexDocsDoNotClaimCodexHasNoStopHook(): void
+    {
+        $root = dirname(__DIR__);
+
+        // #403: Codex has a continuable Stop hook (wired in #402), so the review status is enforced
+        // in-run, and only the epics are not wired yet. The docs must not claim otherwise, and the
+        // claim must match the code (`Config::hasContinuableStopHook()` is true on Codex).
+        self::assertTrue(self::codexConfig()->hasContinuableStopHook(), 'Codex must have a continuable Stop hook');
+
+        foreach (['README.md', 'INSTALL.md', '.claude-docs/internals.md', '.claude-docs/index.md'] as $file) {
+            $doc = (string) file_get_contents($root.'/'.$file);
+            self::assertStringNotContainsString('Codex has no Stop hook', $doc, $file);
+            self::assertStringNotContainsString('the review gate and the epics are not wired yet', $doc, $file);
+        }
+    }
+
+    private static function codexConfig(): Config
+    {
+        return new Config(
+            botToken: 't',
+            allowedUserIds: [1],
+            repoPath: '/',
+            forgeRepo: '',
+            claudeBin: 'claude',
+            claudeTimeout: 0,
+            claudeStallTimeout: 0,
+            claudeExtraArgs: [],
+            claudeAppendSystemPrompt: '',
+            stateDir: '',
+            outboxDir: '',
+            inboxDir: '',
+            pollTimeout: 0,
+            gitTimeout: 0,
+            engine: Config::ENGINE_CODEX,
+        );
     }
 
     public function testWrongPlaceholderIsReported(): void

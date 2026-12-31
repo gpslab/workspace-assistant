@@ -10,9 +10,10 @@ use PHPUnit\Framework\TestCase;
 /**
  * Guards the entry-point docs (README.md, AGENTS.md) against engine-specific wording on the generic path.
  *
- * The generic path describes one mechanism that any of the three engines — Claude Code, OpenCode, Kimi
- * Code — can take, so a claim that the product *is* Claude Code, that `claude -p` runs the message, or
- * that a chat topic is a Claude session is false for the other two engines. Each pair below pins one such
+ * The generic path describes one mechanism that any of the four engines — Claude Code, OpenCode, Kimi
+ * Code, Codex — can take, so a claim that the product *is* Claude Code, that `claude -p` runs the
+ * message, or that a chat topic is a Claude session is false for the other three engines. Each pair
+ * below pins one such
  * stale literal; the test asserts only the absence of the exact phrase, so any engine-neutral rewording
  * passes and reverting a fix reds the test.
  */
