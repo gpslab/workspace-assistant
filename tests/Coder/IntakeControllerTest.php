@@ -324,7 +324,8 @@ final class IntakeControllerTest extends TestCase
         exec('git -C '.escapeshellarg($pusher).' config user.email p@p.p');
         exec('git -C '.escapeshellarg($pusher).' config user.name pusher');
         exec('git -C '.escapeshellarg($pusher).' checkout -q -b side');
-        file_put_contents($pusher.'/side.md', 'x');
+        // Unique content: each call produces a distinct side commit, so the remote really advances.
+        file_put_contents($pusher.'/side.md', uniqid('side-', true));
         exec('git -C '.escapeshellarg($pusher).' add -A');
         exec('git -C '.escapeshellarg($pusher).' commit -qm side-work');
         exec('git -C '.escapeshellarg($pusher).' checkout -q master');
