@@ -60,11 +60,11 @@ abstract class PublicationTestCase extends TestCase
     /**
      * @param array<string, mixed> $extraDiagnostics
      */
-    protected function job(string $path = 'src/change.txt', string $content = "safe change\n", ?PublicationRequest $retryOf = null, array $extraDiagnostics = []): PublicationRequest
+    protected function job(string $path = 'src/change.txt', string $content = "safe change\n", ?PublicationRequest $retryOf = null, array $extraDiagnostics = [], string $source = Store::SOURCE_STANDALONE): PublicationRequest
     {
         $diagnostics = ['prompt' => 'Implement fixture'];
         if ($retryOf === null) {
-            $id = $this->store->enqueue('acme/repo', 'pending', 7, diagnostics: $diagnostics, now: 100);
+            $id = $this->store->enqueue('acme/repo', 'pending', 7, diagnostics: $diagnostics, now: 100, source: $source);
         } else {
             $id = $this->store->retryIntake(
                 $retryOf->jobId, 'standalone-issue:7:label-event:retry-'.$retryOf->jobId, $retryOf->branch, $diagnostics, now: 100,

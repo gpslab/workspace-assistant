@@ -117,7 +117,14 @@ load-bearing: by the time intake polls the labelled issue, the epic job already 
 enqueues no duplicate `standalone` job. Intake skips any issue whose latest job is `source=epic` — a
 source invariant, not an author gate — because the orchestrator applies the labels under the bot's own
 `gh` identity, which coincides with `CODER_INTAKE_AUTHOR`; the exclusion holds even after the epic job
-has ended, so a terminal epic job is never turned into a standalone retry. While
+has ended, so a terminal epic job is never turned into a standalone retry. The controller publishes the
+epic job's draft pull request with the same push + draft-PR primitive as standalone, but with no
+`coder:*` label change, no comment and no `waiting_ci_review` transition — `ControllerDriver::controllerJobs()`
+excludes `source=epic` jobs, so the standalone CI/review/terminal lifecycle never runs on them, and the
+job stays in `awaiting_action` until the orchestrator terminates it. The orchestrator is the only actor
+that adds/removes `coder:*` labels on the epic issue: it set `coder:do-it` + `coder:in-progress` at
+enqueue, and it removes `coder:in-progress` when it sees the PR (`prState != NO_PR`), which is what lets
+the merge gate pass. While
 `CODER_MULTI_REPO_READY` is off (the default), the orchestrator keeps the loud stop: it blocks the
 task with a clear reason and applies no labels, so a partial deploy neither spawns jobs the
 single-repository worker cannot yet run nor labels an issue into duplicate ownership.

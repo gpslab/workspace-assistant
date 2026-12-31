@@ -41,6 +41,40 @@ final class PublicationController
     /** @return array{pull_request:array<string, mixed>, response:array<string, mixed>} */
     public function publish(PublicationRequest $request, string $title, string $body): array
     {
+        $pr = $this->pushAndCreateDraftPr($request, $title, $body);
+        $number = self::prNumber($pr);
+        $this->setLifecycleLabel($request, self::IN_PROGRESS, true);
+        $this->setLifecycleLabel($request, self::DO_IT, false);
+        $response = $this->respond($request, "Draft pull request #{$number} is ready for review orchestration.");
+        if (!$this->store->transitionToWaitingCiReview($request->jobId, $request->workerId, $this->controllerToken($request), ($this->clock)())) {
+            throw new \RuntimeException('The controller lease was lost after publication; reconciliation is required before continuing.');
+        }
+
+        return ['pull_request' => $pr, 'response' => $response];
+    }
+
+    /**
+     * Publish only the push and the draft pull request, under the coder identity. Unlike
+     * {@see self::publish()} this never touches lifecycle labels, posts no comment and advances no
+     * state: the epic orchestrator owns the epic task's labels and terminal lifecycle, and the epic job
+     * stays in `awaiting_action` until it is terminated.
+     *
+     * @return array{pull_request:array<string, mixed>}
+     */
+    public function publishEpic(PublicationRequest $request, string $title, string $body): array
+    {
+        return ['pull_request' => $this->pushAndCreateDraftPr($request, $title, $body)];
+    }
+
+    /**
+     * The shared publication primitive for both sources: push the deterministic branch, then create (or
+     * reconcile) the draft pull request and reconcile its title/body. Each write is idempotent through
+     * {@see self::operation()}, so a crash between the push and the pull request re-runs it safely.
+     *
+     * @return array<string, mixed>
+     */
+    private function pushAndCreateDraftPr(PublicationRequest $request, string $title, string $body): array
+    {
         $this->gate($request);
         $prefix = $this->prefix($request);
         $this->operation($request, IdentityRouter::PUSH, $prefix.':push', ['head' => $request->head],
@@ -82,7 +116,8 @@ final class PublicationController
             },
         );
         $number = self::prNumber($pr);
-        $pr = $this->operation($request, IdentityRouter::PR_UPDATE, $prefix.':draft-update', ['number' => $number, 'title' => $title, 'body' => $body],
+
+        return $this->operation($request, IdentityRouter::PR_UPDATE, $prefix.':draft-update', ['number' => $number, 'title' => $title, 'body' => $body],
             function () use ($request, $number, $title, $body): ?array {
                 $current = $this->github(IdentityRouter::PR_FIND)->pullRequest($this->repository($request), $number);
                 if ($current === null) {
@@ -94,14 +129,6 @@ final class PublicationController
             },
             fn (): array => $this->github(IdentityRouter::PR_UPDATE)->updateDraftPullRequest($this->repository($request), $number, $title, $body),
         );
-        $this->setLifecycleLabel($request, self::IN_PROGRESS, true);
-        $this->setLifecycleLabel($request, self::DO_IT, false);
-        $response = $this->respond($request, "Draft pull request #{$number} is ready for review orchestration.");
-        if (!$this->store->transitionToWaitingCiReview($request->jobId, $request->workerId, $this->controllerToken($request), ($this->clock)())) {
-            throw new \RuntimeException('The controller lease was lost after publication; reconciliation is required before continuing.');
-        }
-
-        return ['pull_request' => $pr, 'response' => $response];
     }
 
     public function markReady(PublicationRequest $request): void

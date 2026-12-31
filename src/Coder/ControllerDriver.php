@@ -217,6 +217,21 @@ final class ControllerDriver
                 }
             }
         }
+        foreach ($this->epicJobs() as $job) {
+            if ($processed >= $this->config->maxJobs || ($this->clock)() >= $deadline) {
+                break;
+            }
+            ++$processed;
+            try {
+                $this->publishEpic($this->publicationRequest($job), $job);
+            } catch (\Throwable $e) {
+                // A transient epic publish failure is bounded by the retry ceiling; a permanent
+                // refusal is handled inside publishEpic() and never reaches here. Either way the job
+                // is never cancelled with a comment or label change: the orchestrator owns those.
+                Log::line("warning: coder epic job {$job['id']} publish failed: ".$e->getMessage());
+                $this->publishEpicFailure($job, $e);
+            }
+        }
         foreach ($this->controllerJobs() as $job) {
             if ($processed >= $this->config->maxJobs || ($this->clock)() >= $deadline) {
                 break;
@@ -392,6 +407,72 @@ final class ControllerDriver
             $this->refuse($request, $e->reason);
 
             return;
+        }
+    }
+
+    /**
+     * Publish an epic job's draft pull request and leave it: only the push + draft PR, with no label
+     * change, no comment and no state transition. The orchestrator owns the epic task's labels and
+     * terminal lifecycle, so this is the whole controller-side responsibility for an epic job. A
+     * permanent publication refusal terminates the job without labels or a comment, so it stops
+     * consuming the shared budget ahead of standalone work.
+     *
+     * @param array<string, mixed> $job
+     */
+    private function publishEpic(PublicationRequest $request, array $job): void
+    {
+        $this->renew($job);
+        $repository = (string) $job['repository'];
+        $number = $job['issue_number'];
+        if (!is_int($number)) {
+            throw new \RuntimeException('An epic coder publication requires an issue.');
+        }
+        $issue = $this->clients->polling()->issue($repository, $number);
+        $title = (string) ($issue['title'] ?? "Implement {$repository}#{$number}");
+        $body = $this->prBody($job, $repository, $number);
+        try {
+            $this->publication->publishEpic($request, $title, $body);
+            unset($this->publishFailures[$job['id']]);
+        } catch (PublicationRefused $e) {
+            $this->refuseEpic($job, $e->reason);
+        }
+    }
+
+    /**
+     * Bound a transient epic publish failure by the same consecutive retry ceiling as standalone
+     * publication; exhausting it terminates the job without labels or a comment.
+     *
+     * @param array<string, mixed> $job
+     */
+    private function publishEpicFailure(array $job, \Throwable $e): void
+    {
+        $this->store->recordRetry($job['id'], 'controller epic publish: '.$e->getMessage(), ['at' => ($this->clock)()]);
+        $failures = ($this->publishFailures[$job['id']] ?? 0) + 1;
+        $this->publishFailures[$job['id']] = $failures;
+        if ($failures >= $this->config->maxAttempts) {
+            $this->refuseEpic($job, self::REFUSAL_RETRY_CEILING);
+        }
+    }
+
+    /**
+     * Terminate a refused epic job without touching its labels or posting a comment, so it leaves
+     * {@see self::epicJobs()} and stops consuming the shared budget. The orchestrator owns the epic
+     * task's labels and comments; the recorded terminal reason is all it needs to block the task.
+     *
+     * @param array<string, mixed> $job
+     */
+    private function refuseEpic(array $job, string $reason): void
+    {
+        unset($this->publishFailures[$job['id']]);
+        if (!$this->store->terminate(
+            $job['id'],
+            (int) $job['controller_worker_id'],
+            $this->controllerToken($job),
+            Store::CANCELLED,
+            $reason,
+            ($this->clock)(),
+        )) {
+            throw new \RuntimeException('The epic controller lease was lost before terminal release.');
         }
     }
 
@@ -577,9 +658,36 @@ final class ControllerDriver
         $jobs = [];
         foreach ([Store::AWAITING_ACTION, Store::WAITING_CI_REVIEW] as $state) {
             foreach ($this->store->jobs($state) as $job) {
-                if ($job['controller_worker_id'] !== null) {
+                // Epic jobs are handed off to the orchestrator after their draft PR is published: the
+                // standalone controller never drives CI, readiness, review or the terminal lifecycle on
+                // them. Their draft PR is published by the separate {@see self::epicJobs()} pass.
+                if ($job['controller_worker_id'] !== null && ($job['source'] ?? Store::SOURCE_STANDALONE) !== Store::SOURCE_EPIC) {
                     $jobs[] = $job;
                 }
+            }
+        }
+        usort($jobs, static fn (array $a, array $b): int => [$a['controller_lease_expires_at'] ?? 0, $a['id']]
+            <=> [$b['controller_lease_expires_at'] ?? 0, $b['id']]);
+
+        return $jobs;
+    }
+
+    /**
+     * Epic-owned jobs awaiting their draft pull request, least-recently-renewed first. The standalone
+     * controller publishes only the push + draft PR for these (no labels, comment or transition), then
+     * leaves the job in `awaiting_action` for the orchestrator to terminate. `controllerJobs()` excludes
+     * them, so the standalone CI/review/terminal lifecycle never touches an epic job.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function epicJobs(): array
+    {
+        $jobs = [];
+        foreach ($this->store->jobs(Store::AWAITING_ACTION) as $job) {
+            if ($job['controller_worker_id'] !== null && ($job['source'] ?? Store::SOURCE_STANDALONE) === Store::SOURCE_EPIC
+                && $job['pull_request_number'] === null
+                && ($job['diagnostics']['local_result']['kind'] ?? null) === 'publication_request') {
+                $jobs[] = $job;
             }
         }
         usort($jobs, static fn (array $a, array $b): int => [$a['controller_lease_expires_at'] ?? 0, $a['id']]

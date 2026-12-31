@@ -360,6 +360,17 @@ final class GatesTest extends TestCase
         self::assertSame([], $this->gh->merged);
     }
 
+    public function testMergeGateOpensWhenInProgressIsRemoved(): void
+    {
+        // The orchestrator removes `coder:in-progress` once the epic PR exists; the merge gate no longer
+        // returns WAIT and opens the merge.
+        $withLabel = self::pr('a#1', ['labels' => [Orchestrator::LABEL_IN_PROGRESS]]);
+        self::assertSame('wait', MergeGate::decide($withLabel, 'h1')['action']);
+
+        $removed = $withLabel->withoutLabel(Orchestrator::LABEL_IN_PROGRESS);
+        self::assertSame('merge', MergeGate::decide($removed, 'h1')['action']);
+    }
+
     /**
      * @return array<string, array{string}>
      */
