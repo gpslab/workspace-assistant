@@ -825,6 +825,71 @@ final class OrchestratorTest extends TestCase
         self::assertSame([$jobId], array_column($store->jobs(), 'id'), 'a failed label write must not enqueue a second epic job');
     }
 
+    /** An epic task whose hot review requested changes: `$reviewedOnHead` says whether the review sits on the current head. */
+    private function requestChanges(string $head, bool $reviewedOnHead, string $reviewHead): TaskState
+    {
+        return new TaskState(
+            'b#2',
+            prState: 'open',
+            prNumber: 5,
+            head: $head,
+            checks: 'green',
+            mergeable: 'true',
+            lastActivityAt: $this->now - 3600,
+            epicReviewedHead: $reviewedOnHead,
+            epicVerdict: 'CHANGES_REQUESTED',
+            epicReviewHead: $reviewHead,
+        );
+    }
+
+    /** Park an epic job in `awaiting_action` at `$head`, as the controller leaves it after publishing the draft PR. */
+    private function epicJobAwaitingAction(Store $store, string $head): int
+    {
+        $store->registerWorker(1, $this->now);
+        $jobId = $store->enqueue('anime-db/b', 'coder/issue-2', 2, diagnostics: ['epic' => 'epic', 'task' => 'b#2'], source: Store::SOURCE_EPIC, now: $this->now);
+        $lease = $store->assign(1, 300, $this->now);
+        self::assertNotNull($lease);
+        $store->updateContext($jobId, 1, $lease['lease_token'], currentHead: $head, diagnostics: [
+            'epic' => 'epic', 'task' => 'b#2', 'local_result' => ['kind' => 'publication_request', 'lease_generation' => $lease['lease_generation']],
+        ], now: $this->now + 1);
+        $store->transition($jobId, Store::AWAITING_ACTION, 1, $lease['lease_token'], $this->now + 2);
+
+        return $jobId;
+    }
+
+    public function testRequestChangesOnTheCurrentHeadDrivesAnEpicFixRun(): void
+    {
+        $store = $this->coderStore();
+        $jobId = $this->epicJobAwaitingAction($store, 'h1');
+        $this->gh->states['b#2'] = $this->requestChanges('h1', reviewedOnHead: true, reviewHead: 'h1');
+
+        $this->orchestrator(coderStore: $store)->poll();
+
+        $job = $store->job($jobId);
+        self::assertNotNull($job);
+        self::assertSame(Store::RUNNING, $job['state'], 'REQUEST_CHANGES on the current head drives the coder\'s epic fix run.');
+        self::assertTrue($job['fix_run_requested']);
+        self::assertSame('h1', $job['fix_run_head']);
+        self::assertSame('epic', $job['fix_run_evidence']['kind'] ?? null);
+        self::assertSame('h1', $job['fix_run_evidence']['head'] ?? null);
+        self::assertSame('epic', $job['fix_run_evidence']['epic'] ?? null);
+        self::assertSame('request_changes', $job['diagnostics']['epic_review']['verdict'] ?? null);
+        // The head the review requested changes on is not offered for review again.
+        self::assertSame(0, $this->reviewCount());
+    }
+
+    public function testTheFixRunNewHeadIsReReviewed(): void
+    {
+        $store = $this->coderStore();
+        $this->epicJobAwaitingAction($store, 'h2');
+        // The fix run produced h2; the review that requested changes still sits on h1.
+        $this->gh->states['b#2'] = $this->requestChanges('h2', reviewedOnHead: false, reviewHead: 'h1');
+
+        $this->orchestrator(coderStore: $store)->poll();
+
+        self::assertContains(['epic', 'review', 'b#5'], $this->enqueued, 'The fix run\'s new head is re-reviewed.');
+    }
+
     public function testReadyTaskInCoderRepositoryIsBlockedWithoutLabelsWhenDispatchIsOff(): void
     {
         $this->gh->states['a#1'] = $this->pr('a#1', 'merged');

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Epic;
 
+use GpsLab\WorkspaceAssistant\Coder\EpicFixRunPrompt;
 use GpsLab\WorkspaceAssistant\Coder\Routing;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Database;
@@ -263,6 +264,10 @@ final class Orchestrator
         if ($gates->run($slug, $states, $snap['master'], $busy, $reviewPrs)) {
             $acted ??= 'other';
         }
+        // After the review ceiling (which blocks the third REQUEST_CHANGES): drive the coder's epic
+        // fix run for a REQUEST_CHANGES that sits on the current head. The ceiling has already marked a
+        // task that reached the cap as blocked, so it is never handed a further fix run here.
+        $this->requestEpicFixRuns($slug, $states);
 
         $after = $this->fingerprint($states, $snap['master']);
         if (!$busy) {
@@ -450,6 +455,62 @@ final class Orchestrator
             diagnostics: ['epic' => $slug, 'task' => $task],
             source: Store::SOURCE_EPIC,
             now: $now,
+        );
+    }
+
+    /**
+     * Drive the coder's epic fix run for a task whose hot review requested changes on the current head.
+     * The epic job that executed the task is found by `(repository, issue)` and re-leased through the
+     * worker's durable fix-run machinery; the prompt source is the only difference from a standalone
+     * fix run. The request is idempotent: once the job is `running` (or its head has moved on) the
+     * lookup no longer matches, so a repeated poll never re-requests the same round.
+     *
+     * @param array<string, TaskState> $states
+     */
+    private function requestEpicFixRuns(string $slug, array $states): void
+    {
+        if ($this->coderStore === null) {
+            return;
+        }
+        foreach ($this->db->epicTasks($slug) as $task) {
+            if ($task['status'] === 'blocked') {
+                continue;
+            }
+            $s = $states[$task['task']] ?? null;
+            if ($s === null || $s->epicVerdict !== 'CHANGES_REQUESTED' || $s->prNumber === null
+                || $s->epicReviewHead === null || $s->head === null || $s->epicReviewHead !== $s->head) {
+                continue;
+            }
+            $number = $this->owners->parse($task['task'])[2];
+            if ($number === null) {
+                continue;
+            }
+            $this->requestEpicFixRun($slug, $this->owners->slug($task['task']), $number, $s->head);
+        }
+    }
+
+    /**
+     * Request the epic fix run for the issue's active `source=epic` job, only while the job is still
+     * parked in `awaiting_action` on the exact head the review requested changes on.
+     */
+    private function requestEpicFixRun(string $slug, string $repository, int $number, string $head): void
+    {
+        $job = $this->coderStore?->jobForIssue($repository, $number);
+        if ($job === null || ($job['source'] ?? null) !== Store::SOURCE_EPIC
+            || $job['state'] !== Store::AWAITING_ACTION
+            || !is_string($job['current_head'] ?? null)
+            || !hash_equals(strtolower($job['current_head']), strtolower($head))) {
+            return;
+        }
+        $diagnostics = $job['diagnostics'];
+        $diagnostics['epic_review'] = ['verdict' => 'request_changes', 'head' => $head, 'at' => ($this->now ?? time(...))()];
+        $this->coderStore->requestEpicFixRun(
+            $job['id'],
+            $head,
+            ['kind' => EpicFixRunPrompt::KIND, 'head' => $head, 'epic' => $slug],
+            $diagnostics,
+            'Epic review: request_changes',
+            ($this->now ?? time(...))(),
         );
     }
 
