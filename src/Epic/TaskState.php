@@ -81,6 +81,14 @@ final class TaskState
         return new self(...[...get_object_vars($this), 'labels' => [...$this->labels, $label]]);
     }
 
+    public function withoutLabel(string $label): self
+    {
+        return new self(...[...get_object_vars($this), 'labels' => array_values(array_filter(
+            $this->labels,
+            static fn (string $l): bool => $l !== $label,
+        ))]);
+    }
+
     public function withMergeable(string $mergeable): self
     {
         return new self(...[...get_object_vars($this), 'mergeable' => $mergeable]);

@@ -807,6 +807,12 @@ final class GhClient implements Forge, IntakeApi
         $this->gh(['issue', 'edit', (string) $number, '--repo', "{$owner}/{$repo}", '--add-label', $label]);
     }
 
+    public function removeLabel(string $task, string $label): void
+    {
+        [$owner, $repo, $number] = $this->split($task);
+        $this->gh(['issue', 'edit', (string) $number, '--repo', "{$owner}/{$repo}", '--remove-label', $label]);
+    }
+
     public function markReady(string $task, int $pr): void
     {
         $repo = $task;
