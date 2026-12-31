@@ -9,6 +9,7 @@ use GpsLab\WorkspaceAssistant\BuiltinAgents;
 use GpsLab\WorkspaceAssistant\ClaudeErrorText;
 use GpsLab\WorkspaceAssistant\Coder\Process;
 use GpsLab\WorkspaceAssistant\Config;
+use GpsLab\WorkspaceAssistant\Epic\Run;
 use GpsLab\WorkspaceAssistant\FailedRunEvidence;
 use GpsLab\WorkspaceAssistant\FileSystem\Removal;
 use GpsLab\WorkspaceAssistant\GitHooks;
@@ -16,6 +17,8 @@ use GpsLab\WorkspaceAssistant\InstanceAgents;
 use GpsLab\WorkspaceAssistant\Locale;
 use GpsLab\WorkspaceAssistant\Log;
 use GpsLab\WorkspaceAssistant\Memory\MemoryContext;
+use GpsLab\WorkspaceAssistant\ReviewCommitHook;
+use GpsLab\WorkspaceAssistant\ReviewStatusHook;
 use GpsLab\WorkspaceAssistant\RunAnswer;
 use GpsLab\WorkspaceAssistant\RunnerState;
 use GpsLab\WorkspaceAssistant\SecretScanner;
@@ -30,10 +33,11 @@ use GpsLab\WorkspaceAssistant\TurnRecord;
  *
  * Every run gets its own home (`state/codex-<runId>/home/`) passed as `CODEX_HOME`, mode 0700. The
  * renderer writes `config.toml` (with the `model_instructions_file` pointer), `instructions.md`
- * (the assembled system prompt), `hooks.json` (empty: no gate or guard yet) and `agents/*.toml`;
- * `auth.json` is a symlink into the login home (`CODEX_HOME`, default `~/.codex`), so the
- * credential is never copied. The home is never under the system temp dir: Codex refuses to create
- * its helper binaries when `CODEX_HOME` resolves there.
+ * (the assembled system prompt), `hooks.json` (empty for an arch/compact run; a review run carries
+ * its Stop hook and its commit hook, see {@see ReviewStatusHook::codexHooksJson()}) and
+ * `agents/*.toml`; `auth.json` is a symlink into the login home (`CODEX_HOME`, default `~/.codex`),
+ * so the credential is never copied. The home is never under the system temp dir: Codex refuses to
+ * create its helper binaries when `CODEX_HOME` resolves there.
  *
  * The model is pinned by the instance ({@see Config::$codexModel}, passed as `-m`); the `$model` of
  * a {@see JobRunner::launchJob()} call is a Claude Code alias and is deliberately ignored. A resumed
@@ -102,7 +106,7 @@ final class CodexRunner implements AgentRunner
 
     private ?string $promptHash = null;
 
-    /** The turn of the finished run, for a check the Bot runs after it ({@see AgentRunner::turnRecord()}). */
+    /** The turn of the finished run, from its `--json` stdout ({@see AgentRunner::turnRecord()}). */
     private ?TurnRecord $turnRecord = null;
 
     /**
@@ -343,9 +347,9 @@ final class CodexRunner implements AgentRunner
      * instance's extra arguments, then `--` with the prompt last.
      *
      * The prompt is chat input: it goes after the end-of-options marker so a message starting with
-     * `-` / `--` is never parsed as a codex flag. There is deliberately no hook-trust bypass flag:
-     * this PR renders no hooks (see {@see CodexConfigRenderer::HOOKS_FILE}), and the trust bypass
-     * arrives together with the hooks of issues #2 and #3.
+     * `-` / `--` is never parsed as a codex flag. A review run renders its hooks into the run home's
+     * `hooks.json` (see {@see CodexConfigRenderer::HOOKS_FILE}), and this run runs under the
+     * approvals/sandbox bypass, so there is no hook-trust bypass flag.
      *
      * @return list<string>
      */
@@ -461,6 +465,7 @@ final class CodexRunner implements AgentRunner
             $dir.'/'.CodexConfigRenderer::INSTRUCTIONS_FILE,
             $builtinAgents,
             $instanceAgents,
+            $this->hooksJson(),
         );
 
         foreach ($renderer->render($warnings) as $relative => $content) {
@@ -484,6 +489,30 @@ final class CodexRunner implements AgentRunner
 
         $this->linkAuth($dir);
         $this->linkSessions($dir);
+    }
+
+    /**
+     * The `hooks.json` content of this run: empty, except for a review-mode chat run, which carries
+     * the review Stop hook and the review commit hook of the Claude Code in-run path. An epic review
+     * run (the signal env is set) keeps no Stop hook — its verdict and coverage are the signal's job
+     * — exactly as {@see JobRunner::launchJob()} wires Claude Code. The Stop hook is pointed at the
+     * bot's captured `codex exec --json` stdout (the same source {@see self::turnRecord()} reads),
+     * never at Codex's `transcript_path`; the commit hook is attached only when launchJob() marked
+     * the run with {@see ReviewCommitHook::ENABLED_ENV}.
+     */
+    private function hooksJson(): string
+    {
+        $isEpic = (string) ($this->extraEnv[Run::SIGNAL_ENV] ?? '') !== '';
+        if ($this->mode !== SystemPrompt::MODE_REVIEW || $isEpic) {
+            return "{}\n";
+        }
+
+        $json = ReviewStatusHook::codexHooksJson($this->stateDir, $this->forge, $this->files[1]);
+        if (($this->extraEnv[ReviewCommitHook::ENABLED_ENV] ?? '') === '1') {
+            $json = ReviewCommitHook::addTo($json, $this->stateDir);
+        }
+
+        return $json."\n";
     }
 
     /** The login home of the Codex CLI the run links `auth.json` and `sessions` from. */
@@ -752,8 +781,9 @@ final class CodexRunner implements AgentRunner
     private function buildResult(int $exit): RunAnswer
     {
         $turn = CodexJsonlParser::parse($this->lines);
-        // The same turn in the neutral shape the Bot's post-run checks work on: Codex has no Stop
-        // hook, so what the record carries (the shell calls and the final text) is all they get.
+        // The same turn in the neutral shape the review status check works on, built from the bot's
+        // own `--json` stdout (never from Codex's `transcript_path`). The review Stop hook enforces
+        // the status in-run; the record remains for a diagnostic of the finished turn.
         $this->turnRecord = TurnRecord::fromToolCalls($turn->toolCalls, $turn->finalText);
 
         $engineError = $turn->error ?? (trim($this->stderr) !== '' ? trim($this->stderr) : null);

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace GpsLab\WorkspaceAssistant;
 
 use GpsLab\WorkspaceAssistant\Coder\Review\ReviewMarker;
+use GpsLab\WorkspaceAssistant\Codex\CodexJsonlParser;
 use GpsLab\WorkspaceAssistant\Epic\ColdFindings;
 
 /**
@@ -178,6 +179,24 @@ final class ReviewStatusHook
         }
 
         return new TurnRecord($calls, $finalText);
+    }
+
+    /**
+     * The record of a turn of a Codex `--json` run: the shell calls of the stream (the PR activity
+     * and the review publication the check reads) and the final text carried by the hook input's
+     * `last_assistant_message` (never Codex's `transcript_path`, a different internal schema).
+     *
+     * The parser reads the whole stream, so a continued turn — a blocked Stop hook that made Codex
+     * answer again within the same `turn.started`/`turn.completed` pair — accumulates the shell
+     * calls of both answers and the last answer's verdict: the continuation is not counted by the
+     * `turn.started` events.
+     *
+     * @param list<string> $jsonLines the `codex exec --json` stdout lines of the run
+     * @param string       $finalText the reply of the turn: `last_assistant_message` of the hook input
+     */
+    public static function codexTurnRecord(array $jsonLines, string $finalText = ''): TurnRecord
+    {
+        return TurnRecord::fromToolCalls(CodexJsonlParser::parse($jsonLines)->toolCalls, $finalText);
     }
 
     /**
@@ -758,6 +777,28 @@ final class ReviewStatusHook
             .escapeshellarg(dirname(__DIR__).'/bin/review-stop-hook.php').' '
             .escapeshellarg($stateDir).' '
             .escapeshellarg('--forge='.$forge);
+
+        return (string) json_encode(
+            ['hooks' => ['Stop' => [['hooks' => [['type' => 'command', 'command' => $command]]]]]],
+            JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR,
+        );
+    }
+
+    /**
+     * The `hooks.json` of a Codex review run: the same Stop hook as {@see settingsJson()}, but pointed
+     * at the bot's captured `codex exec --json` stdout ($jsonStdoutPath) instead of Codex's
+     * `transcript_path`. Codex reads the same Claude-compatible hook structure, so the rest of the
+     * file (the review commit hook, {@see ReviewCommitHook::addTo()}) is added by that method.
+     */
+    public static function codexHooksJson(string $stateDir, string $forge, string $jsonStdoutPath): string
+    {
+        // `--json-stdout=` is how the hook tells a Codex call from a Claude one: Codex does not parse
+        // its own `transcript_path` (a different schema), so the turn record comes from this file.
+        $command = escapeshellarg(PHP_BINARY).' '
+            .escapeshellarg(dirname(__DIR__).'/bin/review-stop-hook.php').' '
+            .escapeshellarg($stateDir).' '
+            .escapeshellarg('--forge='.$forge).' '
+            .escapeshellarg('--json-stdout='.$jsonStdoutPath);
 
         return (string) json_encode(
             ['hooks' => ['Stop' => [['hooks' => [['type' => 'command', 'command' => $command]]]]]],

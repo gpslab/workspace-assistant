@@ -10,8 +10,9 @@ namespace GpsLab\WorkspaceAssistant\Codex;
  * Pure: it returns the contents the runner places in its isolated `CODEX_HOME` and writes to disk
  * itself. No file is written and no process is started. The run home has four artefacts:
  * `config.toml` (the `model_instructions_file` pointer), `instructions.md` (the assembled system
- * prompt), `hooks.json` (empty for now: no gate or guard is wired, see issues #2 and #3) and
- * `agents/<name>.toml` (the bot's built-in and the instance's agents).
+ * prompt), `hooks.json` (empty by default; a review run carries its Stop hook and its commit hook,
+ * see {@see ReviewStatusHook::codexHooksJson()}) and `agents/<name>.toml` (the bot's built-in and
+ * the instance's agents).
  *
  * The `auth.json` of the logged-in home is not part of this data: the runner symlinks it into the
  * run home so the credential is never copied.
@@ -43,12 +44,14 @@ final class CodexConfigRenderer
      * @param list<CodexAgent> $overrides        the agents the instance defines itself
      *                                           ({@see \GpsLab\WorkspaceAssistant\InstanceAgents});
      *                                           an override shadows a built-in of the same name
+     * @param string           $hooksJson        the complete `hooks.json` content; `"{}\n"` by default
      */
     public function __construct(
         private readonly string $systemPrompt,
         private readonly string $instructionsPath,
         private readonly array $builtinAgents,
         private readonly array $overrides,
+        private readonly string $hooksJson = "{}\n",
     ) {
     }
 
@@ -65,7 +68,7 @@ final class CodexConfigRenderer
         $files = [
             self::CONFIG_FILE => $this->configToml(),
             self::INSTRUCTIONS_FILE => $this->systemPrompt."\n",
-            self::HOOKS_FILE => "{}\n",
+            self::HOOKS_FILE => $this->hooksJson,
         ];
         foreach ($this->agents() as $name => $agent) {
             $files[self::AGENTS_DIR.'/'.$name.'.toml'] = $this->agentToml($agent);

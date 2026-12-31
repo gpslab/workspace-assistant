@@ -36,6 +36,19 @@ final class CodexConfigRendererTest extends TestCase
         self::assertSame("{}\n", $files['hooks.json']);
     }
 
+    public function testAHooksJsonOverrideIsWrittenVerbatim(): void
+    {
+        $files = (new CodexConfigRenderer(
+            'the system prompt',
+            self::INSTRUCTIONS_PATH,
+            [],
+            [],
+            "{\"hooks\":{\"Stop\":[{\"hooks\":[]}]}}\n",
+        ))->render();
+
+        self::assertSame("{\"hooks\":{\"Stop\":[{\"hooks\":[]}]}}\n", $files['hooks.json']);
+    }
+
     public function testBuiltinAndOverrideAgentsAreBothRenderedAsToml(): void
     {
         $files = $this->render(

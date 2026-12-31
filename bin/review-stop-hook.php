@@ -8,8 +8,11 @@ use GpsLab\WorkspaceAssistant\Epic\ColdFindings;
 use GpsLab\WorkspaceAssistant\Epic\Run;
 
 /*
- * Stop hook of review mode (see ReviewStatusHook). Called by claude, not by the bot:
- * php bin/review-stop-hook.php <STATE_DIR> [--forge=<FORGE>], with the Stop event JSON on stdin.
+ * Stop hook of review mode (see ReviewStatusHook). Called by claude and by codex, not by the bot:
+ * php bin/review-stop-hook.php <STATE_DIR> [--forge=<FORGE>] [--json-stdout=<FILE>], with the Stop
+ * event JSON on stdin. A Claude call reads its stream-json `transcript_path`; a Codex call passes
+ * `--json-stdout=<FILE>` (the bot's captured `codex exec --json` stdout) and never parses its own
+ * `transcript_path` (a different internal schema).
  *
  * Fail-open: any hook error lets the turn go (exit 0), but it is written to
  * <STATE_DIR>/review-hook.log — it is not lost silently. stdout carries only the decision
@@ -33,9 +36,14 @@ try {
 $stateDir = rtrim((string) ($argv[1] ?? ''), '/');
 // Only selects the reason text; a missing or unknown value means github (older settings keep working).
 $forge = Config::FORGE_GITHUB;
+// A Codex call passes the bot's captured `codex exec --json` stdout; a Claude call does not. The
+// turn record is then built from that file (see CodexJsonlParser), never from `transcript_path`.
+$jsonStdoutPath = '';
 foreach (array_slice($argv ?? [], 2) as $arg) {
     if ($arg === '--forge='.Config::FORGE_GITLAB) {
         $forge = Config::FORGE_GITLAB;
+    } elseif (str_starts_with($arg, '--json-stdout=')) {
+        $jsonStdoutPath = substr($arg, strlen('--json-stdout='));
     }
 }
 $log = static function (string $line) use ($stateDir): void {
@@ -80,8 +88,17 @@ try {
     }
 
     // The turn as the check reads it: the Bash calls of the last turn with the outcome of each and the
-    // reply. Shared with the Bot's post-run check of an engine without Stop hooks (see JobRunner).
-    $turn = ReviewStatusHook::turnRecord($lines, ReviewStatusHook::replyOf($input));
+    // reply. Shared with the Bot's post-run check of an engine without Stop hooks (see JobRunner). A
+    // Codex call reads the bot's `--json` stdout (the same source the Bot's own turnRecord() uses);
+    // a Claude call reads its stream-json transcript.
+    if ($jsonStdoutPath !== '') {
+        $jsonLines = is_file($jsonStdoutPath)
+            ? (file($jsonStdoutPath, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [])
+            : [];
+        $turn = ReviewStatusHook::codexTurnRecord($jsonLines, ReviewStatusHook::replyOf($input));
+    } else {
+        $turn = ReviewStatusHook::turnRecord($lines, ReviewStatusHook::replyOf($input));
+    }
 
     $decision = ReviewStatusHook::decideTurn($turn, ($input['stop_hook_active'] ?? false) === true, $ids, $markerRunId, $markerShas);
     $log("{$sessionId} {$decision}");

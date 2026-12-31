@@ -8,6 +8,7 @@ use GpsLab\WorkspaceAssistant\Codex\CodexRunner;
 use GpsLab\WorkspaceAssistant\Config;
 use GpsLab\WorkspaceAssistant\Locale;
 use GpsLab\WorkspaceAssistant\Memory\MemoryContext;
+use GpsLab\WorkspaceAssistant\ReviewCommitHook;
 use GpsLab\WorkspaceAssistant\RunnerFactory;
 use GpsLab\WorkspaceAssistant\RunnerState;
 use GpsLab\WorkspaceAssistant\SystemPrompt;
@@ -127,6 +128,21 @@ final class CodexRunnerTest extends TestCase
         self::assertFalse($result->isError);
         self::assertSame('There is one file: README.md.', $result->text);
         self::assertSame('codex-thread-1', $result->sessionId);
+    }
+
+    /** The turn record comes from the bot's own `--json` stdout, never from Codex's `transcript_path`. */
+    public function testTurnRecordIsBuiltFromTheJsonStdout(): void
+    {
+        $bin = $this->fake('plain.jsonl');
+        $runner = $this->runner($bin);
+
+        $runner->start('hello', null);
+        $this->waitDone($runner);
+
+        $turn = $runner->turnRecord();
+        self::assertNotNull($turn);
+        self::assertSame(['ls'], $turn->commands());
+        self::assertSame('There is one file: README.md.', $turn->finalText);
     }
 
     /** A transient `error` event with a clean exit and a final answer is not a run failure. */
@@ -296,6 +312,42 @@ final class CodexRunnerTest extends TestCase
 
         self::assertSame([], glob($this->root.'/state/codex-*') ?: []);
         self::assertSame([], glob($this->root.'/state/runs/*') ?: []);
+    }
+
+    /** A review run renders its Stop hook and its commit hook into the run home's `hooks.json`. */
+    public function testAReviewRunRendersItsStopHookAndCommitHook(): void
+    {
+        $bin = $this->fake('plain.jsonl', sleepAfterUs: 3_000_000);
+        $runner = new CodexRunner(
+            codexBin: $bin,
+            repoPath: $this->root.'/repo',
+            timeout: 0,
+            extraArgs: [],
+            stallTimeout: 0,
+            mode: SystemPrompt::MODE_REVIEW,
+            extraEnv: [ReviewCommitHook::ENABLED_ENV => '1'],
+            locale: new Locale(),
+            stateDir: $this->root.'/state',
+            withAgents: false,
+            homeDir: '',
+            codexModel: '',
+            codexHome: '',
+        );
+
+        $runner->start('review pr', null);
+        $this->waitForFile($this->doneFile());
+        $runner->poll();
+
+        $homes = glob($this->root.'/state/codex-*') ?: [];
+        self::assertCount(1, $homes);
+        $hooks = json_decode((string) file_get_contents($homes[0].'/home/hooks.json'), true);
+        self::assertIsArray($hooks);
+        $stop = $hooks['hooks']['Stop'][0]['hooks'][0]['command'] ?? '';
+        self::assertStringContainsString('bin/review-stop-hook.php', $stop);
+        self::assertStringContainsString('--json-stdout=', $stop);
+        self::assertSame('Bash', $hooks['hooks']['PreToolUse'][0]['matcher'] ?? null);
+
+        $runner->kill();
     }
 
     public function testPurgeRemovesDeadRunHomesAndKeepsLiveOnes(): void
