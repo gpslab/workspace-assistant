@@ -290,8 +290,8 @@ What differs from a Claude instance:
   configuration applies. `/model` is read-only, and `CLAUDE_MODELS`, `MODEL_EPIC_*` and a `--model` in
   `CLAUDE_EXTRA_ARGS` do not apply; the keys that are set are named in one startup log line. Changing
   `CODEX_MODEL` starts a new session, like changing `ENGINE`.
-- **Chat and `/compact` work.** The secret guard and the issue-creation gate are wired through Codex's
-  native hooks (the `hooks.json` of the per-run home); the review gate and the epics are not wired yet.
+- **Chat and `/compact` work.** The secret guard, the issue-creation gate and the review gate are wired
+  through Codex's native hooks (the `hooks.json` of the per-run home); the epics are not wired yet.
 - **Deployment prerequisite.** The Codex CLI must be installed and ChatGPT-authorized on the host that
   runs the bot. Run `codex login` as the bot's user so `auth.json` is written to the login home
   (`CODEX_HOME`, default `~/.codex`); the bot never logs in for you. `CODEX_HOME` must be an
@@ -314,8 +314,10 @@ What differs from a Claude instance:
   of its own, so the instance's own agents are rendered too (the same `.claude/agents/`,
   `.agents/agents/` and `~/.claude/agents/` as on OpenCode). Codex has no per-tool allowlist, so an
   agent's `tools:` maps to nothing and the renderer logs a warning for it.
-- Codex has no Stop hook, so the review decision is taken after the run (`repeatReviewRun`), exactly as
-  on OpenCode and Kimi.
+- Codex's Stop hook can continue a `codex exec` turn, so a review run's status is enforced in-run by the
+  review `Stop` hook exactly as on Claude Code; the after-the-run repeat used on OpenCode and Kimi
+  (`repeatReviewRun`) does not run here. `review` and `epic_review` runs also carry the review commit
+  hook.
 - `CLAUDE_TIMEOUT` and `CLAUDE_STALL_TIMEOUT` bound a Codex run as well. The stall timer stops counting
   after the run has launched its first sub-agent: Codex runs sub-agents in the background and stdout
   stays silent while they work.

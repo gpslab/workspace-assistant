@@ -228,8 +228,8 @@ been verified against that format).
 - `CODEX_MODEL` is the model of every run, passed as `-m`; with it empty the model of the engine's own
   configuration applies. `/model` is read-only, and `CLAUDE_MODELS` and `MODEL_EPIC_*` do not apply: the
   bot logs one line at startup naming each of those keys that is set.
-- Chat and `/compact` work. The secret guard and the issue-creation gate are wired through Codex's
-  native hooks rendered in the per-run home; the review gate and the epics are not wired yet.
+- Chat and `/compact` work. The secret guard, the issue-creation gate and the review gate are wired
+  through Codex's native hooks rendered in the per-run home; the epics are not wired yet.
 - Every run is approved automatically (Codex's `--dangerously-bypass-approvals-and-sandbox`), with no
   equivalent of a stricter `CODEX_EXTRA_ARGS`. See [Security](#security).
 - Every run gets its own home under the state directory (`state/codex-<runId>/home/`), never under the

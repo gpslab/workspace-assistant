@@ -31,7 +31,7 @@ wires the secret guard and the PM gate — such a change carries `module:engine-
 | `module:engine-claude`  | Claude Code adapter: `ClaudeRunner.php`, `ClaudeCodeTranscriptReader.php`, `ClaudeErrorText.php`        |
 | `module:engine-opencode`| OpenCode adapter: `OpencodeRunner.php`, `src/Opencode/*`, `opencode-plugin/`                            |
 | `module:engine-kimi`    | Kimi adapter: `KimiRunner.php`, `src/Kimi/*`, `bin/kimi-hook.php`                                       |
-| `module:engine-codex`   | Codex adapter: `CodexRunner.php`, `src/Codex/*`, `bin/codex-subagent-hook.php`                          |
+| `module:engine-codex`   | Codex adapter: `src/Codex/*`, `bin/codex-subagent-hook.php`                                            |
 | `module:coder`          | Standalone coder: `src/Coder/*`, `bin/coder-targeted-check.php`                                         |
 | `module:epics`          | `src/Epic/*`, `EditStatus.php`                                                                          |
 | `module:queue`          | `src/Queue/*`, `JobRunner.php`, `JobLauncher.php`, `RunState.php`, `RunResult.php`, `RunOutcome.php`, `CompactFlow.php`, `RunKind.php` |

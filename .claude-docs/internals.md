@@ -343,15 +343,18 @@ a set `CLAUDE_MODELS` or `MODEL_EPIC_*` is named in one startup log line, since 
   same masked evidence in `<STATE_DIR>/failed-runs/` through `FailedRunEvidence`.
 - Gates and the guard go through the native hooks of `hooks.json`: a `PreToolUse` `Bash` hook runs the
   secret guard on every run, and a gated run adds the PM gate and the `SubagentStart` / `SubagentStop`
-  recorders, all fail-closed (`onFailure: block`). The gate kind comes from the run environment
-  (`PmGateHook::KIND_ENV` / `RUN_ENV`, set by `JobRunner` for a gated run), and a gated run also pins
-  `max_concurrent_threads_per_session = 1`: the PM contract is strictly sequential, but Codex runs
-  sub-agents in parallel by default, so the pin lets the gate verify the serial start/stop sequence. The
-  gate counts stages from two sources — the session rollout (`transcript_path` of the `PreToolUse` input)
-  and the per-run side file the Subagent hooks write — joined by the sub-agent thread id
-  (`CodexHistoryReader`).
-- Review status: Codex has no Stop hook, so `JobRunner::repeatReviewRun()` takes the decision after the
-  run, exactly as on OpenCode and Kimi.
+  recorders, all fail-closed (`onFailure: block`); a `review` run also adds the review `Stop` hook and
+  the review commit hook, which an `epic_review` run carries too. The gate kind comes from the run
+  environment (`PmGateHook::KIND_ENV` / `RUN_ENV`, set by `JobRunner` for a gated run), and a gated run
+  also pins `max_concurrent_threads_per_session = 1`: the PM contract is strictly sequential, but Codex
+  runs sub-agents in parallel by default, so the pin lets the gate verify the serial start/stop
+  sequence. The gate counts stages from two sources — the session rollout (`transcript_path` of the
+  `PreToolUse` input) and the per-run side file the Subagent hooks write — joined by the sub-agent
+  thread id (`CodexHistoryReader`).
+- Review status: Codex's Stop hook can continue a `codex exec` turn, so a review run carries the review
+  `Stop` hook (`ReviewStatusHook::codexStopHookCommand`, reading the bot's `--json` stdout) as on Claude
+  Code, and `repeatReviewRun()` is skipped (`Config::hasContinuableStopHook()`). `review` and
+  `epic_review` runs also carry the review commit hook.
 - The stall timer is suspended after the first `spawn_agent` of a run: Codex runs sub-agents in the
   background and stdout stays silent while they work, so silence stops meaning "hung".
 - A failure is classified by `CodexLimit` (plan/quota wording before the shared rate-limit wording) and
