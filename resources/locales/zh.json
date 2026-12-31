@@ -51,6 +51,7 @@
     "epicrun.signal_invalid": "⚠️ 史诗运行 {slug} 失败：信号无效 — {error}",
     "epicrun.tails_ceiling": "史诗 {slug}：不再开始第三轮后续任务，信号中的额外任务已丢弃（上限 — {rounds} 轮）。",
     "epicrun.task_not_in_epic": "任务 {ref} 不属于该史诗",
+    "gate.epic_fix_stalled": "\"{task}：编码器没有生成新提交，因此审查意见尚未处理 — 任务已停止（blocked）。怎么办：手动处理这些意见后 /epic resume？\"",
     "gate.review_failed": "{task}：同一 head 上的史诗审查失败了 {count} 次，其间没有成功的审查 — 任务已停止（blocked）。原因见史诗的 failures.log；请修复原因后 /epic resume。",
     "gate.review_already_published": "{task}：史诗审查已发布在 head {head} 上（运行已发布，随后在写入信号文件之前死亡）— head 保持已审查状态，不会重新入队。信号在审查之外本会做的事情（新增任务、hold、blocked、done）会丢失。",
     "gate.review_approved_after_death": "{task}：head {head} 的史诗审查为 APPROVED（运行已发布，随后在写入信号文件之前死亡）— 应用覆盖率以打开合并门，head 不会重新入队。信号在审查之外本会做的事情（新增任务、hold、blocked、done）会丢失。",

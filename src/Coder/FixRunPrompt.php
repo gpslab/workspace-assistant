@@ -40,8 +40,11 @@ final class FixRunPrompt
             // The worker owns the merge commit, so the merge-conflict prompt carries no engine commit
             // instruction: the engine resolves the markers and stages, never commits the merge itself.
             return self::mergeConflictPrompt($job, $evidence);
+        } elseif ($kind === EpicFixRunPrompt::KIND) {
+            // The epic fix run prompt already carries its own commit instruction.
+            return EpicFixRunPrompt::build($job, $evidence);
         } else {
-            throw new \RuntimeException('A fix run requires stored CI or finding evidence.');
+            throw new \RuntimeException('A fix run requires stored CI, finding, merge-conflict or epic evidence.');
         }
 
         return $prompt."\n\n".self::commitSubjectInstruction($job);

@@ -51,6 +51,7 @@
     "epicrun.signal_invalid": "⚠️ A execução do épico {slug} falhou: o sinal é inválido — {error}",
     "epicrun.tails_ceiling": "Épico {slug}: a terceira rodada de tarefas de acompanhamento não começa, as tarefas extras do sinal foram descartadas (limite — {rounds} rodadas).",
     "epicrun.task_not_in_epic": "a tarefa {ref} não faz parte do épico",
+    "gate.epic_fix_stalled": "\"{task}: o coder não criou um novo commit, então as observações da revisão não foram tratadas — a tarefa foi parada (blocked). O que fazer: analisar os comentários manualmente e /epic resume?\"",
     "gate.review_failed": "{task}: a revisão do épico do pull request falhou {count} vezes no mesmo head sem uma revisão bem-sucedida no meio — a tarefa foi parada (blocked). O motivo está em failures.log do épico; corrija a causa e /epic resume.",
     "gate.review_already_published": "{task}: a revisão do épico já está publicada no head {head} (a execução a publicou e morreu antes de escrever o arquivo de sinal) — o head permanece revisado e não é recolocado na fila. O que o sinal teria feito além da revisão (tarefas adicionadas, hold, blocked, done) é perdido.",
     "gate.review_approved_after_death": "{task}: a revisão do épico do head {head} está APROVADA (a execução a publicou e morreu antes de escrever o arquivo de sinal) — a cobertura é aplicada para abrir a porta de mesclagem e o head não é recolocado na fila. O que o sinal teria feito além da revisão (tarefas adicionadas, hold, blocked, done) é perdido.",
