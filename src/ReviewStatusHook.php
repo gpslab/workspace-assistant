@@ -785,23 +785,29 @@ final class ReviewStatusHook
     }
 
     /**
-     * The `hooks.json` of a Codex review run: the same Stop hook as {@see settingsJson()}, but pointed
-     * at the bot's captured `codex exec --json` stdout ($jsonStdoutPath) instead of Codex's
-     * `transcript_path`. Codex reads the same Claude-compatible hook structure, so the rest of the
-     * file (the review commit hook, {@see ReviewCommitHook::addTo()}) is added by that method.
+     * The Stop hook command of a Codex review run: the same script as {@see settingsJson()}, but
+     * pointed at the bot's captured `codex exec --json` stdout ($jsonStdoutPath) instead of Codex's
+     * `transcript_path`. `--json-stdout=` is how the hook tells a Codex call from a Claude one: Codex
+     * does not parse its own `transcript_path` (a different schema), so the turn record comes from
+     * this file.
      */
-    public static function codexHooksJson(string $stateDir, string $forge, string $jsonStdoutPath): string
+    public static function codexStopHookCommand(string $stateDir, string $forge, string $jsonStdoutPath): string
     {
-        // `--json-stdout=` is how the hook tells a Codex call from a Claude one: Codex does not parse
-        // its own `transcript_path` (a different schema), so the turn record comes from this file.
-        $command = escapeshellarg(PHP_BINARY).' '
+        return escapeshellarg(PHP_BINARY).' '
             .escapeshellarg(dirname(__DIR__).'/bin/review-stop-hook.php').' '
             .escapeshellarg($stateDir).' '
             .escapeshellarg('--forge='.$forge).' '
             .escapeshellarg('--json-stdout='.$jsonStdoutPath);
+    }
 
+    /**
+     * The `hooks.json` of a Codex review run: the Stop hook of {@see codexStopHookCommand()} in the
+     * same Claude-compatible hook structure as {@see settingsJson()}.
+     */
+    public static function codexHooksJson(string $stateDir, string $forge, string $jsonStdoutPath): string
+    {
         return (string) json_encode(
-            ['hooks' => ['Stop' => [['hooks' => [['type' => 'command', 'command' => $command]]]]]],
+            ['hooks' => ['Stop' => [['hooks' => [['type' => 'command', 'command' => self::codexStopHookCommand($stateDir, $forge, $jsonStdoutPath)]]]]]],
             JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR,
         );
     }

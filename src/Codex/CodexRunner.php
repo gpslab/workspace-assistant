@@ -9,7 +9,6 @@ use GpsLab\WorkspaceAssistant\BuiltinAgents;
 use GpsLab\WorkspaceAssistant\ClaudeErrorText;
 use GpsLab\WorkspaceAssistant\Coder\Process;
 use GpsLab\WorkspaceAssistant\Config;
-use GpsLab\WorkspaceAssistant\Epic\Run;
 use GpsLab\WorkspaceAssistant\FailedRunEvidence;
 use GpsLab\WorkspaceAssistant\FileSystem\Removal;
 use GpsLab\WorkspaceAssistant\GitHooks;
@@ -17,8 +16,7 @@ use GpsLab\WorkspaceAssistant\InstanceAgents;
 use GpsLab\WorkspaceAssistant\Locale;
 use GpsLab\WorkspaceAssistant\Log;
 use GpsLab\WorkspaceAssistant\Memory\MemoryContext;
-use GpsLab\WorkspaceAssistant\ReviewCommitHook;
-use GpsLab\WorkspaceAssistant\ReviewStatusHook;
+use GpsLab\WorkspaceAssistant\PmGateHook;
 use GpsLab\WorkspaceAssistant\RunAnswer;
 use GpsLab\WorkspaceAssistant\RunnerState;
 use GpsLab\WorkspaceAssistant\SecretScanner;
@@ -32,12 +30,13 @@ use GpsLab\WorkspaceAssistant\TurnRecord;
  * The process starts non-blocking and the bot polls {@see poll()}.
  *
  * Every run gets its own home (`state/codex-<runId>/home/`) passed as `CODEX_HOME`, mode 0700. The
- * renderer writes `config.toml` (with the `model_instructions_file` pointer), `instructions.md`
- * (the assembled system prompt), `hooks.json` (empty for an arch/compact run; a review run carries
- * its Stop hook and its commit hook, see {@see ReviewStatusHook::codexHooksJson()}) and
- * `agents/*.toml`; `auth.json` is a symlink into the login home (`CODEX_HOME`, default `~/.codex`),
- * so the credential is never copied. The home is never under the system temp dir: Codex refuses to
- * create its helper binaries when `CODEX_HOME` resolves there.
+ * renderer writes `config.toml` (with the `model_instructions_file` pointer and, on a gated run,
+ * `[agents] max_concurrent_threads_per_session = 1`), `instructions.md` (the assembled system
+ * prompt), `hooks.json` (the native Codex hooks: the secret guard on every run, plus the PM gate and
+ * the `SubagentStart` / `SubagentStop` recorders on a gated run; a review run also carries the review
+ * `Stop` hook and its commit hook) and `agents/*.toml`; `auth.json` is a symlink into the login home
+ * (`CODEX_HOME`, default `~/.codex`), so the credential is never copied. The home is never under the
+ * system temp dir: Codex refuses to create its helper binaries when `CODEX_HOME` resolves there.
  *
  * The model is pinned by the instance ({@see Config::$codexModel}, passed as `-m`); the `$model` of
  * a {@see JobRunner::launchJob()} call is a Claude Code alias and is deliberately ignored. A resumed
@@ -347,9 +346,10 @@ final class CodexRunner implements AgentRunner
      * instance's extra arguments, then `--` with the prompt last.
      *
      * The prompt is chat input: it goes after the end-of-options marker so a message starting with
-     * `-` / `--` is never parsed as a codex flag. A review run renders its hooks into the run home's
-     * `hooks.json` (see {@see CodexConfigRenderer::HOOKS_FILE}), and this run runs under the
-     * approvals/sandbox bypass, so there is no hook-trust bypass flag.
+     * `-` / `--` is never parsed as a codex flag. The run renders hooks ({@see CodexConfigRenderer::HOOKS_FILE}),
+     * so it passes the hook-trust bypass as well: `--dangerously-bypass-approvals-and-sandbox`
+     * suppresses the approval *prompt* and `--dangerously-bypass-hook-trust` lets the untrusted hooks
+     * of a fresh per-run `CODEX_HOME` run headless, so the secret guard and the PM gate actually run.
      *
      * @return list<string>
      */
@@ -365,6 +365,7 @@ final class CodexRunner implements AgentRunner
             '--json',
             '--skip-git-repo-check',
             '--dangerously-bypass-approvals-and-sandbox',
+            '--dangerously-bypass-hook-trust',
         );
         if ($this->codexModel !== '') {
             $argv[] = '-m';
@@ -460,12 +461,22 @@ final class CodexRunner implements AgentRunner
     private function writeRunHome(string $dir, string $systemPrompt, array $builtinAgents, array $instanceAgents): void
     {
         $warnings = [];
+        // A gated run carries the gate kind and run id in its environment (set by JobRunner); an
+        // arch or /compact run has none and renders the secret guard alone. The state dir is the
+        // runner's own: the gate hooks pass it to the PHP hooks that read the snapshot and side file.
+        // The forge and the `--json` stdout file are the review Stop hook's own inputs.
+        $kind = $this->extraEnv[PmGateHook::KIND_ENV] ?? '';
+        $runId = $this->extraEnv[PmGateHook::RUN_ENV] ?? '';
         $renderer = new CodexConfigRenderer(
             $systemPrompt,
             $dir.'/'.CodexConfigRenderer::INSTRUCTIONS_FILE,
             $builtinAgents,
             $instanceAgents,
-            $this->hooksJson(),
+            $this->stateDir,
+            $kind,
+            $runId,
+            $this->forge,
+            $this->files[1],
         );
 
         foreach ($renderer->render($warnings) as $relative => $content) {
@@ -489,30 +500,6 @@ final class CodexRunner implements AgentRunner
 
         $this->linkAuth($dir);
         $this->linkSessions($dir);
-    }
-
-    /**
-     * The `hooks.json` content of this run: empty, except for a review-mode chat run, which carries
-     * the review Stop hook and the review commit hook of the Claude Code in-run path. An epic review
-     * run (the signal env is set) keeps no Stop hook — its verdict and coverage are the signal's job
-     * — exactly as {@see JobRunner::launchJob()} wires Claude Code. The Stop hook is pointed at the
-     * bot's captured `codex exec --json` stdout (the same source {@see self::turnRecord()} reads),
-     * never at Codex's `transcript_path`; the commit hook is attached only when launchJob() marked
-     * the run with {@see ReviewCommitHook::ENABLED_ENV}.
-     */
-    private function hooksJson(): string
-    {
-        $isEpic = (string) ($this->extraEnv[Run::SIGNAL_ENV] ?? '') !== '';
-        if ($this->mode !== SystemPrompt::MODE_REVIEW || $isEpic) {
-            return "{}\n";
-        }
-
-        $json = ReviewStatusHook::codexHooksJson($this->stateDir, $this->forge, $this->files[1]);
-        if (($this->extraEnv[ReviewCommitHook::ENABLED_ENV] ?? '') === '1') {
-            $json = ReviewCommitHook::addTo($json, $this->stateDir);
-        }
-
-        return $json."\n";
     }
 
     /** The login home of the Codex CLI the run links `auth.json` and `sessions` from. */

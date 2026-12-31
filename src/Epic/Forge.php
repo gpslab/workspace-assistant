@@ -46,6 +46,8 @@ interface Forge
 
     public function addLabel(string $task, string $label): void;
 
+    public function removeLabel(string $task, string $label): void;
+
     /**
      * Everything `claude[bot]` left on the PR `repo#N` (REST): inline comments, review bodies, issue
      * comments; ids C1…CN in a stable order. Findings by other authors are not included.

@@ -7,10 +7,13 @@ namespace GpsLab\WorkspaceAssistant;
 /*
  * PreToolUse hook (matcher Bash) that gates issue creation, see PmGateHook. Called by claude and by
  * the OpenCode gate shim (`opencode-plugin`), not by the bot: php bin/pm-gate-hook.php <STATE_DIR>
- * <run kind> <run id>, with the PreToolUse event JSON on stdin and the skip reason file named by
+ * <run kind> <run id> [engine], with the PreToolUse event JSON on stdin and the skip reason file named by
  * PmGateHook::SKIP_ENV. The stdin may also carry the engine-neutral input `{command, history, engine}`
  * (engine "opencode", history = the path of an OpenCode session-history file); the Claude Code
- * PreToolUse input path is unchanged.
+ * PreToolUse input path is unchanged. A Codex run home passes `codex` as the engine: the input is
+ * then the Codex PreToolUse shape (`transcript_path`) and the gate routes through
+ * CodexHistoryReader, which merges the JSONL transcript and the side file of the SubagentStart/Stop
+ * hooks.
  *
  * Fail-CLOSED, the opposite of the review Stop hook: any failure (including the bootstrap
  * not loading) exits 2 with a fixed reason on stderr, which blocks the command. A fatal that
@@ -42,7 +45,9 @@ try {
 
     $kind = (string) ($argv[2] ?? '');
     $runId = (string) ($argv[3] ?? '');
-    if ($stateDir === '' || !in_array($kind, PmRunbook::SKIP_KEYS, true) || preg_match('/^[A-Za-z0-9-]+$/', $runId) !== 1) {
+    $engine = (string) ($argv[4] ?? '');
+    if ($stateDir === '' || !in_array($kind, PmRunbook::SKIP_KEYS, true) || preg_match('/^[A-Za-z0-9-]+$/', $runId) !== 1
+        || ($engine !== '' && $engine !== PmGateHook::ENGINE_CODEX)) {
         throw new \RuntimeException('bad arguments');
     }
     $input = json_decode((string) stream_get_contents(STDIN), true);
@@ -52,6 +57,13 @@ try {
     $command = PmGateHook::toolCommand($input);
     if ($command === null || !PmGateHook::createsIssue($command)) {
         exit(0);
+    }
+
+    // The Codex PreToolUse input carries no `engine` key; the run home's hooks.json passes it as a
+    // fourth argument. The side file the codex reader merges is named by the same state dir and run id.
+    if ($engine === PmGateHook::ENGINE_CODEX) {
+        $input['engine'] = PmGateHook::ENGINE_CODEX;
+        $input['side_file'] = PmGateHook::codexSubagentsPath($stateDir, $runId);
     }
 
     $config = PmGateHook::readSnapshot($stateDir, $runId);

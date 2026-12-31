@@ -8,7 +8,7 @@ use GpsLab\WorkspaceAssistant\Codex\CodexRunner;
 use GpsLab\WorkspaceAssistant\Config;
 use GpsLab\WorkspaceAssistant\Locale;
 use GpsLab\WorkspaceAssistant\Memory\MemoryContext;
-use GpsLab\WorkspaceAssistant\ReviewCommitHook;
+use GpsLab\WorkspaceAssistant\PmGateHook;
 use GpsLab\WorkspaceAssistant\RunnerFactory;
 use GpsLab\WorkspaceAssistant\RunnerState;
 use GpsLab\WorkspaceAssistant\SystemPrompt;
@@ -45,7 +45,7 @@ final class CodexRunnerTest extends TestCase
         $this->waitDone($runner);
 
         self::assertSame(
-            ['exec', '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox', '-m', 'gpt-5-codex', '--foo', 'bar', '--', 'hello'],
+            ['exec', '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust', '-m', 'gpt-5-codex', '--foo', 'bar', '--', 'hello'],
             $this->recordedArgv(),
         );
     }
@@ -59,7 +59,7 @@ final class CodexRunnerTest extends TestCase
         $this->waitDone($runner);
 
         self::assertSame(
-            ['exec', 'resume', 'thread-1', '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox', '-m', 'gpt-5-codex', '--', 'hello again'],
+            ['exec', 'resume', 'thread-1', '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust', '-m', 'gpt-5-codex', '--', 'hello again'],
             $this->recordedArgv(),
         );
     }
@@ -110,6 +110,7 @@ final class CodexRunnerTest extends TestCase
         self::assertSame($bin, $this->recordedBin());
         self::assertContains('--json', $argv);
         self::assertContains('--dangerously-bypass-approvals-and-sandbox', $argv);
+        self::assertContains('--dangerously-bypass-hook-trust', $argv);
         $modelAt = array_search('-m', $argv, true);
         self::assertIsInt($modelAt);
         self::assertSame('gpt-5-codex', $argv[$modelAt + 1]);
@@ -278,6 +279,30 @@ final class CodexRunnerTest extends TestCase
         $runner->kill();
     }
 
+    /** A gated run's environment reaches the renderer: the gate hooks and the serial pin. */
+    public function testAGatedRunRendersTheGateAndPinsParallelism(): void
+    {
+        $bin = $this->fake('plain.jsonl', sleepAfterUs: 3_000_000);
+        $runner = $this->runner($bin, extraEnv: [
+            PmGateHook::KIND_ENV => 'pm',
+            PmGateHook::RUN_ENV => 'run-gate',
+        ]);
+
+        $runner->start('hello', null);
+        $this->waitForFile($this->doneFile());
+        $runner->poll();
+
+        $homes = glob($this->root.'/state/codex-*') ?: [];
+        self::assertCount(1, $homes);
+        $home = $homes[0].'/home';
+        self::assertStringContainsString('max_concurrent_threads_per_session = 1', (string) file_get_contents($home.'/config.toml'));
+        $hooks = json_decode((string) file_get_contents($home.'/hooks.json'), true, 512, JSON_THROW_ON_ERROR);
+        self::assertArrayHasKey('SubagentStart', $hooks['hooks']);
+        self::assertStringContainsString('pm-gate-hook.php', $hooks['hooks']['PreToolUse'][0]['hooks'][1]['command']);
+
+        $runner->kill();
+    }
+
     /** This engine reads no user scope, so the memory of the instance reaches instructions.md. */
     public function testTheMemoryOfTheInstanceIsInjectedIntoInstructions(): void
     {
@@ -318,21 +343,12 @@ final class CodexRunnerTest extends TestCase
     public function testAReviewRunRendersItsStopHookAndCommitHook(): void
     {
         $bin = $this->fake('plain.jsonl', sleepAfterUs: 3_000_000);
-        $runner = new CodexRunner(
-            codexBin: $bin,
-            repoPath: $this->root.'/repo',
-            timeout: 0,
-            extraArgs: [],
-            stallTimeout: 0,
-            mode: SystemPrompt::MODE_REVIEW,
-            extraEnv: [ReviewCommitHook::ENABLED_ENV => '1'],
-            locale: new Locale(),
-            stateDir: $this->root.'/state',
-            withAgents: false,
-            homeDir: '',
-            codexModel: '',
-            codexHome: '',
-        );
+        // The review gate kind marks the run: the renderer then adds the Stop hook and the commit
+        // hook to the native secret guard / PM gate hooks.
+        $runner = $this->runner($bin, extraEnv: [
+            PmGateHook::KIND_ENV => 'review',
+            PmGateHook::RUN_ENV => 'run-review',
+        ]);
 
         $runner->start('review pr', null);
         $this->waitForFile($this->doneFile());
@@ -340,12 +356,14 @@ final class CodexRunnerTest extends TestCase
 
         $homes = glob($this->root.'/state/codex-*') ?: [];
         self::assertCount(1, $homes);
-        $hooks = json_decode((string) file_get_contents($homes[0].'/home/hooks.json'), true);
+        $hooks = json_decode((string) file_get_contents($homes[0].'/home/hooks.json'), true, 512, JSON_THROW_ON_ERROR);
         self::assertIsArray($hooks);
         $stop = $hooks['hooks']['Stop'][0]['hooks'][0]['command'] ?? '';
         self::assertStringContainsString('bin/review-stop-hook.php', $stop);
         self::assertStringContainsString('--json-stdout=', $stop);
-        self::assertSame('Bash', $hooks['hooks']['PreToolUse'][0]['matcher'] ?? null);
+        // The commit hook rides the PreToolUse Bash matcher alongside the secret guard and the PM gate.
+        $commands = array_column($hooks['hooks']['PreToolUse'][0]['hooks'], 'command');
+        self::assertNotEmpty(array_filter($commands, static fn (string $c): bool => str_contains($c, 'review-commit-hook.php')));
 
         $runner->kill();
     }
@@ -365,7 +383,10 @@ final class CodexRunnerTest extends TestCase
         self::assertDirectoryExists($live);
     }
 
-    /** @param list<string> $extraArgs */
+    /**
+     * @param list<string>          $extraArgs
+     * @param array<string, string> $extraEnv
+     */
     private function runner(
         string $bin,
         string $codexModel = '',
@@ -375,6 +396,7 @@ final class CodexRunnerTest extends TestCase
         array $extraArgs = [],
         string $codexHome = '',
         ?MemoryContext $memory = null,
+        array $extraEnv = [],
     ): CodexRunner {
         return new CodexRunner(
             codexBin: $bin,
@@ -383,6 +405,7 @@ final class CodexRunnerTest extends TestCase
             extraArgs: $extraArgs,
             stallTimeout: $stall,
             mode: SystemPrompt::MODE_ARCH,
+            extraEnv: $extraEnv,
             locale: new Locale(),
             stateDir: $this->root.'/state',
             withAgents: $withAgents,

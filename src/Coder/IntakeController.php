@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace GpsLab\WorkspaceAssistant\Coder;
 
 use GpsLab\WorkspaceAssistant\Coder\Github\GithubClient;
+use GpsLab\WorkspaceAssistant\GitManager;
 use GpsLab\WorkspaceAssistant\Log;
 
 /**
@@ -21,14 +22,18 @@ final class IntakeController
     private float $lastPollAt = 0.0;
     /** @var \Closure():float */
     private readonly \Closure $clock;
+    /** The shared checkout was already refreshed during the current poll pass (at most one pull per pass). */
+    private bool $refreshedThisPass = false;
 
-    /** @param \Closure():float|null $clock */
+    /** @param \Closure():float|null $clock @param \Closure():bool|null $refreshAllowed null disables the refresh */
     public function __construct(
         private readonly IntakeConfig $config,
         private readonly Store $store,
         private readonly IntakeApi $github,
         ?\Closure $clock = null,
         private readonly ?GithubClient $reactor = null,
+        private readonly ?GitManager $git = null,
+        private readonly ?\Closure $refreshAllowed = null,
     ) {
         $this->clock = $clock ?? static fn (): float => microtime(true);
     }
@@ -55,6 +60,7 @@ final class IntakeController
             return 0;
         }
         $this->lastPollAt = $now;
+        $this->refreshedThisPass = false;
         $deadline = $now + $this->config->tickBudgetSeconds;
         $after = $this->store->intakeSchedule();
         $start = 0;
@@ -202,6 +208,25 @@ final class IntakeController
             'label_event_id' => (string) $eventId,
             'approved_by' => $this->config->trustedAuthor,
         ];
+        // Refresh the shared checkout right before the first admission of this pass that will actually
+        // create a job: the worker runs against this checkout's HEAD, so a stale HEAD (behind a
+        // just-merged base) would start the job from an old base. Best-effort and bounded — at most one
+        // pull per pass, only when the store would admit (no active job, unprocessed event key), only
+        // when the checkout may be rewritten now, and only while the remaining tick budget still covers
+        // a full pull. A failed pull is logged, never thrown, and never blocks admission.
+        if (!$this->refreshedThisPass
+            && $this->git !== null
+            && $this->store->intakeWouldAdmit($repository, $number, $eventKey)
+            && $this->refreshAllowed !== null
+            && ($this->refreshAllowed)()
+            && floor($deadline - ($this->clock)()) >= $this->config->requestTimeoutSeconds
+        ) {
+            $this->refreshedThisPass = true;
+            $pullError = '';
+            if (!$this->git->pullRebase($pullError, false, $this->config->requestTimeoutSeconds)) {
+                Log::line("warning: coder intake refresh failed for {$repository}#{$number}: {$pullError}");
+            }
+        }
         $created = false;
         if ($previous !== null && in_array($previous['state'], [Store::CANCELLED, Store::FAILED, Store::DONE], true)) {
             // A fresh trusted label event is an explicit author retry, never revival of processed keys.
