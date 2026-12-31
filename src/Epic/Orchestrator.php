@@ -388,13 +388,19 @@ final class Orchestrator
 
             // The orchestrator owns the epic task's labels: it set `coder:in-progress` when it enqueued
             // the epic job, and it removes it once the coder's draft PR exists. This is what unblocks
-            // the merge gate, which still waits on the `coder:in-progress` removal (the standalone coder
-            // never manages lifecycle labels on an epic task).
+            // the merge gate, which still waits on the `coder:in-progress` removal. The removal is scoped
+            // to the orchestrator's own `source=epic` job: a standalone job on the same issue owns its
+            // `coder:in-progress` label through the standalone terminal lifecycle, so the orchestrator
+            // must not strip it while that job is still running.
             if ($s->prState !== TaskState::NO_PR && $s->hasLabel(self::LABEL_IN_PROGRESS)) {
-                $this->github->removeLabel($task['task'], self::LABEL_IN_PROGRESS);
-                $s = $s->withoutLabel(self::LABEL_IN_PROGRESS);
-                $states[$task['task']] = $s;
-                $result ??= 'other';
+                $repository = $this->owners->slug($task['task']);
+                $number = $this->owners->parse($task['task'])[2];
+                if ($number !== null && $this->coderStore?->hasActiveEpicJob($repository, $number) === true) {
+                    $this->github->removeLabel($task['task'], self::LABEL_IN_PROGRESS);
+                    $s = $s->withoutLabel(self::LABEL_IN_PROGRESS);
+                    $states[$task['task']] = $s;
+                    $result ??= 'other';
+                }
             }
 
             if ($s->prState === TaskState::DRAFT && $s->checks === TaskState::CHECKS_GREEN && $s->prNumber !== null) {

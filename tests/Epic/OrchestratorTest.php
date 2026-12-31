@@ -775,11 +775,26 @@ final class OrchestratorTest extends TestCase
         // PR exists it removes the label, which is what lets the merge gate pass.
         $this->gh->states['a#1'] = $this->pr('a#1', 'merged');
         $this->gh->states['b#2'] = $this->pr('b#2', 'draft', 'green', [Orchestrator::LABEL_IN_PROGRESS]);
+        $store = $this->coderStore();
+        $store->enqueue('anime-db/b', 'coder/issue-2', 2, diagnostics: ['epic' => 'epic', 'task' => 'b#2'], source: Store::SOURCE_EPIC, now: $this->now);
 
-        $this->orchestrator()->poll();
+        $this->orchestrator(coderStore: $store)->poll();
 
         self::assertSame(['b#2 coder:in-progress'], $this->gh->unlabelled);
         self::assertFalse($this->gh->states['b#2']->hasLabel(Orchestrator::LABEL_IN_PROGRESS), 'the epic PR no longer holds in-progress.');
+    }
+
+    public function testInProgressIsKeptWithoutAnActiveEpicJob(): void
+    {
+        // A standalone job on the issue owns its own `coder:in-progress` label; the orchestrator must
+        // not strip it just because the PR exists and there is no active `source=epic` job.
+        $this->gh->states['a#1'] = $this->pr('a#1', 'merged');
+        $this->gh->states['b#2'] = $this->pr('b#2', 'open', 'green', [Orchestrator::LABEL_IN_PROGRESS]);
+
+        $this->orchestrator(coderStore: $this->coderStore())->poll();
+
+        self::assertSame([], $this->gh->unlabelled, 'a standalone-owned in-progress label is not removed.');
+        self::assertTrue($this->gh->states['b#2']->hasLabel(Orchestrator::LABEL_IN_PROGRESS), 'the label is kept.');
     }
 
     public function testEpicJobIsEnqueuedOnceWhenTheFirstLabelWriteFails(): void
