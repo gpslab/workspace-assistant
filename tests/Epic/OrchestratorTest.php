@@ -4,234 +4,29 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Tests\Epic;
 
+use GpsLab\WorkspaceAssistant\Coder\IssuePrompt;
 use GpsLab\WorkspaceAssistant\Coder\Routing;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Database;
 use GpsLab\WorkspaceAssistant\EditStatus;
 use GpsLab\WorkspaceAssistant\Epic\Card;
 use GpsLab\WorkspaceAssistant\Epic\ColdFindings;
-use GpsLab\WorkspaceAssistant\Epic\Forge;
-use GpsLab\WorkspaceAssistant\Epic\ForgeNotFound;
 use GpsLab\WorkspaceAssistant\Epic\Gates;
 use GpsLab\WorkspaceAssistant\Epic\Orchestrator;
 use GpsLab\WorkspaceAssistant\Epic\TaskState;
 use GpsLab\WorkspaceAssistant\ForgeOwners;
 use GpsLab\WorkspaceAssistant\Locale;
 use GpsLab\WorkspaceAssistant\Tests\FakeTelegram;
+use GpsLab\WorkspaceAssistant\Tests\StderrCaptureFilter;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
-
-final class FakeGitHub implements Forge
-{
-    /** @var array<string, TaskState> */
-    public array $states = [];
-    /** @var array<string, ?string> task => coverage_head passed to the last taskState() */
-    public array $coverageHeads = [];
-    /** @var array<string, string> */
-    public array $master = [];
-    /** @var array<string, string> repo => default branch head SHA */
-    public array $masterOid = [];
-    /** @var array<string, list<array{id: int, url: string, workflow: string}>> */
-    public array $failedRuns = [];
-    public bool $rerunFails = false;
-    /** @var list<string> repo id */
-    public array $reran = [];
-    /** @var list<string> */
-    public array $labelled = [];
-    /** @var list<string> */
-    public array $unlabelled = [];
-    /** @var list<string> */
-    public array $readied = [];
-
-    /** @var list<string> */
-    public array $merged = [];
-    /** @var list<string> */
-    public array $updated = [];
-    /** @var list<string> */
-    public array $commented = [];
-    /** @var list<string> */
-    public array $commentBodies = [];
-    /** @var list<string> */
-    public array $released = [];
-    /** @var array<string, string> repo => CHANGELOG.md text */
-    public array $changelogs = [];
-    /** @var list<string> repo@version */
-    public array $tags = [];
-
-    /** @var array<string, list<array{id: string, source: string, path: ?string, line: ?int, body: string}>> pr => cold reviewer findings */
-    public array $cold = [];
-
-    public bool $fail = false;
-    public bool $mergeFails = false;
-
-    /** @var list<string> tasks whose taskState() reports "not found" */
-    public array $notFoundTasks = [];
-    /** @var list<string> repositories whose masterCi() reports "not found" */
-    public array $notFoundRepos = [];
-    /** @var list<string> tasks whose existence check is "not found" */
-    public array $missing = [];
-    /** @var list<string> tasks whose existence check could not be done */
-    public array $unchecked = [];
-
-    /** @var list<string> */
-    public array $failCold = [];
-    /** @var list<string> */
-    public array $coldAsked = [];
-
-    /** @var array<int, list<string>> number => repositories with an open PR */
-    public array $openPrs = [];
-    public bool $failOpenPrs = false;
-    /** @var list<list<int>> */
-    public array $openPrCalls = [];
-
-    public function openPrRepos(array $numbers): array
-    {
-        $this->openPrCalls[] = $numbers;
-        if ($this->failOpenPrs) {
-            throw new \RuntimeException('gh: network');
-        }
-        $out = [];
-        foreach ($numbers as $n) {
-            $out[$n] = $this->openPrs[$n] ?? [];
-        }
-
-        return $out;
-    }
-
-    /** @var array<string, string> */
-    public array $heads = [];
-    /** @var list<string> PRs whose head re-read fails */
-    public array $failHeads = [];
-
-    public function prHeadOid(string $pr): string
-    {
-        if (in_array($pr, $this->failHeads, true)) {
-            throw new \RuntimeException('gh: network');
-        }
-
-        return $this->heads[$pr] ?? str_repeat('a', 40);
-    }
-
-    public function coldFindings(string $pr): array
-    {
-        $this->coldAsked[] = $pr;
-        if (in_array($pr, $this->failCold, true)) {
-            throw new \RuntimeException('gh: not found');
-        }
-
-        return $this->cold[$pr] ?? [];
-    }
-
-    public function taskExists(string $task): bool
-    {
-        if (in_array($task, $this->unchecked, true)) {
-            throw new \RuntimeException('gh: network');
-        }
-
-        return !in_array($task, $this->missing, true);
-    }
-
-    public function taskState(string $task, string $marker, ?string $coverageHead = null): TaskState
-    {
-        $this->coverageHeads[$task] = $coverageHead;
-        if ($this->fail) {
-            throw new \RuntimeException('gh: bad credentials');
-        }
-        if (in_array($task, $this->notFoundTasks, true)) {
-            throw new ForgeNotFound($task, $task, "issue {$task} not found");
-        }
-
-        return $this->states[$task] ?? new TaskState($task);
-    }
-
-    public function masterCi(string $repo): array
-    {
-        if (in_array($repo, $this->notFoundRepos, true)) {
-            throw new ForgeNotFound($repo, $repo, "repository {$repo} not found");
-        }
-
-        return ['state' => $this->master[$repo] ?? 'SUCCESS', 'oid' => $this->masterOid[$repo] ?? 'sha-'.$repo, 'branch' => 'master'];
-    }
-
-    public function failedRuns(string $repo, string $branch, string $sha): array
-    {
-        return $this->failedRuns[$repo] ?? [['id' => 11, 'url' => "https://github.com/anime-db/{$repo}/actions/runs/11", 'workflow' => 'CI']];
-    }
-
-    public function rerunFailed(string $repo, int $id): void
-    {
-        if ($this->rerunFails) {
-            throw new \RuntimeException('gh run rerun failed');
-        }
-        $this->reran[] = $repo.' '.$id;
-    }
-
-    /** @var \Closure(string, string): void|null invoked before an added label is recorded; a throw simulates a failed write */
-    public ?\Closure $onAddLabel = null;
-
-    public function addLabel(string $task, string $label): void
-    {
-        if ($this->onAddLabel !== null) {
-            ($this->onAddLabel)($task, $label);
-        }
-        $this->labelled[] = $task.' '.$label;
-        $s = $this->states[$task] ?? new TaskState($task);
-        $this->states[$task] = $s->withLabel($label);
-    }
-
-    public function removeLabel(string $task, string $label): void
-    {
-        $this->unlabelled[] = $task.' '.$label;
-        $s = $this->states[$task] ?? new TaskState($task);
-        $this->states[$task] = $s->withoutLabel($label);
-    }
-
-    public function merge(string $task, int $pr): void
-    {
-        if ($this->mergeFails) {
-            throw new \RuntimeException('gh pr merge: protected branch');
-        }
-        $this->merged[] = $task.' '.$pr;
-    }
-
-    public function updateBranch(string $task, int $pr): void
-    {
-        $this->updated[] = $task.' '.$pr;
-    }
-
-    public function commentPr(string $task, int $pr, string $body): void
-    {
-        $this->commented[] = $task.' '.$pr;
-        $this->commentBodies[] = $body;
-    }
-
-    public function changelog(string $repo): ?string
-    {
-        return $this->changelogs[$repo] ?? null;
-    }
-
-    public function tagExists(string $repo, string $version): bool
-    {
-        return in_array($repo.'@'.$version, $this->tags, true);
-    }
-
-    public function createRelease(string $repo, string $version): void
-    {
-        $this->released[] = $repo.'@'.$version;
-    }
-
-    public function markReady(string $task, int $pr): void
-    {
-        $this->readied[] = $task.' '.$pr;
-        $this->states[$task] = ($this->states[$task] ?? new TaskState($task))->withPrState(TaskState::OPEN);
-    }
-}
 
 #[CoversClass(Orchestrator::class)]
 #[CoversClass(Card::class)]
 final class OrchestratorTest extends TestCase
 {
     private const int T0 = 1_000_000;
+    private const string BODY_MARKER = 'UNTRUSTED-BODY-MARKER';
 
     private string $dir;
     private Database $db;
@@ -778,6 +573,71 @@ final class OrchestratorTest extends TestCase
         self::assertSame('coder/issue-2', $jobs[0]['branch']);
         self::assertSame('epic', $jobs[0]['diagnostics']['epic']);
         self::assertSame('b#2', $jobs[0]['diagnostics']['task']);
+    }
+
+    public function testReadyCoderTaskCarriesTheIssuePromptInTheEpicJob(): void
+    {
+        $this->gh->states['a#1'] = $this->pr('a#1', 'merged');
+        $this->gh->contents['anime-db/b#2'] = ['title' => 'TITLE-MARKER', 'body' => 'BODY-MARKER', 'lastEditedAt' => null];
+        $store = $this->coderStore();
+
+        $this->orchestrator(
+            coderRouting: new Routing(['anime-db/b' => 'coder']),
+            coderStore: $store,
+            multiRepoReady: true,
+        )->poll();
+
+        $jobs = $store->jobs();
+        self::assertCount(1, $jobs);
+        self::assertSame('epic', $jobs[0]['diagnostics']['epic'], 'the epic slug stays part of the task identity.');
+        self::assertSame('b#2', $jobs[0]['diagnostics']['task'], 'the task reference stays part of the task identity.');
+        $prompt = $jobs[0]['diagnostics']['prompt'];
+        self::assertIsString($prompt);
+        self::assertSame(
+            IssuePrompt::format('anime-db/b', 2, 'TITLE-MARKER', 'BODY-MARKER'),
+            $prompt,
+            'epic dispatch formats the prompt through the same shared formatter as standalone intake.',
+        );
+        self::assertStringContainsString('https://github.com/anime-db/b/issues/2', $prompt);
+        self::assertStringContainsString('#2:', $prompt, 'the commit subject rule is part of the prompt.');
+    }
+
+    public function testIssueContentReadFailureRetriesAndNeverLeaksTheBody(): void
+    {
+        $this->gh->states['a#1'] = $this->pr('a#1', 'merged');
+        $this->gh->failContent['anime-db/b#2'] = 'gh graphql read: '.self::BODY_MARKER;
+        $store = $this->coderStore();
+        $c = $this->orchestrator(
+            coderRouting: new Routing(['anime-db/b' => 'coder']),
+            coderStore: $store,
+            multiRepoReady: true,
+        );
+
+        $log = $this->capturedLog(function () use ($c): void {
+            for ($i = 0; $i < 5; ++$i) {
+                $c->poll();
+            }
+        });
+
+        self::assertSame([], $this->gh->labelled, 'no label is written while the issue content read fails');
+        $jobsBefore = $store->jobs();
+        self::assertSame([], $jobsBefore, 'no job is written while the issue content read fails');
+        self::assertSame(1, $this->notifiedCount(), 'the topic is notified once after five failures');
+        self::assertStringContainsString('cannot read issue content for anime-db/b#2', $log, 'the log carries the safe repo#number diagnostic');
+        self::assertStringContainsString('cannot read issue content for anime-db/b#2', $this->notified[0][1], 'the notification carries the safe repo#number diagnostic');
+        self::assertStringNotContainsString(self::BODY_MARKER, $this->notified[0][1], 'the notification must not leak the issue body');
+        self::assertStringNotContainsString(self::BODY_MARKER, $log, 'the log must not leak the issue body');
+
+        // The failure is transient: once the read works again the next poll enqueues the job and applies both labels.
+        unset($this->gh->failContent['anime-db/b#2']);
+        $c->poll();
+
+        $jobs = $store->jobs();
+        self::assertCount(1, $jobs, 'the next poll retries the read and enqueues exactly one job');
+        $prompt = $jobs[0]['diagnostics']['prompt'] ?? null;
+        self::assertIsString($prompt);
+        self::assertNotSame('', $prompt, 'the retried job carries a non-empty prompt');
+        self::assertSame(['b#2 coder:do-it', 'b#2 coder:in-progress'], $this->gh->labelled, 'the retried poll applies both labels');
     }
 
     public function testInProgressIsRemovedWhenTheEpicPrAppears(): void
@@ -1631,6 +1491,26 @@ final class OrchestratorTest extends TestCase
     private function journal(string $body): void
     {
         file_put_contents($this->dir.'/repo/epics/epic.journal.md', $body);
+    }
+
+    /**
+     * Log::line writes to the STDERR constant, so a write filter is put on the stream around the call.
+     */
+    private function capturedLog(\Closure $run): string
+    {
+        if (!in_array('stderr_capture', stream_get_filters(), true)) {
+            stream_filter_register('stderr_capture', StderrCaptureFilter::class);
+        }
+        StderrCaptureFilter::$buffer = '';
+        $filter = stream_filter_append(STDERR, 'stderr_capture', STREAM_FILTER_WRITE);
+        self::assertNotFalse($filter);
+        try {
+            $run();
+        } finally {
+            stream_filter_remove($filter);
+        }
+
+        return StderrCaptureFilter::$buffer;
     }
 
     public function testFirstPollSendsSilentCardAndPinsIt(): void
