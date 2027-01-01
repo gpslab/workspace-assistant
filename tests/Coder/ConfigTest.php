@@ -181,6 +181,31 @@ final class ConfigTest extends TestCase
         self::assertSame('.kimi-code', $config->kimiHome);
     }
 
+    public function testCodexKeysAreReadFromTheCoderEnv(): void
+    {
+        $config = $this->config("CODER_ENGINE=opencode\nCODEX_BIN=/opt/codex\nCODEX_HOME=/home/codex\nCODEX_MODEL=gpt-5-codex");
+
+        self::assertSame('/opt/codex', $config->codexBin);
+        self::assertSame('/home/codex', $config->codexHome);
+        self::assertSame('gpt-5-codex', $config->codexModel);
+    }
+
+    public function testCodexKeysDefaultToCodexAndEmpty(): void
+    {
+        $config = $this->config('');
+
+        self::assertSame('codex', $config->codexBin);
+        self::assertSame('', $config->codexHome);
+        self::assertSame('', $config->codexModel);
+    }
+
+    public function testRelativeCodexHomeIsIgnoredOnNonCodexEngines(): void
+    {
+        $config = $this->config("CODER_ENGINE=opencode\nCODEX_HOME=.codex");
+
+        self::assertSame('.codex', $config->codexHome);
+    }
+
     public function testCodexEngineIsRejectedUntilTheCoderGrowsACodexBranch(): void
     {
         $this->expectException(\RuntimeException::class);
