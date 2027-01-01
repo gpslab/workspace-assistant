@@ -79,6 +79,8 @@ final class GhClient implements Forge, IntakeApi
         private readonly ?\Closure $clock = null,
         /** @var list<string> logins trusted to carry the coder marker; empty — any author */
         private readonly array $coderLogins = [],
+        /** @var array<string,string> */
+        private readonly array $environment = [],
     ) {
     }
 
@@ -86,6 +88,17 @@ final class GhClient implements Forge, IntakeApi
     private ?string $selfLogin = null;
 
     private const int REPOS_TTL = 3600;
+
+    /** Strict JSON for publication checks: an error object must never look like an empty page. */
+    public function reviewRead(string $path, float $deadline): mixed
+    {
+        $result = $this->run(['gh', 'api', $path], (int) floor($deadline - microtime(true)));
+        if ($result['exit'] !== 0 || microtime(true) >= $deadline) {
+            throw new \RuntimeException('Review lookup failed');
+        }
+
+        return json_decode($result['stdout'], false, 512, JSON_THROW_ON_ERROR);
+    }
 
     /** @var list<string>|null */
     private ?array $repos = null;
@@ -1033,7 +1046,7 @@ final class GhClient implements Forge, IntakeApi
         if ($this->runner !== null) {
             return ($this->runner)($cmd, $timeout);
         }
-        $proc = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        $proc = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, $this->environment === [] ? null : $this->environment + getenv());
         if (!is_resource($proc)) {
             throw new \RuntimeException('cannot start gh');
         }

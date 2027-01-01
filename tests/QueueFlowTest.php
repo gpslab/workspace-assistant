@@ -3221,6 +3221,51 @@ final class QueueFlowTest extends TestCase
         self::assertStringContainsString((new Locale('en'))->t('result.review_status_missing'), $this->textsOfTopic());
     }
 
+    public function testOpencodeRetriesOnlyAbsentTargetWithSameMarker(): void
+    {
+        $turn = self::opencodeTurn('env GH_PAGER=cat gh pr view 1');
+        $this->opencodeSessions($turn, $turn);
+        file_put_contents($this->root.'/opencode', <<<'SH'
+
+echo "$WORKSPACE_ASSISTANT_GATE_RUN_ID:$WORKSPACE_ASSISTANT_REVIEW_MARKER_RUN_ID" >> "$d/gates"
+SH, FILE_APPEND);
+        $this->bot = $this->makeBot(engine: Config::ENGINE_OPENCODE, reviewerLogin: 'me', reviewerToken: 'test-token');
+        file_put_contents($this->root.'/gh', <<<'SH'
+#!/bin/sh
+[ "$GH_TOKEN" = test-token ] || exit 1
+case "$2" in
+user) echo '{"login":"me"}';;
+repos/o/r/pulls/1/reviews*) cat "$(dirname "$0")/reviews";;
+repos/o/r/pulls/2/reviews*) echo '[]';;
+*) exit 1;;
+esac
+SH);
+        chmod($this->root.'/gh', 0755);
+        $path = getenv('PATH');
+        putenv('PATH='.$this->root.':'.$path);
+        try {
+            $runner = (new \ReflectionProperty(Bot::class, 'jobRunner'))->getValue($this->bot);
+            $sha = str_repeat('a', 40);
+            self::assertNull($runner->launchJob(100, 1, 'chat', 'review', null, 0, null, 'review', 0, reviewShas: ['o/r#1' => $sha, 'o/r#2' => $sha]));
+            $run = $this->jobContext()['pm_gate_run_id'] ?? null;
+            self::assertIsString($run);
+            file_put_contents($this->root.'/reviews', json_encode([['user' => ['login' => 'me'], 'state' => 'APPROVED', 'body' => "<!-- coder:review run=$run sha=$sha -->", 'commit_id' => $sha]], JSON_THROW_ON_ERROR));
+            $this->finishJob();
+            self::assertSame(2, $this->launches());
+            $gates = file($this->root.'/gates', FILE_IGNORE_NEW_LINES);
+            self::assertIsArray($gates);
+            self::assertSame($run.':'.$run, $gates[0]);
+            self::assertNotSame($gates[0], $gates[1]);
+            self::assertStringEndsWith(':'.$run, $gates[1]);
+            $prompt = implode("\n", $this->argvOfLaunch(1));
+            self::assertStringContainsString("o/r#2: <!-- coder:review run=$run sha=$sha -->", $prompt);
+            self::assertStringNotContainsString('o/r#1', $prompt);
+            self::assertStringContainsString((new Locale('en'))->t('result.review_unverified'), $this->textsOfTopic());
+        } finally {
+            putenv('PATH='.$path);
+        }
+    }
+
     public function testOpencodeReviewRunWithThePublishedStatusIsNotRepeated(): void
     {
         $this->opencodeSessions(self::opencodeTurn('gh pr view 1', self::opencodePublish()));

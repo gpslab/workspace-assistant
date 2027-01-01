@@ -262,6 +262,7 @@
     "result.changed_files": "— Dateien in diesem Lauf geändert: {count}",
     "result.empty": "(leere Antwort)",
     "result.git_failed": "— es gibt Änderungen, aber git ist fehlgeschlagen: {error}",
+    "result.review_unverified": "⚠️ Die Veröffentlichung des Reviews konnte nicht bestätigt werden. Prüfe den PR vor dem erneuten Veröffentlichen.",
     "result.review_status_missing": "⚠️ Der Review-Status (Approve / Request changes) wurde im PR nicht gesetzt — setze ihn manuell.",
     "result.review_verdicts_missing": "⚠️ Im Review-Text fehlt das Verdict zu den Findings des Cold-Reviewers: {ids} — prüfe manuell.",
     "result.tokens": "[Tokens: Eingabe {input} · Cache-Lesen {cache_read} · Cache-Schreiben {cache_write} · Ausgabe {output}{cost}]",

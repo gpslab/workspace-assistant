@@ -262,6 +262,7 @@
     "result.changed_files": "— この実行で変更されたファイル数: {count}",
     "result.empty": "（空の返信）",
     "result.git_failed": "— 変更はありますが、git が失敗しました：{error}",
+    "result.review_unverified": "⚠️ レビューの投稿を確認できませんでした。再投稿の前に PR を確認してください。",
     "result.review_status_missing": "⚠️ レビューステータス（Approve / Request changes）が PR に設定されていません。手動で設定してください。",
     "result.review_verdicts_missing": "⚠️ レビュー本文にコールドレビュアーの指摘事項に対する判定がありません：{ids} — 手動で確認してください。",
     "result.tokens": "[トークン：入力 {input} · キャッシュ読み取り {cache_read} · キャッシュ書き込み {cache_write} · 出力 {output}{cost}]",

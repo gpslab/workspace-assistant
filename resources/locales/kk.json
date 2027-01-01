@@ -262,6 +262,7 @@
     "result.changed_files": "— осы іске қосуда өзгертілген файлдар: {count}",
     "result.empty": "(бос жауап)",
     "result.git_failed": "— өзгерістер бар, бірақ git қате берді: {error}",
+    "result.review_unverified": "⚠️ Рецензияның жарияланғанын растау мүмкін болмады. Қайта жарияламас бұрын PR-ды тексеріңіз.",
     "result.review_status_missing": "⚠️ Рецензия күйі (Approve / Request changes) PR-да қойылмады — қолмен қойыңыз.",
     "result.review_verdicts_missing": "⚠️ Рецензия мәтінінде суық рецензент тұжырымдары бойынша үкім жоқ: {ids} — қолмен тексеріңіз.",
     "result.tokens": "[токендер: кіріс {input} · кэш оқу {cache_read} · кэш жазу {cache_write} · шығыс {output}{cost}]",

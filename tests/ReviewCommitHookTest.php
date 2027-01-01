@@ -549,6 +549,27 @@ final class ReviewCommitHookTest extends TestCase
         self::assertSame(0, $code);
         self::assertSame('deny', json_decode($out, true)['hookSpecificOutput']['permissionDecision']);
 
+        $env[ReviewStatusHook::MARKER_RUN_ENV] = 'logical';
+        $env['PATH'] = $dir.':'.getenv('PATH');
+        file_put_contents($dir.'/gh', <<<'SH'
+#!/bin/sh
+if [ "$2" = user ]; then echo '{"login":"me"}'; else cat "$(dirname "$0")/reviews"; fi
+SH);
+        chmod($dir.'/gh', 0755);
+        $command = 'env GH_PAGER=cat timeout 10 '.$post(self::SHA);
+        ReviewCommitHook::writeRetry($file, ['gpslab/ws#7' => self::SHA]);
+        file_put_contents($dir.'/reviews', '[]');
+        self::assertSame(['', 0], $run($command, $env));
+        file_put_contents($dir.'/reviews', json_encode([[
+            'state' => 'APPROVED', 'user' => ['login' => 'me'], 'commit_id' => self::SHA,
+            'body' => '<!-- coder:review run=logical sha='.self::SHA.' -->',
+        ]], JSON_THROW_ON_ERROR));
+        self::assertSame('deny', json_decode($run($command, $env)[0], true)['hookSpecificOutput']['permissionDecision']);
+        unlink($dir.'/reviews');
+        self::assertSame('deny', json_decode($run($command, $env)[0], true)['hookSpecificOutput']['permissionDecision']);
+        ReviewCommitHook::cleanup($dir, 'r1');
+        self::assertFileDoesNotExist($file.'.retry');
+
         exec('rm -rf '.escapeshellarg($dir));
     }
 }

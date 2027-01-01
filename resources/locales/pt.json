@@ -262,6 +262,7 @@
     "result.changed_files": "— arquivos alterados nesta execução: {count}",
     "result.empty": "(resposta vazia)",
     "result.git_failed": "— há alterações, mas o git falhou: {error}",
+    "result.review_unverified": "⚠️ Não foi possível confirmar a publicação da revisão. Confira o PR antes de publicar novamente.",
     "result.review_status_missing": "⚠️ O status da revisão (Approve / Request changes) não foi definido no PR — defina manualmente.",
     "result.review_verdicts_missing": "⚠️ O corpo da revisão não tem veredito sobre os achados do revisor frio: {ids} — verifique manualmente.",
     "result.tokens": "[tokens: entrada {input} · leitura de cache {cache_read} · escrita de cache {cache_write} · saída {output}{cost}]",

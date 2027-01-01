@@ -149,9 +149,10 @@ final class JobRunner implements JobLauncher, RunControl
      * Returns the start error text or null.
      *
      * @param array{run:string, pr:?string}|null $epicRun
-     * @param array<string, string>              $reviewShas reviewed commit per PR (`owner/repo#N` => SHA) for {@see ReviewCommitHook}
+     * @param array<string,string>               $retryTargets
+     * @param array<string, string>              $reviewShas   reviewed commit per PR (`owner/repo#N` => SHA) for {@see ReviewCommitHook}
      */
-    public function launchJob(int $chatId, int $threadId, string $kind, string $prompt, ?string $sessionId, int $thinkingId, ?string $compactOldSessionId, string $mode, int $queueId, ?string $epicSlug = null, ?array $epicRun = null, ?string $idsPath = null, ?string $localeCode = null, array $reviewShas = [], ?string $model = null, bool $resumeSkipped = false, bool $clearOutbox = true): ?string
+    public function launchJob(int $chatId, int $threadId, string $kind, string $prompt, ?string $sessionId, int $thinkingId, ?string $compactOldSessionId, string $mode, int $queueId, ?string $epicSlug = null, ?array $epicRun = null, ?string $idsPath = null, ?string $localeCode = null, array $reviewShas = [], ?string $model = null, bool $resumeSkipped = false, bool $clearOutbox = true, string $reviewRun = '', int $reviewStarted = 0, array $retryTargets = []): ?string
     {
         $model = (new ModelChoice($this->config, $this->db))->checkPinned($model);
         // Compact summarize runs in arch regardless of the topic mode: the summary must
@@ -231,9 +232,13 @@ final class JobRunner implements JobLauncher, RunControl
                 try {
                     if ($reviewShas !== []) {
                         $env[ReviewCommitHook::SHAS_ENV] = ReviewCommitHook::writeShas($this->config->stateDir, $gateRunId, $reviewShas);
+                        if ($retryTargets !== []) {
+                            ReviewCommitHook::writeRetry($env[ReviewCommitHook::SHAS_ENV], $retryTargets);
+                        }
                     }
                 } catch (\RuntimeException $e) {
                     PmGateHook::cleanup($this->config->stateDir, $gateRunId);
+                    ReviewCommitHook::cleanup($this->config->stateDir, $gateRunId);
 
                     return $e->getMessage();
                 }
@@ -246,10 +251,16 @@ final class JobRunner implements JobLauncher, RunControl
         // the prompt and hand the run id to the Stop hook, so a published review is bound to this run.
         // An epic review run keeps its own `epic:` marker and identity model.
         if ($kind === RunKind::KIND_CHAT && $mode === SystemPrompt::MODE_REVIEW && $gateRunId !== null) {
-            $markerLines = ReviewStatusHook::markerPromptLines($gateRunId, $reviewShas);
+            $reviewRun = $reviewRun ?: $gateRunId;
+            $reviewStarted = $reviewStarted ?: time();
+            $markerLines = ReviewStatusHook::markerPromptLines($reviewRun, $retryTargets ?: $reviewShas);
             if ($markerLines !== []) {
-                $env[ReviewStatusHook::MARKER_RUN_ENV] = $gateRunId;
-                $prompt .= "\n\n".implode("\n", $markerLines);
+                $env[ReviewStatusHook::MARKER_RUN_ENV] = $reviewRun;
+                $env[ReviewPublication::START_ENV] = (string) $reviewStarted;
+                $markers = implode("\n", $markerLines);
+                if (!str_ends_with($prompt, $markers)) {
+                    $prompt .= "\n\n".$markers;
+                }
             }
         }
 
@@ -324,7 +335,10 @@ final class JobRunner implements JobLauncher, RunControl
             // The finding ids of a manual review (see repeatReviewRun), and whether this run is the
             // repeat of a review turn whose status was missing after the run before it.
             'ids_path' => $idsPath,
-            'review_repeated' => false,
+            'review_repeated' => $retryTargets !== [],
+            'review_run' => $reviewRun,
+            'review_started' => $reviewStarted,
+            'retry_targets' => $retryTargets,
             // The reviewed commit per PR of a manual review, carried to the repeat (see repeatReviewRun)
             // so its marker and SHA binding stay bound to the same commits.
             'review_shas' => $reviewShas,
@@ -731,18 +745,19 @@ final class JobRunner implements JobLauncher, RunControl
 
         $ids = $this->reviewFindingIds();
         // The manual review's marker (run id + reviewed SHA) carries over to the check.
-        $markerRunId = (string) ($context['pm_gate_run_id'] ?? '');
+        $markerRunId = (string) ($context['review_run'] ?? '');
         $markerShas = (array) ($context['review_shas'] ?? []);
         // Whether this is the run after the repeat: on Claude Code the same question is what
         // `stop_hook_active` of the second stop answers.
-        $decision = ReviewStatusHook::decideTurn($turn, $context['review_repeated'] ?? false, $ids, $markerRunId, $markerShas);
+        $publication = new ReviewPublication(new GhClient(environment: $this->config->reviewerEngineEnv()), $markerRunId, $context['review_started'] ?? 0);
+        $decision = $publication->decide($turn, $context['review_repeated'] ?? false, $ids, $this->config->forge, $markerShas);
         if ($decision === ReviewStatusHook::PASS) {
             return false;
         }
         if ($decision === ReviewStatusHook::MISSING) {
             // This turn IS the repeat and left the status missing too: release the run with the marker
             // and let the reply carry the warning — a repeated turn is never asked a third time.
-            ReviewStatusHook::markMissing($this->config->stateDir, $claude->sessionId, $turn, $ids);
+            ReviewStatusHook::markMissing($this->config->stateDir, $claude->sessionId, $turn, $ids, $publication->checked);
             Log::line('review status check: the repeated turn released without a matching review status, session '.$claude->sessionId);
 
             return false;
@@ -754,8 +769,8 @@ final class JobRunner implements JobLauncher, RunControl
             static fn (\Throwable $e) => Log::line('review status check: reason text not loaded: '.$e->getMessage()),
             $this->config->forge,
             $markerRunId,
-            $markerShas,
-        );
+            $publication->missing ?: $markerShas,
+        ).$publication->scope();
         $previous = $this->runState->activeJob;
         Log::line('review status check: repeating the turn in session '.$claude->sessionId);
         try {
@@ -778,6 +793,9 @@ final class JobRunner implements JobLauncher, RunControl
                 idsPath: $context['ids_path'] ?? null,
                 localeCode: $context['locale'],
                 reviewShas: $markerShas,
+                reviewRun: $markerRunId,
+                reviewStarted: $context['review_started'] ?? 0,
+                retryTargets: $publication->missing,
                 model: $context['model'],
                 clearOutbox: false,
             );
@@ -790,14 +808,14 @@ final class JobRunner implements JobLauncher, RunControl
                 throw $e;
             }
 
-            ReviewStatusHook::markMissing($this->config->stateDir, $claude->sessionId, $turn, $ids);
+            ReviewStatusHook::markMissing($this->config->stateDir, $claude->sessionId, $turn, $ids, $publication->checked);
             Log::line('review status check: the repeat did not start: '.$e->getMessage());
 
             return false;
         }
 
         if ($error !== null) {
-            ReviewStatusHook::markMissing($this->config->stateDir, $claude->sessionId, $turn, $ids);
+            ReviewStatusHook::markMissing($this->config->stateDir, $claude->sessionId, $turn, $ids, $publication->checked);
             Log::line('review status check: the repeat did not start: '.$error);
 
             return false;
@@ -851,6 +869,10 @@ final class JobRunner implements JobLauncher, RunControl
             return 'no job context';
         }
 
+        // A missing session loses the retry instructions: the handover kept the original prompt.
+        if (($context['retry_targets'] ?? []) !== []) {
+            $prompt .= "\nRetry publication ONLY for: ".implode(', ', array_keys($context['retry_targets'])).'.';
+        }
         $previous = $this->runState->activeJob;
         Log::line('session '.(string) ($context['session_id'] ?? '').' not found: dropping it and starting a new session');
         $this->db->resetSession($context['chat_id'], $context['thread_id']);
@@ -869,6 +891,9 @@ final class JobRunner implements JobLauncher, RunControl
                 localeCode: $context['locale'],
                 idsPath: $context['ids_path'] ?? null,
                 reviewShas: $context['review_shas'] ?? [],
+                reviewRun: $context['review_run'] ?? '',
+                reviewStarted: $context['review_started'] ?? 0,
+                retryTargets: $context['retry_targets'] ?? [],
                 model: $context['model'],
                 clearOutbox: false,
             );

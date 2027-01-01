@@ -55,8 +55,8 @@ final class RunResult implements DecisionHost
         // The review Stop hook did not wait for the review status in the PR and
         // let the turn go; say so explicitly, otherwise the "approve posted"
         // verdict in the model's text looks true (see ReviewStatusHook).
-        if ($claude->sessionId !== null && ReviewStatusHook::consumeMarker($this->config->stateDir, $claude->sessionId)) {
-            $text .= "\n\n".$this->t('result.review_status_missing');
+        if ($claude->sessionId !== null && ReviewStatusHook::consumeMarker($this->config->stateDir, $claude->sessionId, $unverified)) {
+            $text .= "\n\n".($unverified ? $this->t('result.review_unverified') : $this->t('result.review_status_missing'));
         }
         if ($claude->sessionId !== null && ($missingIds = ReviewStatusHook::consumeIdsMarker($this->config->stateDir, $claude->sessionId)) !== null) {
             $text .= "\n\n".$this->t('result.review_verdicts_missing', ['ids' => implode(', ', $missingIds)]);

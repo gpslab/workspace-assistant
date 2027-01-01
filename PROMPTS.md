@@ -224,6 +224,14 @@ Whoever asks for the status — the Claude Code Stop hook during the turn, or th
 engine that has no Stop hooks — asks with that same text; in the second case the text is the prompt of the one
 repeated run the Bot starts in the same session.
 
+For a marked manual GitHub review with resolved PRs, missing transcript evidence triggers
+a bounded lookup under the publishing account. Only the latest decisive review of this run
+on each PR counts, with its marker, commit, reply verdict and combined finding coverage checked.
+Confirmed absence allows one retry naming only the missing PRs. The logical marker and start
+time survive a fresh gate; the commit hook checks absence again before a retry POST.
+Incomplete or conflicting evidence, a possibly current unmarked verdict or an uncertain
+lookup produces a warning instead of credit or another publication request.
+
 ### Built-in agents
 
 `prompts/agents/*.md.dist` are passed with `--agents` to every run except `/compact`. On OpenCode the same

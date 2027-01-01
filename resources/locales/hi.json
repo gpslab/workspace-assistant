@@ -262,6 +262,7 @@
     "result.changed_files": "— इस रन में बदली गई फ़ाइलें: {count}",
     "result.empty": "(खाली उत्तर)",
     "result.git_failed": "— बदलाव हैं, पर git विफल: {error}",
+    "result.review_unverified": "⚠️ समीक्षा का प्रकाशन सत्यापित नहीं हो सका। दोबारा प्रकाशित करने से पहले PR जाँचें।",
     "result.review_status_missing": "⚠️ PR में रिव्यू की स्थिति (Approve / Request changes) नहीं लगी — हाथ से लगाएँ।",
     "result.review_verdicts_missing": "⚠️ रिव्यू के मुख्य भाग में कोल्ड रिव्यूअर के निष्कर्षों पर निर्णय नहीं है: {ids} — हाथ से जाँचें।",
     "result.tokens": "[टोकन: इनपुट {input} · कैश रीड {cache_read} · कैश राइट {cache_write} · आउटपुट {output}{cost}]",
