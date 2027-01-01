@@ -387,10 +387,18 @@ final class CodexRunner implements AgentRunner
         }
     }
 
-    /** The semver of a `codex --version` line, or null when no version is present. */
+    /**
+     * The complete build identity of a `codex --version` line, or null when it is missing or
+     * ambiguous. The prerelease/build suffix is part of the identity: `codex-cli 0.180.0-alpha` must
+     * never be read as the release `0.180.0`, and a line that names more than one distinct version is
+     * rejected rather than guessed.
+     */
     private static function parseVersion(string $output): ?string
     {
-        return preg_match('/\b(\d+\.\d+\.\d+)\b/', $output, $m) === 1 ? $m[1] : null;
+        preg_match_all('/\b\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?(?:\+[0-9A-Za-z][0-9A-Za-z.-]*)?\b/', $output, $matches);
+        $versions = array_values(array_unique($matches[0]));
+
+        return count($versions) === 1 ? $versions[0] : null;
     }
 
     /**

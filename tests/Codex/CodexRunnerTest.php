@@ -406,6 +406,11 @@ final class CodexRunnerTest extends TestCase
         self::assertStringContainsString('approval_policy = "never"', $config);
         self::assertStringNotContainsString('[sandbox]', $config, 'sandbox_mode is a top-level string, not a [sandbox] table.');
         self::assertStringNotContainsString('[approval_policy]', $config, 'approval_policy is a top-level string, not a table.');
+        // The read-only sandbox does not by itself disable these: the diagnosis profile must set the
+        // candidate feature toggles so the smoke test can confirm each denial.
+        foreach (['shell_tool', 'apps', 'multi_agent', 'mcp', 'network'] as $feature) {
+            self::assertStringContainsString($feature.' = false', $config, 'The diagnosis must disable '.$feature.'.');
+        }
         self::assertFileDoesNotExist($home.'/hooks.json', 'The diagnosis must not inherit hooks.');
         self::assertDirectoryDoesNotExist($home.'/agents', 'The diagnosis must not inherit agents.');
         self::assertFileDoesNotExist($home.'/sessions', 'The diagnosis must not reach the retained sessions.');
@@ -429,6 +434,24 @@ final class CodexRunnerTest extends TestCase
     public function testReadOnlyRefusesAPrefixSubstringVersion(): void
     {
         $this->assertReadOnlyRefusesBeforeExec($this->versionFake('0.180.0', 'plain.jsonl'), '0.180.0', ['0.18.0']);
+    }
+
+    /** A prerelease build identity is never read as its release: 0.180.0-alpha refuses against 0.180.0. */
+    public function testReadOnlyRefusesAPrereleaseAgainstAReleaseAllowlist(): void
+    {
+        $this->assertReadOnlyRefusesBeforeExec($this->versionFake('0.180.0-alpha', 'plain.jsonl'), '0.180.0-alpha', ['0.180.0']);
+    }
+
+    /** Ambiguous version output (two distinct versions) refuses before any `codex exec` starts. */
+    public function testReadOnlyRefusesAmbiguousVersionOutput(): void
+    {
+        $bin = $this->root.'/codex';
+        file_put_contents($bin, '#!'.PHP_BINARY."\n<?php\n"
+            .'if (($argv[1] ?? null) === "--version") { fwrite(STDOUT, "codex-cli 0.180.0-alpha\ncodex 0.180.0\n"); exit(0); }'."\n"
+            .'exit(0);'."\n");
+        chmod($bin, 0o755);
+
+        $this->assertReadOnlyRefusesBeforeExec($bin, 'unknown', []);
     }
 
     /** A version probe that fails refuses before any `codex exec` starts. */

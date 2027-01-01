@@ -278,20 +278,22 @@ the coder env, but `Coder\Config::fromEnv()` still rejects `codex` until the rea
 isolation is proven. The wired Codex branch has two execution profiles through
 `EngineRunnerFactory`: the normal worktree run (secret guard via the native `hooks.json`, web tools
 disabled, custom agents off, no PM/review hooks) and the isolated one-shot diagnosis. The diagnosis
-profile is a fresh `codex exec` in an empty scratch directory with no bypass — `--sandbox read-only`
+profile is a fresh `codex exec` in a new empty scratch directory with no bypass — `--sandbox read-only`
 plus a generated `config.toml` whose top-level strings `sandbox_mode = "read-only"` and
-`approval_policy = "never"` (never `[sandbox]`/`[approval_policy]` tables) disable the tools/network/
-shell/MCP/apps/web/agents, and nothing is inherited from the user (no `hooks.json`, no `agents/`, no
-`sessions/` link). The
-prompt instructions and `DIAGNOSIS_ENV` do **not** enforce read-only in Codex, so the argv and config
-are the only guarantee, and `CodexRunner` refuses an unverified CLI version (empty
-`VERIFIED_READONLY_VERSIONS` by default) before any `exec` starts — a failed diagnosis then stops
-without retrying through the privileged (bypass) runner. Session ids are marked `codex:` at the
-worker/store boundary (`Coder\EngineSession`), passed native to the CLI, never resumed across the
-Codex/non-Codex boundary, and cleared on `session_not_found` (`Store::resetSession`). Orphaned
-per-run homes are reclaimed by the worker janitor (`CodexRunner::purgeRunHomes`) after the live-owner
-check, never following the `auth.json`/`sessions` symlinks into the login home. The smoke entry point
-is `bin/codex-diagnosis-smoke.php`.
+`approval_policy = "never"` (never `[sandbox]`/`[approval_policy]` tables) and the candidate
+`[features]` toggles (`shell_tool`, `apps`, `multi_agent`, `mcp`, `network`) are the diagnosis
+exclusions, and nothing is inherited from the user (no `hooks.json`, no `agents/`, no `sessions/`
+link). The read-only sandbox alone does **not** disable shell execution, apps, sub-agents, MCP or
+network, so these candidate toggles are only enforced once the smoke run
+(`bin/codex-diagnosis-smoke.php`) confirms each denial from observed tool events and canary checks. The
+prompt instructions and `DIAGNOSIS_ENV` do **not** enforce read-only in Codex, and `CodexRunner`
+refuses an unverified CLI build identity (empty `VERIFIED_READONLY_VERSIONS` by default, the full
+`x.y.z[-prerelease]` string matched) before any `exec` starts — a failed diagnosis then stops without
+retrying through the privileged (bypass) runner. Session ids are marked `codex:` at the worker/store
+boundary (`Coder\EngineSession`), passed native to the CLI, never resumed across the Codex/non-Codex
+boundary, and cleared on `session_not_found` (`Store::resetSession`). Orphaned per-run homes are
+reclaimed by the worker janitor (`CodexRunner::purgeRunHomes`) after the live-owner check, never
+following the `auth.json`/`sessions` symlinks into the login home.
 
 ## Controller-only GitHub publication
 

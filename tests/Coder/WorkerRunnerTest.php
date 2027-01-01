@@ -506,6 +506,52 @@ final class WorkerRunnerTest extends TestCase
         self::assertDirectoryDoesNotExist($phpstan, 'The janitor must remove an oversized PHPStan cache.');
     }
 
+    public function testJanitorReclaimsOrphanedCodexRunHomesAndKeepsLiveSiblingsAndCredentials(): void
+    {
+        // A login home whose credential and retained sessions the symlinked orphan home points at.
+        $loginHome = $this->root.'/codex-login';
+        mkdir($loginHome, 0700, true);
+        file_put_contents($loginHome.'/auth.json', '{"OPENAI_API_KEY":"x"}');
+        mkdir($loginHome.'/sessions', 0700, true);
+        file_put_contents($loginHome.'/sessions/rollout.jsonl', '{"type":"thread.started"}');
+
+        $dead = $this->stateDir.'/codex-20260101-120000-999999-abcd';
+        mkdir($dead, 0700, true);
+        file_put_contents($dead.'/config.toml', 'model_instructions_file = "x"');
+        symlink($loginHome.'/auth.json', $dead.'/auth.json');
+        symlink($loginHome.'/sessions', $dead.'/sessions');
+
+        $live = $this->stateDir.'/codex-20260101-120000-'.getmypid().'-abcd';
+        mkdir($live, 0700, true);
+        file_put_contents($live.'/config.toml', 'model_instructions_file = "x"');
+
+        $config = new Config(
+            repository: $this->repository,
+            stateDir: $this->stateDir,
+            worktreeDir: $this->worktreeDir,
+            authorName: 'Coder Fixture',
+            authorEmail: 'coder@example.test',
+            claudeBin: $this->claude,
+            checkoutsDir: $this->checkoutsDir,
+        );
+        $calls = 0;
+        $runner = new WorkerRunner(
+            $config,
+            $this->store,
+            null,
+            stopFlag: static function () use (&$calls): bool {
+                return ++$calls > 1;
+            },
+            sleepSeconds: 0,
+        );
+
+        self::assertSame(0, $runner->run(), 'The janitor must reclaim the orphaned home without stopping the worker.');
+        self::assertDirectoryDoesNotExist($dead, 'The orphaned home must be reclaimed by the worker janitor, not only by the purge helper.');
+        self::assertDirectoryExists($live, 'The live sibling must survive.');
+        self::assertFileExists($loginHome.'/auth.json', 'The login credential must survive.');
+        self::assertFileExists($loginHome.'/sessions/rollout.jsonl', 'The retained sessions must survive.');
+    }
+
     private const string FAKE_CLAUDE = <<<'PHP'
         #!/usr/bin/env php
         <?php

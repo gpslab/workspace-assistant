@@ -162,10 +162,22 @@ final class CodexConfigRenderer
         // `approval_policy` as a table is a type error in Codex's config schema and the CLI would
         // refuse to load the config. `approval_policy` has no `exec` flag, so the generated config is
         // the only place it is set; `--sandbox read-only` is passed on the argv as well.
+        //
+        // The read-only sandbox blocks writes but does NOT by itself disable shell execution, apps,
+        // sub-agents, MCP or network: codex 0.180.0 still reports those features as enabled under it.
+        // The candidate `[features]` toggles below are the feature names its features list reports and
+        // are the diagnosis-profile exclusions; each one must be confirmed by the smoke entry point
+        // (bin/codex-diagnosis-smoke.php), because an unknown key is silently ignored, not rejected.
         if ($this->readOnly) {
             $toml .= "\n"
                 .'sandbox_mode = "read-only"'."\n"
-                .'approval_policy = "never"'."\n";
+                .'approval_policy = "never"'."\n"
+                ."\n[features]\n"
+                ."shell_tool = false\n"
+                ."apps = false\n"
+                ."multi_agent = false\n"
+                ."mcp = false\n"
+                ."network = false\n";
         }
         // The coder works from local code and test output, not the web: turn the web search tool off.
         // `web_search` is the real Codex key; there is no `web_fetch` key, so it is deliberately not
