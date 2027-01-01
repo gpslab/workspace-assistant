@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Tests\Epic;
 
+use GpsLab\WorkspaceAssistant\Coder\IssuePrompt;
 use GpsLab\WorkspaceAssistant\Coder\Routing;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Database;
@@ -592,8 +593,11 @@ final class OrchestratorTest extends TestCase
         self::assertSame('b#2', $jobs[0]['diagnostics']['task'], 'the task reference stays part of the task identity.');
         $prompt = $jobs[0]['diagnostics']['prompt'];
         self::assertIsString($prompt);
-        self::assertStringContainsString('TITLE-MARKER', $prompt);
-        self::assertStringContainsString('BODY-MARKER', $prompt);
+        self::assertSame(
+            IssuePrompt::format('anime-db/b', 2, 'TITLE-MARKER', 'BODY-MARKER'),
+            $prompt,
+            'epic dispatch formats the prompt through the same shared formatter as standalone intake.',
+        );
         self::assertStringContainsString('https://github.com/anime-db/b/issues/2', $prompt);
         self::assertStringContainsString('#2:', $prompt, 'the commit subject rule is part of the prompt.');
     }

@@ -8,6 +8,7 @@ use GpsLab\WorkspaceAssistant\Coder\Github\GithubClient;
 use GpsLab\WorkspaceAssistant\Coder\IntakeApi;
 use GpsLab\WorkspaceAssistant\Coder\IntakeConfig;
 use GpsLab\WorkspaceAssistant\Coder\IntakeController;
+use GpsLab\WorkspaceAssistant\Coder\IssuePrompt;
 use GpsLab\WorkspaceAssistant\Coder\Routing;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\GitManager;
@@ -439,6 +440,38 @@ final class IntakeControllerTest extends TestCase
         self::assertSame(['issues', 'events', 'content', 'events', 'events', 'events'], array_column($this->api->calls, 'kind'));
         self::assertNotContains('acme/open', array_column($this->api->calls, 'repository'));
         self::assertNotContains('acme/unlisted', array_column($this->api->calls, 'repository'));
+    }
+
+    public function testPromptKeepsTheSuppliedHtmlUrl(): void
+    {
+        $this->api->issues['acme/one'] = [self::issue(1)];
+        $this->api->events['acme/one#1'] = [self::approval(9001)];
+
+        self::assertSame(1, $this->controller(['acme/one' => 'coder'])->poll());
+
+        $job = $this->store->jobs()[0];
+        self::assertSame(
+            IssuePrompt::format('acme/one', 1, 'Task 1', 'Implement task 1', 'https://example.test/issue/1'),
+            $job['diagnostics']['prompt'],
+        );
+        self::assertSame('https://example.test/issue/1', $job['diagnostics']['issue_url']);
+    }
+
+    public function testPromptUsesTheCanonicalUrlWithoutHtmlUrl(): void
+    {
+        $issue = self::issue(1);
+        unset($issue['html_url']);
+        $this->api->issues['acme/one'] = [$issue];
+        $this->api->events['acme/one#1'] = [self::approval(9001)];
+
+        self::assertSame(1, $this->controller(['acme/one' => 'coder'])->poll());
+
+        $job = $this->store->jobs()[0];
+        self::assertSame(
+            IssuePrompt::format('acme/one', 1, 'Task 1', 'Implement task 1'),
+            $job['diagnostics']['prompt'],
+        );
+        self::assertSame('https://github.com/acme/one/issues/1', $job['diagnostics']['issue_url']);
     }
 
     public function testTrustedLabelingAdmitsContentWhenLabelTouchesTheIssueTimestamp(): void

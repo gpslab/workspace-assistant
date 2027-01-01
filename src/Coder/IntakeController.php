@@ -196,10 +196,8 @@ final class IntakeController
             return;
         }
         $eventId = $approval['id'];
-        $url = is_string($issue['html_url'] ?? null) ? $issue['html_url'] : "https://github.com/{$repository}/issues/{$number}";
-        $prompt = "Implement GitHub issue {$repository}#{$number}: {$content['title']}\n\n{$content['body']}\n\nIssue URL: {$url}\n"
-            .'Work in the isolated local checkout. Do not push, open a pull request, mutate labels, or comment on GitHub.'."\n"
-            .'Commit each change with the subject "#'.$number.': <short description of what this commit does>" (the issue number is '.$number.').';
+        $url = is_string($issue['html_url'] ?? null) ? $issue['html_url'] : IssuePrompt::canonicalUrl($repository, $number);
+        $prompt = IssuePrompt::format($repository, $number, $content['title'], $content['body'], $url);
         $eventKey = "standalone-issue:{$number}:label-event:{$eventId}";
         $diagnostics = [
             'prompt' => $prompt,

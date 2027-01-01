@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace GpsLab\WorkspaceAssistant\Epic;
 
 use GpsLab\WorkspaceAssistant\Coder\EpicFixRunPrompt;
+use GpsLab\WorkspaceAssistant\Coder\IssuePrompt;
 use GpsLab\WorkspaceAssistant\Coder\Routing;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Database;
@@ -588,11 +589,11 @@ final class Orchestrator
     }
 
     /**
-     * The coder prompt for an epic task, built from the issue's current title and body with the same
-     * format, URL and limits as standalone intake ({@see \GpsLab\WorkspaceAssistant\Coder\IntakeController}).
-     * The title and body are data for the coder — never a signal for the orchestrator, which does not
-     * parse them. A read failure is re-thrown as a safe `repo#N` diagnostic: the raw `gh` output may
-     * carry the (untrusted) issue body, which must not leak into logs or the topic notification.
+     * The coder prompt for an epic task, built from the issue's current title and body through the
+     * shared {@see IssuePrompt} formatter. The title and body are data for the coder — never a signal
+     * for the orchestrator, which does not parse them. A read failure is re-thrown as a safe `repo#N`
+     * diagnostic: the raw `gh` output may carry the (untrusted) issue body, which must not leak into
+     * logs or the topic notification.
      */
     private function issuePrompt(string $repository, int $number): string
     {
@@ -601,11 +602,8 @@ final class Orchestrator
         } catch (\Throwable) {
             throw new \RuntimeException("cannot read issue content for {$repository}#{$number}");
         }
-        $url = "https://github.com/{$repository}/issues/{$number}";
 
-        return "Implement GitHub issue {$repository}#{$number}: {$content['title']}\n\n{$content['body']}\n\nIssue URL: {$url}\n"
-            .'Work in the isolated local checkout. Do not push, open a pull request, mutate labels, or comment on GitHub.'."\n"
-            .'Commit each change with the subject "#'.$number.': <short description of what this commit does>" (the issue number is '.$number.').';
+        return IssuePrompt::format($repository, $number, $content['title'], $content['body']);
     }
 
     /**
