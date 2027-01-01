@@ -57,6 +57,8 @@ final readonly class EngineRunnerParams
         public string $home = '',
         public string $hookShimPath = '',
         public ?string $claudeModel = null,
+        /** Run the engine's isolated one-shot read-only diagnosis profile (Codex only). */
+        public bool $readOnly = false,
     ) {
     }
 }

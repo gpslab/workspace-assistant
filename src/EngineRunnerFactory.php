@@ -143,6 +143,8 @@ final class EngineRunnerFactory
             codexHome: $p->home,
             failedRunEvidenceDays: $p->failedRunEvidenceDays,
             memory: $p->memory,
+            readOnly: $p->readOnly,
+            disableWebTools: $p->disableWebTools,
         );
     }
 }

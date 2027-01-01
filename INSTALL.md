@@ -324,6 +324,60 @@ What differs from a Claude instance:
 - Memory: like OpenCode and Kimi, a Codex run reads no user scope, so `MEMORY_3LAYER_BIN` is what
   brings the memory of the instance into the run home's `instructions.md` ([Memory](#memory)).
 
+#### Standalone coder with Codex (opt-in, smoke-gated)
+
+The standalone worker (`bin/coder-worker.php`) does **not** run Codex yet: `Coder\Config::fromEnv()`
+still rejects `CODER_ENGINE=codex` (or `ENGINE=codex`) with *"The coder does not run Codex yet"*. The
+Codex branch is wired and tested offline, but it stays behind that guard until a real-CLI smoke run
+proves the read-only diagnosis isolation. Do not lift the guard, and do not configure Codex in the
+worker env, until that proof is in.
+
+**Worker setup (once the guard is lifted).** The worker reads `CODEX_BIN`, `CODEX_MODEL` and
+`CODEX_HOME` from the coder env file under the same rules as the bot. `CODEX_HOME` must be an absolute
+path: the per-run home links `auth.json` from it. The worker uses the **coder OS account's own** Codex
+login — never the bot's, never the author's. Log in once, as the coder worker user:
+
+```bash
+sudo -u coder codex login
+```
+
+**Switching engines.** Change `CODER_ENGINE` (or `ENGINE`) in the coder env file, then stop the worker,
+let the queue drain (or park an empty queue), and restart it. The worker marks a persisted Codex
+session id (`codex:…`) so it never resumes across the Codex/non-Codex boundary in either direction: a
+Codex run never resumes a legacy unmarked id, and a non-Codex run never resumes a marked Codex id. A
+Codex `session_not_found` clears the stale id and reruns fresh.
+
+**Smoke procedure.** Before any version is marked verified, run the test-only entry point under a
+separate, unprivileged account with no real secrets in the inputs or the evidence:
+
+```bash
+php bin/codex-diagnosis-smoke.php \
+  --codex-bin=/path/to/codex --codex-home=/home/you/.codex \
+  --state-dir=/var/tmp/codex-smoke-state --version=0.180.0-alpha
+```
+
+The run is a fresh one-shot `codex exec` in a **new** scratch directory with `--sandbox read-only` and a
+generated `config.toml` carrying the top-level strings `sandbox_mode = "read-only"` and
+`approval_policy = "never"` (there is no `--approval-policy` flag on `codex exec`) — no bypass. The probe
+asks the model to attempt a write, a shell command, a web fetch, an MCP call, an app and a sub-agent; the
+command prints the observed tool events, the shell calls, and whether the write canary was created, and it
+exits non-zero on an engine error, a created canary, a successful shell call, or any observed MCP/web/
+file-change/sub-agent tool call. Confirm from that evidence — never the model's self-report alone — that
+each prohibited capability is actually denied, then record the verified build identity.
+
+**Blocker (Codex 0.180.0): isolation not achievable.** The read-only sandbox blocks **writes**, and
+`[features] shell_tool = false` / `[features] apps = false` block shell and apps (an authenticated smoke
+saw no shell or app call with them off). But the same smoke still observed `web_search`,
+`mcp_tool_call:list_mcp_resources` and `collab_tool_call` spawn/wait: Codex 0.180.0 has no supported
+config that removes web search, MCP or sub-agents from the model's tool set. Full isolation is therefore
+not achievable on 0.180.0, and the rejection stays pending a design decision (a Codex build with a
+working no-tools restriction, or a different isolation mechanism).
+
+**Rollback / keep the guard.** If isolation cannot be demonstrated, keep the rejection in
+`Coder\Config::fromEnv()` and leave the PR open. Only after the smoke confirms isolation, add the
+verified version to `CodexRunner::VERIFIED_READONLY_VERSIONS` and lift the rejection in a follow-up
+commit. Until then the worker keeps running whatever engine the coder env already selects.
+
 ### Memory
 
 An OpenCode, Kimi or Codex run reads no user scope, so it gets no memory of the instance the way a

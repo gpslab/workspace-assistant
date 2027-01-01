@@ -1951,6 +1951,40 @@ final class Store
     }
 
     /**
+     * Reset the engine session of a running job and requeue it in one transaction, so the next lease
+     * starts a fresh session instead of resuming the stale id. This is the Codex `session_not_found`
+     * reset: the stale id is dropped explicitly (`session_id = NULL`), because the COALESCE of
+     * {@see updateContext()} would otherwise retain it, and the worker slot and lease are released
+     * exactly like {@see retryFailure()} — but no attempt is recorded, so the reset never counts
+     * against the retry ceiling.
+     */
+    public function resetSession(int $jobId, int $workerId, string $leaseToken, ?int $now = null): bool
+    {
+        $now ??= time();
+
+        return $this->transaction(function (\PDO $pdo) use ($jobId, $workerId, $leaseToken, $now): bool {
+            $stmt = $pdo->prepare(
+                <<<'SQL'
+                UPDATE coder_jobs
+                   SET state = 'queued', worker_id = NULL, lease_token = NULL,
+                       leased_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL,
+                       session_id = NULL, updated_at = :now
+                 WHERE id = :job AND worker_id = :worker AND lease_token = :token
+                   AND state IN ('starting', 'running') AND lease_expires_at > :now AND cancellation_requested = 0
+                SQL
+            );
+            $stmt->execute(['now' => $now, 'job' => $jobId, 'worker' => $workerId, 'token' => $leaseToken]);
+            if ($stmt->rowCount() !== 1) {
+                return false;
+            }
+            $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE id = :worker AND active_job_id = :job')
+                ->execute(['now' => $now, 'worker' => $workerId, 'job' => $jobId]);
+
+            return true;
+        });
+    }
+
+    /**
      * Read a job only while the exact controller lease, head and publication state are still valid.
      * Terminal cleanup may observe a cancellation request; ordinary publication may not.
      *

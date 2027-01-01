@@ -1731,6 +1731,33 @@ final class StoreTest extends TestCase
         self::assertSame(2, $last['attempt']);
     }
 
+    public function testResetSessionClearsTheSessionAndRequeuesWithoutRecordingAnAttempt(): void
+    {
+        $this->store->registerWorker(1, 100);
+        $id = $this->store->enqueue('example/repo', 'coder/reset-session', sessionId: 'codex:stale-thread', now: 100);
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->transition($id, Store::RUNNING, 1, $lease['lease_token'], 101));
+
+        self::assertTrue($this->store->resetSession($id, 1, $lease['lease_token'], 102));
+
+        $job = $this->job($id);
+        self::assertSame(Store::QUEUED, $job['state'], 'The reset requeues the job.');
+        self::assertNull($job['session_id'], 'The stale session is cleared explicitly, never retained.');
+        self::assertNull($job['worker_id'], 'The reset releases the worker slot.');
+        self::assertNull($this->worker(1)['active_job_id']);
+        self::assertSame(0, $this->store->attemptCount($id), 'A session reset never records an attempt.');
+    }
+
+    public function testResetSessionRefusesANonRunningJob(): void
+    {
+        $this->store->registerWorker(1, 100);
+        $id = $this->store->enqueue('example/repo', 'coder/reset-session-idle', sessionId: 'codex:stale-thread', now: 100);
+
+        self::assertFalse($this->store->resetSession($id, 1, 'no-lease', 101));
+        self::assertSame('codex:stale-thread', $this->job($id)['session_id'] ?? null);
+    }
+
     public function testParkedJobIsNotReassignedBeforeItsRetryAfter(): void
     {
         $this->store->registerWorker(1, 100);

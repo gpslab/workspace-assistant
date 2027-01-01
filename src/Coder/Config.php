@@ -52,6 +52,12 @@ final readonly class Config
         public string $kimiHome = '',
         /** Model alias of a Kimi run (`KIMI_MODEL`); '' = the model the engine picks. */
         public string $kimiModel = '',
+        /** Path to the `codex` binary (`CODEX_BIN`). */
+        public string $codexBin = 'codex',
+        /** Login home of the logged-in Codex CLI (`CODEX_HOME`); '' = the default home. */
+        public string $codexHome = '',
+        /** Model of a Codex run (`CODEX_MODEL`, passed as `-m`); '' = the model the engine picks. */
+        public string $codexModel = '',
         /** Ceiling on the bounded resume-retry of a diagnosed `code`/`unknown` failure (`CODER_MAX_RETRIES`). */
         public int $maxRetries = 3,
         /** Number of worker processes in the pool (`CODER_WORKERS`); default 1 (a single worker). */
@@ -112,10 +118,12 @@ final readonly class Config
             throw new \RuntimeException("Invalid {$engineSource}={$effectiveEngine} in coder env: expected ".BotConfig::engineListText().'.');
         }
 
-        // The coder worker has no Codex branch yet (#400 adds Codex to the assistant only). Accepting
-        // `codex` here would hand the Claude argv built by the worker's `default` branch to a
-        // CodexRunner, and the read-only diagnosis guarantee (`--permission-mode plan`, the
-        // DIAGNOSIS_ENV marker) would silently vanish. Reject it until the coder grows a Codex branch.
+        // The coder worker gains a Codex branch only once the read-only diagnosis isolation has been
+        // proven by the smoke entry point (bin/codex-diagnosis-smoke.php) against the real CLI under a
+        // separate account. Until then accepting `codex` here would hand the Claude argv built by the
+        // worker's `default` branch to a CodexRunner, and the read-only diagnosis guarantee
+        // (`--permission-mode plan`, the DIAGNOSIS_ENV marker) would silently vanish. Reject it until
+        // the smoke test establishes isolation; if isolation cannot be guaranteed, the rejection stays.
         if ($effectiveEngine === BotConfig::ENGINE_CODEX) {
             throw new \RuntimeException('The coder does not run Codex yet: '.$engineSource.'='.$effectiveEngine.' is not supported by the coder worker.');
         }
@@ -124,6 +132,15 @@ final readonly class Config
         // makes the credential/session symlinks dangle, so the job fails later with an auth error.
         $kimiHome = trim((string) $env->get('KIMI_HOME', ''));
         BotConfig::assertAbsoluteKimiHome($effectiveEngine, $kimiHome, 'coder env');
+
+        // The Codex keys are read from the coder env under the same rules as the bot's Config. The
+        // absolute-home rule for CODEX_HOME fires only when the engine is codex; while the rejection
+        // above is in place that branch is unreachable, but the read keeps the keys populated so the
+        // smoke entry point and a future lift of the rejection share one source of truth.
+        $codexHome = trim((string) $env->get('CODEX_HOME', ''));
+        if ($effectiveEngine === BotConfig::ENGINE_CODEX) {
+            BotConfig::assertAbsoluteLoginHome($codexHome, 'CODEX_HOME', 'coder env');
+        }
 
         return new self(
             repository: rtrim($repository, '/'),
@@ -149,6 +166,9 @@ final readonly class Config
             kimiBin: trim((string) $env->get('KIMI_BIN', 'kimi')) ?: 'kimi',
             kimiHome: $kimiHome,
             kimiModel: trim((string) $env->get('KIMI_MODEL', '')),
+            codexBin: trim((string) $env->get('CODEX_BIN', 'codex')) ?: 'codex',
+            codexHome: $codexHome,
+            codexModel: trim((string) $env->get('CODEX_MODEL', '')),
             maxRetries: max(1, (int) $env->get('CODER_MAX_RETRIES', '3')),
             workers: max(1, (int) $env->get('CODER_WORKERS', '1')),
             maxConcurrentJobs: self::optionalPositiveInt($env, 'CODER_MAX_CONCURRENT_JOBS'),

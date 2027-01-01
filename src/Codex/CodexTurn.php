@@ -18,9 +18,10 @@ use GpsLab\WorkspaceAssistant\UsageTotals;
 final class CodexTurn
 {
     /**
-     * @param list<array{tool: string, command: string|null, status: string|null}> $toolCalls
-     *                                                                                        tool calls of the run in event order (`item.*` with a
-     *                                                                                        `command_execution` / `mcp_tool_call` / `file_change` / … type)
+     * @param list<array{category: string, tool: string, command: string|null, status: string|null}> $toolCalls
+     *                                                                                                          tool calls of the run in event order: the event category
+     *                                                                                                          (`command_execution` / `mcp_tool_call` / `collab_tool_call` /
+     *                                                                                                          `file_change` / `web_search` / …) plus the display name
      */
     public function __construct(
         public readonly ?string $sessionId,

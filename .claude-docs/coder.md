@@ -273,6 +273,30 @@ attempt into a tool-level `Permission denied: webfetch` that does not drop the r
 `tests/fixtures/opencode/run/web-tools-disabled.ndjson`, see internals.md "OpenCode (verified facts)").
 The `shell` tool stays available, so this disables the web *tools*, not all outbound network access.
 
+**Codex (opt-in, smoke-gated).** The coder worker reads `CODEX_BIN`/`CODEX_MODEL`/`CODEX_HOME` from
+the coder env, but `Coder\Config::fromEnv()` still rejects `codex` until the read-only diagnosis
+isolation is proven. The wired Codex branch has two execution profiles through
+`EngineRunnerFactory`: the normal worktree run (secret guard via the native `hooks.json`, web tools
+disabled, custom agents off, no PM/review hooks) and the isolated one-shot diagnosis. The diagnosis
+profile is a fresh `codex exec` in a new empty scratch directory with no bypass — `--sandbox read-only`
+plus a generated `config.toml` whose top-level strings `sandbox_mode = "read-only"` and
+`approval_policy = "never"` (never `[sandbox]`/`[approval_policy]` tables), plus the `[features]`
+toggles, and nothing is inherited from the user (no `hooks.json`, no `agents/`, no `sessions/` link).
+The read-only sandbox blocks **writes** only; `[features] shell_tool = false` and
+`[features] apps = false` disable shell and apps (an authenticated smoke saw no shell or app call with
+them off), but `web_search`, `mcp_tool_call:list_mcp_resources` and `collab_tool_call` spawn/wait were
+still observed — Codex 0.180.0 has no supported config that removes web search, MCP or sub-agents.
+Isolation is therefore not achievable on 0.180.0 (a blocker for a design decision), and the rejection
+stays until a Codex build with a working no-tools restriction is verified. The
+prompt instructions and `DIAGNOSIS_ENV` do **not** enforce read-only in Codex, and `CodexRunner` refuses
+an unverified CLI build identity (empty `VERIFIED_READONLY_VERSIONS` by default, the full
+`x.y.z[-prerelease]` string matched) before any `exec` starts — a failed diagnosis then stops without
+retrying through the privileged (bypass) runner. Session ids are marked `codex:` at the worker/store
+boundary (`Coder\EngineSession`), passed native to the CLI, never resumed across the Codex/non-Codex
+boundary, and cleared on `session_not_found` (`Store::resetSession`). Orphaned per-run homes are
+reclaimed by the worker janitor (`CodexRunner::purgeRunHomes`) after the live-owner check, never
+following the `auth.json`/`sessions` symlinks into the login home.
+
 ## Controller-only GitHub publication
 
 `Coder\Publication\PublicationController` is the only standalone coder GitHub write path. The worker
