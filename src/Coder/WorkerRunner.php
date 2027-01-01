@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace GpsLab\WorkspaceAssistant\Coder;
 
 use GpsLab\WorkspaceAssistant\AgentRunner;
+use GpsLab\WorkspaceAssistant\Codex\CodexRunner;
 use GpsLab\WorkspaceAssistant\Log;
 
 /**
@@ -109,6 +110,10 @@ final class WorkerRunner
                 $this->config->tmpDir,
                 $this->config->phpstanCacheMaxBytes,
             );
+            // A supervisor kill can bypass the Codex runner's own home cleanup, and the bot's startup
+            // purge only covers the bot state dir — never the worker's separate state. Reclaim orphaned
+            // per-run homes here, after establishing no live owner (the pid embedded in the home name).
+            CodexRunner::purgeRunHomes($this->config->stateDir);
         } catch (\Throwable $e) {
             Log::line('warning: coder cleanup janitor failed: '.$e->getMessage());
         }

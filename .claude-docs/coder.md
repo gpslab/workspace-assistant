@@ -273,6 +273,24 @@ attempt into a tool-level `Permission denied: webfetch` that does not drop the r
 `tests/fixtures/opencode/run/web-tools-disabled.ndjson`, see internals.md "OpenCode (verified facts)").
 The `shell` tool stays available, so this disables the web *tools*, not all outbound network access.
 
+**Codex (opt-in, smoke-gated).** The coder worker reads `CODEX_BIN`/`CODEX_MODEL`/`CODEX_HOME` from
+the coder env, but `Coder\Config::fromEnv()` still rejects `codex` until the read-only diagnosis
+isolation is proven. The wired Codex branch has two execution profiles through
+`EngineRunnerFactory`: the normal worktree run (secret guard via the native `hooks.json`, web tools
+disabled, custom agents off, no PM/review hooks) and the isolated one-shot diagnosis. The diagnosis
+profile is a fresh `codex exec` in an empty scratch directory with no bypass — `--sandbox read-only`,
+`--approval-policy never`, a generated `config.toml` that disables tools/network/shell/MCP/apps/web/
+agents, and nothing inherited from the user (no `hooks.json`, no `agents/`, no `sessions/` link). The
+prompt instructions and `DIAGNOSIS_ENV` do **not** enforce read-only in Codex, so the argv and config
+are the only guarantee, and `CodexRunner` refuses an unverified CLI version (empty
+`VERIFIED_READONLY_VERSIONS` by default) before any `exec` starts — a failed diagnosis then stops
+without retrying through the privileged (bypass) runner. Session ids are marked `codex:` at the
+worker/store boundary (`Coder\EngineSession`), passed native to the CLI, never resumed across the
+Codex/non-Codex boundary, and cleared on `session_not_found` (`Store::resetSession`). Orphaned
+per-run homes are reclaimed by the worker janitor (`CodexRunner::purgeRunHomes`) after the live-owner
+check, never following the `auth.json`/`sessions` symlinks into the login home. The smoke entry point
+is `bin/codex-diagnosis-smoke.php`.
+
 ## Controller-only GitHub publication
 
 `Coder\Publication\PublicationController` is the only standalone coder GitHub write path. The worker
