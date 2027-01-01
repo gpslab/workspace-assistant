@@ -85,6 +85,7 @@ final class Worker
         // admission must not block it. Orphaned processes are often what is exhausting the RAM and
         // CPU the admission check is protecting, so refusing before recovery could refuse forever.
         $this->recoverExpired();
+        $this->recoverEpicTerminals();
         if ($this->stopRequested()) {
             return null;
         }
@@ -967,6 +968,34 @@ final class Worker
             if ($requeue) {
                 // Publish the queued state only after releasing the local lock.
                 $this->store->requeue($jobId, ($this->clock)());
+            }
+        }
+    }
+
+    /**
+     * Recover pending live epic terminal handoffs a previous worker left behind: `terminateEpic()`
+     * reserved the worker slot but the worker died before `completeEpicTerminal()` ran. Reconcile the
+     * orphaned process first (under the job lock), then free the slot and schedule cleanup for both
+     * outcomes.
+     */
+    private function recoverEpicTerminals(): void
+    {
+        foreach ($this->store->pendingEpicTerminals() as $jobId) {
+            $lock = $this->lock($jobId);
+            if ($lock === null) {
+                continue;
+            }
+            try {
+                $job = $this->store->job($jobId);
+                if ($job !== null) {
+                    $this->reconcileProcesses($job['diagnostics'] ?? []);
+                    $this->store->completeEpicTerminal($jobId, ($this->clock)());
+                }
+            } catch (\Throwable $e) {
+                Log::line('warning: coder epic terminal recovery failed for job '.$jobId.': '.$e->getMessage());
+            } finally {
+                flock($lock, LOCK_UN);
+                fclose($lock);
             }
         }
     }

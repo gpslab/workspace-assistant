@@ -1498,6 +1498,65 @@ final class WorkerTest extends TestCase
         self::assertSame(realpath($this->worktreeDir).'/job-'.$id, $job['cleanup_path'] ?? null, 'The cleanup path must be canonicalized.');
     }
 
+    public function testEpicTerminalHandoffIsRecoveredByTheWorkerOnRestart(): void
+    {
+        $this->store->registerWorker(1);
+        $id = $this->store->enqueue('example/repo', 'fixture', 9, worktree: '/tmp/worktree-9', source: Store::SOURCE_EPIC, diagnostics: ['prompt' => 'Implement the fixture'], now: 100);
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->transition($id, Store::RUNNING, 1, $lease['lease_token'], 101));
+        self::assertSame($id, $this->store->terminateEpic('example/repo', 9, Store::DONE, 110));
+        self::assertSame([$id], $this->store->pendingEpicTerminals(), 'the handoff is pending before the worker restarts.');
+
+        // The restarted worker's recovery completes the handoff before it can assign anything.
+        self::assertNull($this->worker()->runNext());
+
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::DONE, $job['state']);
+        self::assertSame([], $this->store->pendingEpicTerminals(), 'the handoff marker is cleared.');
+        $worker = $this->store->worker(1);
+        self::assertNotNull($worker);
+        self::assertNull($worker['active_job_id'], 'the reserved slot is freed by recovery.');
+        self::assertNotNull($job['cleanup_scheduled_at'], 'the worker recovery schedules cleanup.');
+    }
+
+    public function testLiveEpicTerminalDoneIsCompletedByWorkerInterruption(): void
+    {
+        $id = $this->store->enqueue('example/repo', 'fixture', 9, source: Store::SOURCE_EPIC, diagnostics: ['prompt' => 'Implement the fixture']);
+
+        $result = $this->worker(mode: 'epic_terminal')->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::LEASE_LOST, $result->status, 'a DONE outcome stops the engine as a lease loss.');
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::DONE, $job['state'], 'the merge outcome is preserved through the interruption.');
+        self::assertSame([], $this->store->pendingEpicTerminals(), 'the handoff marker is cleared.');
+        $worker = $this->store->worker(1);
+        self::assertNotNull($worker);
+        self::assertNull($worker['active_job_id'], 'the slot is freed after the engine stops.');
+        self::assertNotNull($job['cleanup_scheduled_at'], 'cleanup is scheduled after the engine stops.');
+    }
+
+    public function testLiveEpicTerminalCancelledIsCompletedByWorkerInterruption(): void
+    {
+        $id = $this->store->enqueue('example/repo', 'fixture', 9, source: Store::SOURCE_EPIC, diagnostics: ['prompt' => 'Implement the fixture']);
+
+        $result = $this->worker(mode: 'epic_terminal_cancel')->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::CANCELLED, $result->status, 'a CANCELLED outcome stops the engine as a cancellation.');
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::CANCELLED, $job['state']);
+        self::assertSame([], $this->store->pendingEpicTerminals(), 'the handoff marker is cleared.');
+        $worker = $this->store->worker(1);
+        self::assertNotNull($worker);
+        self::assertNull($worker['active_job_id'], 'the slot is freed after the engine stops.');
+        self::assertNotNull($job['cleanup_scheduled_at'], 'cleanup is scheduled after the engine stops.');
+    }
+
     public function testActiveCancellationTerminatesEngineAndDescendantProcessGroup(): void
     {
         $id = $this->enqueue();

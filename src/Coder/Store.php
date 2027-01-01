@@ -2175,8 +2175,9 @@ final class Store
     /**
      * The post-stop half of the live epic terminal handoff. Once the worker has reconciled (stopped)
      * the engine of a job whose terminal transition was requested by {@see terminateEpic()}, it calls
-     * this to free the reserved worker slot and schedule cleanup for the prepared worktree. The
-     * requested terminal state was already applied by terminateEpic(); this never changes it.
+     * this to free the reserved worker slot, schedule cleanup for the prepared worktree and clear the
+     * pending handoff marker. The requested terminal state was already applied by terminateEpic();
+     * this never changes it.
      */
     public function completeEpicTerminal(int $jobId, ?int $now = null): bool
     {
@@ -2186,8 +2187,12 @@ final class Store
             return false;
         }
         $worktree = $job['worktree'];
+        $diagnostics = $job['diagnostics'];
+        unset($diagnostics['epic_terminal']);
 
-        return $this->transaction(function (\PDO $pdo) use ($jobId, $worktree, $now): bool {
+        return $this->transaction(function (\PDO $pdo) use ($jobId, $worktree, $diagnostics, $now): bool {
+            $pdo->prepare('UPDATE coder_jobs SET diagnostics = :diagnostics, updated_at = :now WHERE id = :job')
+                ->execute(['diagnostics' => json_encode($diagnostics, JSON_THROW_ON_ERROR), 'now' => $now, 'job' => $jobId]);
             $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE active_job_id = :job')
                 ->execute(['now' => $now, 'job' => $jobId]);
             if ($worktree !== null && $worktree !== '') {
@@ -2199,6 +2204,23 @@ final class Store
 
             return true;
         });
+    }
+
+    /**
+     * Job ids whose live epic terminal handoff is still pending: `terminateEpic()` reserved the
+     * worker slot, but the worker died before `completeEpicTerminal()` ran. The worker's restart
+     * recovery reconciles these under the job lock.
+     *
+     * @return list<int>
+     */
+    public function pendingEpicTerminals(): array
+    {
+        $stmt = $this->query(
+            $this->connection(),
+            "SELECT id FROM coder_jobs WHERE json_extract(diagnostics, '$.epic_terminal.state') IS NOT NULL ORDER BY id",
+        );
+
+        return array_values(array_map('intval', $stmt->fetchAll(\PDO::FETCH_COLUMN)));
     }
 
     /**

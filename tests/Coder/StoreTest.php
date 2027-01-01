@@ -1035,12 +1035,14 @@ final class StoreTest extends TestCase
         self::assertNull($job['cleanup_scheduled_at'], 'A live job schedules no cleanup before the engine stops.');
         self::assertSame(['state' => 'done', 'reason' => 'merged', 'at' => 110], $job['diagnostics']['terminal']);
         self::assertSame(1, $this->worker(1)['active_job_id'], 'the worker slot stays reserved until the engine stops.');
+        self::assertSame([$id], $this->store->pendingEpicTerminals(), 'the handoff is pending until the worker reconciles.');
         self::assertNull($this->store->assign(1, 300, 112), 'no reassignment before reconciliation.');
 
         // Worker reconciliation completes the handoff: free the slot and schedule cleanup.
         self::assertTrue($this->store->completeEpicTerminal($id, 120));
         $after = $this->job($id);
         self::assertSame(Store::DONE, $after['state']);
+        self::assertSame([], $this->store->pendingEpicTerminals(), 'the handoff marker is cleared.');
         self::assertNull($this->worker(1)['active_job_id'], 'the slot is freed after reconciliation.');
         self::assertSame(120, $after['cleanup_scheduled_at'], 'cleanup is scheduled after reconciliation.');
         self::assertSame('/tmp/worktree-9', $after['cleanup_path']);
@@ -1073,6 +1075,43 @@ final class StoreTest extends TestCase
         self::assertSame(Store::CANCELLED, $after['state']);
         self::assertNull($this->worker(1)['active_job_id'], 'the slot is freed after reconciliation.');
         self::assertSame(120, $after['cleanup_scheduled_at'], 'cleanup is scheduled after reconciliation.');
+    }
+
+    public function testPendingEpicTerminalIsRecoverableAfterWorkerDeath(): void
+    {
+        $this->store->registerWorker(1);
+        $id = $this->store->enqueue('example/repo', 'coder/issue-9', 9, worktree: '/tmp/worktree-9', source: Store::SOURCE_EPIC, now: 100);
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->transition($id, Store::RUNNING, 1, $lease['lease_token'], 101));
+        $other = $this->store->enqueue('example/repo', 'coder/issue-10', 10, source: Store::SOURCE_EPIC, now: 102);
+
+        self::assertSame($id, $this->store->terminateEpic('example/repo', 9, Store::DONE, 110));
+
+        // The worker died before completing the handoff. A restarted worker re-registers its
+        // identity and reconciles expired leases; neither frees the reserved slot.
+        $restarted = new Store($this->dir);
+        try {
+            $restarted->registerWorker(1, 999);
+            self::assertSame([], $restarted->reconcileExpiredLeases(999), 'a done job is not an expired lease.');
+            self::assertSame([$id], $restarted->pendingEpicTerminals(), 'the pending handoff survives a restart.');
+            self::assertNull($restarted->assign(1, 300, 999), 'the reserved slot is not reassigned before recovery.');
+
+            // The restarted worker's recovery reconciles the process and completes the handoff.
+            self::assertTrue($restarted->completeEpicTerminal($id, 1000));
+            self::assertSame([], $restarted->pendingEpicTerminals());
+            $after = $restarted->job($id);
+            self::assertNotNull($after);
+            $worker = $restarted->worker(1);
+            self::assertNotNull($worker);
+            self::assertNull($worker['active_job_id'], 'the slot is freed after recovery.');
+            self::assertSame(1000, $after['cleanup_scheduled_at'], 'cleanup is scheduled after recovery.');
+            $next = $restarted->assign(1, 300, 1001);
+            self::assertNotNull($next);
+            self::assertSame($other, $next['job_id']);
+        } finally {
+            $restarted->disconnect();
+        }
     }
 
     public function testCompleteEpicTerminalIsANoOpWithoutARequestedTerminal(): void
