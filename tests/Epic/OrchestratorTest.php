@@ -598,7 +598,7 @@ final class OrchestratorTest extends TestCase
         self::assertStringContainsString('#2:', $prompt, 'the commit subject rule is part of the prompt.');
     }
 
-    public function testIssueContentReadFailureWritesNoJobOrLabelsAndNeverLeaksTheBody(): void
+    public function testIssueContentReadFailureRetriesAndNeverLeaksTheBody(): void
     {
         $this->gh->states['a#1'] = $this->pr('a#1', 'merged');
         $this->gh->failContent['anime-db/b#2'] = 'gh graphql read: '.self::BODY_MARKER;
@@ -616,10 +616,24 @@ final class OrchestratorTest extends TestCase
         });
 
         self::assertSame([], $this->gh->labelled, 'no label is written while the issue content read fails');
-        self::assertSame([], $store->jobs(), 'no job is written while the issue content read fails');
+        $jobsBefore = $store->jobs();
+        self::assertSame([], $jobsBefore, 'no job is written while the issue content read fails');
         self::assertSame(1, $this->notifiedCount(), 'the topic is notified once after five failures');
+        self::assertStringContainsString('cannot read issue content for anime-db/b#2', $log, 'the log carries the safe repo#number diagnostic');
+        self::assertStringContainsString('cannot read issue content for anime-db/b#2', $this->notified[0][1], 'the notification carries the safe repo#number diagnostic');
         self::assertStringNotContainsString(self::BODY_MARKER, $this->notified[0][1], 'the notification must not leak the issue body');
         self::assertStringNotContainsString(self::BODY_MARKER, $log, 'the log must not leak the issue body');
+
+        // The failure is transient: once the read works again the next poll enqueues the job and applies both labels.
+        unset($this->gh->failContent['anime-db/b#2']);
+        $c->poll();
+
+        $jobs = $store->jobs();
+        self::assertCount(1, $jobs, 'the next poll retries the read and enqueues exactly one job');
+        $prompt = $jobs[0]['diagnostics']['prompt'] ?? null;
+        self::assertIsString($prompt);
+        self::assertNotSame('', $prompt, 'the retried job carries a non-empty prompt');
+        self::assertSame(['b#2 coder:do-it', 'b#2 coder:in-progress'], $this->gh->labelled, 'the retried poll applies both labels');
     }
 
     public function testInProgressIsRemovedWhenTheEpicPrAppears(): void
