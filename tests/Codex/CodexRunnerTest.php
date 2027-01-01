@@ -442,6 +442,12 @@ final class CodexRunnerTest extends TestCase
         $this->assertReadOnlyRefusesBeforeExec($this->versionFake('0.180.0-alpha', 'plain.jsonl'), '0.180.0-alpha', ['0.180.0']);
     }
 
+    /** A 4th numeric component is part of the identity: 0.180.0.1 refuses against 0.180.0. */
+    public function testReadOnlyRefusesAFourthComponentVersion(): void
+    {
+        $this->assertReadOnlyRefusesBeforeExec($this->versionFake('0.180.0.1', 'plain.jsonl'), '0.180.0.1', ['0.180.0']);
+    }
+
     /** Ambiguous version output (two distinct versions) refuses before any `codex exec` starts. */
     public function testReadOnlyRefusesAmbiguousVersionOutput(): void
     {

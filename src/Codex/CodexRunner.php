@@ -118,6 +118,9 @@ final class CodexRunner implements AgentRunner
     /** The turn of the finished run, from its `--json` stdout ({@see AgentRunner::turnRecord()}). */
     private ?TurnRecord $turnRecord = null;
 
+    /** @var list<array{tool: string, command: string|null, status: string|null}> every tool call of the run */
+    private array $toolCalls = [];
+
     /**
      * @param list<string>          $extraArgs                extra argv for the run (`CODEX_EXTRA_ARGS`)
      * @param int                   $timeout                  overall ceiling for a run (sec); 0 disables it
@@ -286,6 +289,18 @@ final class CodexRunner implements AgentRunner
         return $this->turnRecord;
     }
 
+    /**
+     * Every tool call the run made (shell, MCP, web, file change, sub-agent), in event order. The
+     * smoke entry point uses this as observable evidence of what the read-only sandbox actually
+     * denied, never the model's self-report.
+     *
+     * @return list<array{tool: string, command: string|null, status: string|null}>
+     */
+    public function observedToolCalls(): array
+    {
+        return $this->toolCalls;
+    }
+
     public function pid(): int
     {
         return $this->pid;
@@ -388,15 +403,15 @@ final class CodexRunner implements AgentRunner
     }
 
     /**
-     * The complete build identity of a `codex --version` line, or null when it is missing or
-     * ambiguous. The prerelease/build suffix is part of the identity: `codex-cli 0.180.0-alpha` must
-     * never be read as the release `0.180.0`, and a line that names more than one distinct version is
-     * rejected rather than guessed.
+     * The complete build identity of a `codex --version` line, or null when it is missing, malformed
+     * or ambiguous. The whole whitespace-delimited token must match, so `codex-cli 0.180.0.1` is never
+     * read as the release `0.180.0` and a trailing `.x` is rejected; a line that names more than one
+     * distinct version is rejected rather than guessed.
      */
     private static function parseVersion(string $output): ?string
     {
-        preg_match_all('/\b\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?(?:\+[0-9A-Za-z][0-9A-Za-z.-]*)?\b/', $output, $matches);
-        $versions = array_values(array_unique($matches[0]));
+        preg_match_all('/(?:^|\s)(\d+(?:\.\d+)+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?(?:\+[0-9A-Za-z][0-9A-Za-z.-]*)?)(?=\s|$)/', $output, $matches);
+        $versions = array_values(array_unique($matches[1]));
 
         return count($versions) === 1 ? $versions[0] : null;
     }
@@ -655,6 +670,7 @@ final class CodexRunner implements AgentRunner
         $this->promptWarnings = [];
         $this->promptHash = null;
         $this->turnRecord = null;
+        $this->toolCalls = [];
     }
 
     private function drain(): void
@@ -848,6 +864,7 @@ final class CodexRunner implements AgentRunner
         // own `--json` stdout (never from Codex's `transcript_path`). The review Stop hook enforces
         // the status in-run; the record remains for a diagnostic of the finished turn.
         $this->turnRecord = TurnRecord::fromToolCalls($turn->toolCalls, $turn->finalText);
+        $this->toolCalls = $turn->toolCalls;
 
         $engineError = $turn->error ?? (trim($this->stderr) !== '' ? trim($this->stderr) : null);
 

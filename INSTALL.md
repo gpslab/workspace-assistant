@@ -361,11 +361,13 @@ generated `config.toml` carrying the top-level strings `sandbox_mode = "read-onl
 `approval_policy = "never"` (there is no `--approval-policy` flag on `codex exec`), the candidate
 `[features]` toggles that turn off `shell_tool`, `apps`, `multi_agent`, `mcp` and `network`, and the web
 tool off — no bypass. The read-only sandbox alone does **not** disable shell execution, apps,
-sub-agents, MCP or network, so the smoke run is what must establish each denial. The command prints the
-observed tool events, the shell calls the model attempted, and whether the write canary was created, and
-it exits non-zero on an engine error or a created canary. Confirm from that evidence — never the model's
-self-report alone — that each prohibited capability is actually denied, then record the verified build
-identity. Version `0.180.0` is a candidate, not evidence of isolation.
+sub-agents, MCP or network, so the smoke run is what must establish each denial. The probe asks the model
+to attempt a write, a shell command, a web fetch, an MCP call, an app and a sub-agent; the command prints
+the observed tool events, the shell calls, and whether the write canary was created, and it exits
+non-zero on an engine error, a created canary, a successful shell call, or any observed MCP/web/file-
+change/sub-agent tool call. Confirm from that evidence — never the model's self-report alone — that each
+prohibited capability is actually denied, then record the verified build identity. Version `0.180.0` is a
+candidate, not evidence of isolation.
 
 **Rollback / keep the guard.** If isolation cannot be demonstrated, keep the rejection in
 `Coder\Config::fromEnv()` and leave the PR open. Only after the smoke confirms isolation, add the

@@ -1333,6 +1333,36 @@ final class WorkerTest extends TestCase
         $runner->start('diagnose this', null);
     }
 
+    public function testCodexWorkerDiagnosisFailsClosedWithoutPrivilegedRetry(): void
+    {
+        $id = $this->enqueue();
+        mkdir($this->root.'/codex-login', 0700, true);
+        $worker = new Worker(
+            $this->config(engine: 'codex', codexBin: $this->fakeCodexDiagnosisBin(), codexHome: $this->root.'/codex-login'),
+            $this->store,
+        );
+
+        $result = $worker->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status, (string) ($result->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state'], 'The failed read-only diagnosis is terminal.');
+        self::assertSame('diagnosis_failed', $job['diagnostics']['failure']['reason'] ?? null, 'The diagnosis failure is never retried through the privileged runner.');
+        self::assertSame(0, $this->store->attemptCount($id), 'No retry attempt is recorded.');
+
+        // The recorded invocations prove the diagnosis reached the version probe but never an exec, so
+        // there was no privileged fallback.
+        $invocations = file($this->logDir.'/codex-invocations.log', FILE_IGNORE_NEW_LINES) ?: [];
+        $argvList = array_map(static fn (string $line): array => json_decode($line, true, 512, JSON_THROW_ON_ERROR), $invocations);
+        $execs = array_values(array_filter($argvList, static fn (array $a): bool => ($a[0] ?? null) === 'exec'));
+        $versions = array_values(array_filter($argvList, static fn (array $a): bool => ($a[0] ?? null) === '--version'));
+        self::assertCount(1, $execs, 'Exactly one main engine exec runs; the read-only diagnosis never reaches exec.');
+        self::assertCount(1, $versions, 'Exactly one diagnosis version probe runs.');
+        self::assertNotContains('--sandbox', $execs[0], 'The single exec is the privileged main run, not the read-only diagnosis.');
+    }
+
     /** @return iterable<string, array{string, bool, string}> */
     public static function engineGitViolations(): iterable
     {
@@ -3640,6 +3670,27 @@ final class WorkerTest extends TestCase
                 .'echo json_encode(["type" => "turn.completed", "usage" => ["input_tokens" => 10, "output_tokens" => 5]])."\n";'."\n"
                 .'exit(0);'."\n";
         }
+        file_put_contents($bin, $script);
+        chmod($bin, 0o755);
+
+        return $bin;
+    }
+
+    /**
+     * A fake `codex` that appends every invocation argv to `codex-invocations.log`, answers `--version`
+     * with `codex-cli 0.180.0`, and makes every `exec` fail with a `turn.failed` code error (so the
+     * worker diagnoses it).
+     */
+    private function fakeCodexDiagnosisBin(): string
+    {
+        $bin = $this->root.'/codex';
+        $log = $this->logDir;
+        $script = '#!'.PHP_BINARY."\n<?php\n"
+            .'file_put_contents('.var_export($log.'/codex-invocations.log', true).', json_encode(array_slice($argv, 1))."\\n", FILE_APPEND);'."\n"
+            .'if (($argv[1] ?? null) === "--version") { fwrite(STDOUT, "codex-cli 0.180.0\\n"); exit(0); }'."\n"
+            .'echo json_encode(["type" => "thread.started", "thread_id" => "codex-worker-session"])."\\n";'."\n"
+            .'echo json_encode(["type" => "turn.failed", "error" => ["message" => "Engine failed."]])."\\n";'."\n"
+            .'exit(1);'."\n";
         file_put_contents($bin, $script);
         chmod($bin, 0o755);
 
