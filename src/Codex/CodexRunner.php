@@ -56,6 +56,16 @@ final class CodexRunner implements AgentRunner
 
     private const int CLIP_LENGTH = 60;
 
+    /**
+     * Codex CLI versions whose read-only diagnosis isolation has been proven by the smoke entry point
+     * (bin/codex-diagnosis-smoke.php) against the real CLI under a separate account. Empty by default:
+     * nothing is verified, so the read-only diagnosis profile refuses to run until a version is added
+     * here after the smoke test confirms the prohibited capabilities are actually unavailable.
+     *
+     * @var list<string>
+     */
+    public const array VERIFIED_READONLY_VERSIONS = [];
+
     /** @var resource|null */
     private $proc;
 
@@ -109,20 +119,30 @@ final class CodexRunner implements AgentRunner
     private ?TurnRecord $turnRecord = null;
 
     /**
-     * @param list<string>          $extraArgs    extra argv for the run (`CODEX_EXTRA_ARGS`)
-     * @param int                   $timeout      overall ceiling for a run (sec); 0 disables it
-     * @param int                   $stallTimeout if the process emits no byte for longer than this (sec)
-     *                                            it is considered hung and killed; 0 disables it
-     * @param array<string, string> $extraEnv     extra process environment variables on top of the bot's
-     * @param string                $stateDir     where the run files and the per-run home go; the home is
-     *                                            always under it, never a temp directory
-     * @param bool                  $withAgents   render the built-in sub-agents (not for /compact)
-     * @param string                $homeDir      home of the user the bot runs as, for `~/.claude/agents`
-     * @param string                $codexModel   model passed as `-m`; '' passes none
-     * @param string                $codexHome    login home of the Codex CLI (`CODEX_HOME`); '' means
-     *                                            `<homeDir>/.codex`
-     * @param MemoryContext|null    $memory       memory of the instance (`MEMORY_3LAYER_BIN`), injected
-     *                                            into `instructions.md`; null = off
+     * @param list<string>          $extraArgs                extra argv for the run (`CODEX_EXTRA_ARGS`)
+     * @param int                   $timeout                  overall ceiling for a run (sec); 0 disables it
+     * @param int                   $stallTimeout             if the process emits no byte for longer than this (sec)
+     *                                                        it is considered hung and killed; 0 disables it
+     * @param array<string, string> $extraEnv                 extra process environment variables on top of the bot's
+     * @param string                $stateDir                 where the run files and the per-run home go; the home is
+     *                                                        always under it, never a temp directory
+     * @param bool                  $withAgents               render the built-in sub-agents (not for /compact)
+     * @param string                $homeDir                  home of the user the bot runs as, for `~/.claude/agents`
+     * @param string                $codexModel               model passed as `-m`; '' passes none
+     * @param string                $codexHome                login home of the Codex CLI (`CODEX_HOME`); '' means
+     *                                                        `<homeDir>/.codex`
+     * @param bool                  $readOnly                 run the isolated one-shot diagnosis profile: a fresh
+     *                                                        `exec` in a scratch directory with no bypass, a
+     *                                                        read-only sandbox, approval policy `never` and no
+     *                                                        tools/network/shell/MCP/apps/web/agents, with the CLI
+     *                                                        version verified against {@see VERIFIED_READONLY_VERSIONS}
+     * @param bool                  $disableWebTools          render the web tools off into the run config (the
+     *                                                        coder works from local code, not the web)
+     * @param list<string>          $verifiedReadOnlyVersions the Codex CLI versions whose read-only
+     *                                                        isolation has been proven; empty (the default) refuses
+     *                                                        every version
+     * @param MemoryContext|null    $memory                   memory of the instance (`MEMORY_3LAYER_BIN`), injected
+     *                                                        into `instructions.md`; null = off
      */
     public function __construct(
         private readonly string $codexBin,
@@ -144,6 +164,9 @@ final class CodexRunner implements AgentRunner
         /** Age limit of the evidence kept for a run that ended with an engine error; 0 = no age limit */
         private readonly int $failedRunEvidenceDays = 14,
         private readonly ?MemoryContext $memory = null,
+        private readonly bool $readOnly = false,
+        private readonly bool $disableWebTools = false,
+        private readonly array $verifiedReadOnlyVersions = self::VERIFIED_READONLY_VERSIONS,
     ) {
     }
 
@@ -167,6 +190,14 @@ final class CodexRunner implements AgentRunner
     {
         if ($this->stateDir === '') {
             throw new \RuntimeException('The Codex run requires a STATE_DIR: the per-run home must never live under the system temp dir.');
+        }
+        // The read-only diagnosis profile must never run a CLI whose isolation has not been verified:
+        // prompt instructions and DIAGNOSIS_ENV do not enforce read-only in Codex, so the sandbox and
+        // approval policy of the argv are the only guarantee. An unverified version fails here, before
+        // any process is started, and the supervisor reports it as a diagnosis failure — never a
+        // fallback to the privileged (bypass) runner.
+        if ($this->readOnly) {
+            $this->assertReadOnlyVersionVerified();
         }
         $this->resetState();
         $systemPrompt = $this->systemPrompt();
@@ -342,6 +373,27 @@ final class CodexRunner implements AgentRunner
     }
 
     /**
+     * The read-only diagnosis profile runs only a CLI whose isolation has been proven by the smoke
+     * entry point. The version is read from `codex --version`; anything unparseable or not in
+     * {@see VERIFIED_READONLY_VERSIONS} refuses before a process starts, so the supervisor reports a
+     * diagnosis failure — never a fallback to the privileged (bypass) runner.
+     */
+    private function assertReadOnlyVersionVerified(): void
+    {
+        $result = Process::run([$this->codexBin, '--version'], $this->repoPath, 30, $this->processEnv());
+        $version = self::parseVersion($result['stdout']);
+        if ($result['exit'] !== 0 || $version === null || !in_array($version, $this->verifiedReadOnlyVersions, true)) {
+            throw new \RuntimeException('Codex read-only diagnosis refused: the CLI version '.($version ?? 'unknown').' has not been verified for read-only isolation.');
+        }
+    }
+
+    /** The semver of a `codex --version` line, or null when no version is present. */
+    private static function parseVersion(string $output): ?string
+    {
+        return preg_match('/\b(\d+\.\d+\.\d+)\b/', $output, $m) === 1 ? $m[1] : null;
+    }
+
+    /**
      * Argv of the run: the fixed `codex exec` flags, the optional resume, the pinned model, the
      * instance's extra arguments, then `--` with the prompt last.
      *
@@ -356,17 +408,26 @@ final class CodexRunner implements AgentRunner
     private function argv(string $prompt, ?string $sessionId): array
     {
         $argv = [$this->codexBin, 'exec'];
-        if ($sessionId !== null) {
+        if (!$this->readOnly && $sessionId !== null) {
             $argv[] = 'resume';
             $argv[] = $sessionId;
         }
-        array_push(
-            $argv,
-            '--json',
-            '--skip-git-repo-check',
-            '--dangerously-bypass-approvals-and-sandbox',
-            '--dangerously-bypass-hook-trust',
-        );
+        if ($this->readOnly) {
+            // The isolated diagnosis profile: a fresh one-shot `exec`, never a resume, with no bypass
+            // and no hook trust. The read-only sandbox and the `never` approval policy are what make the
+            // untrusted failure text harmless — a prompt-injected tool call cannot write, reach the
+            // network, run a shell, an MCP server, an app, the web or an agent. The generated config
+            // (see writeRunHome) disables those tools and inherits nothing from the user.
+            array_push($argv, '--json', '--skip-git-repo-check', '--sandbox', 'read-only', '--approval-policy', 'never');
+        } else {
+            array_push(
+                $argv,
+                '--json',
+                '--skip-git-repo-check',
+                '--dangerously-bypass-approvals-and-sandbox',
+                '--dangerously-bypass-hook-trust',
+            );
+        }
         if ($this->codexModel !== '') {
             $argv[] = '-m';
             $argv[] = $this->codexModel;
@@ -477,6 +538,8 @@ final class CodexRunner implements AgentRunner
             $runId,
             $this->forge,
             $this->files[1],
+            readOnly: $this->readOnly,
+            disableWebTools: $this->disableWebTools,
         );
 
         foreach ($renderer->render($warnings) as $relative => $content) {
@@ -499,7 +562,11 @@ final class CodexRunner implements AgentRunner
         }
 
         $this->linkAuth($dir);
-        $this->linkSessions($dir);
+        // The read-only diagnosis profile never resumes, so it must not reach the login home's
+        // retained sessions: only `auth.json` is linked, never the `sessions/` directory.
+        if (!$this->readOnly) {
+            $this->linkSessions($dir);
+        }
     }
 
     /** The login home of the Codex CLI the run links `auth.json` and `sessions` from. */

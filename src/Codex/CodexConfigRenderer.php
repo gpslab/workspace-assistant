@@ -62,6 +62,10 @@ final class CodexConfigRenderer
      *                                           reason text
      * @param string           $jsonStdoutPath   the bot's captured `codex exec --json` stdout, the turn
      *                                           record source of the review Stop hook
+     * @param bool             $readOnly         render the read-only diagnosis home: a `config.toml` with
+     *                                           the sandbox and approval policy and the tools disabled,
+     *                                           and no `hooks.json` or `agents/` (nothing inherited)
+     * @param bool             $disableWebTools  render the web tools off into `config.toml`
      */
     public function __construct(
         private readonly string $systemPrompt,
@@ -73,6 +77,8 @@ final class CodexConfigRenderer
         private readonly string $runId = '',
         private readonly string $forge = Config::FORGE_GITHUB,
         private readonly string $jsonStdoutPath = '',
+        private readonly bool $readOnly = false,
+        private readonly bool $disableWebTools = false,
     ) {
     }
 
@@ -89,10 +95,15 @@ final class CodexConfigRenderer
         $files = [
             self::CONFIG_FILE => $this->configToml(),
             self::INSTRUCTIONS_FILE => $this->systemPrompt."\n",
-            self::HOOKS_FILE => $this->hooksJson(),
         ];
-        foreach ($this->agents() as $name => $agent) {
-            $files[self::AGENTS_DIR.'/'.$name.'.toml'] = $this->agentToml($agent);
+        // The read-only diagnosis home renders generated configuration only: no hooks.json and no
+        // agents/, so no user tool, hook, MCP server, app or agent is inherited. The sandbox and the
+        // approval policy come from the config and the argv together.
+        if (!$this->readOnly) {
+            $files[self::HOOKS_FILE] = $this->hooksJson();
+            foreach ($this->agents() as $name => $agent) {
+                $files[self::AGENTS_DIR.'/'.$name.'.toml'] = $this->agentToml($agent);
+            }
         }
         foreach ($this->overrides as $agent) {
             if ($agent->tools !== null) {
@@ -146,6 +157,23 @@ final class CodexConfigRenderer
         // alongside it (they coexist), so it is not referenced here.
         $toml = "# Workspace Assistant: per-run Codex configuration.\n"
             .'model_instructions_file = '.self::tomlString($this->instructionsPath)."\n";
+        // The read-only diagnosis profile pins the sandbox and approval policy in the generated config
+        // so the isolation does not depend on the prompt or on DIAGNOSIS_ENV. The candidate key names
+        // below are the Codex config.toml schema to be confirmed by the smoke entry point
+        // (bin/codex-diagnosis-smoke.php) before any version is marked verified.
+        if ($this->readOnly) {
+            $toml .= "\n[sandbox]\n"
+                ."mode = \"read-only\"\n"
+                ."network_access = false\n"
+                ."\n[approval_policy]\n"
+                ."mode = \"never\"\n";
+        }
+        // The coder works from local code and test output, not the web: turn the web tools off.
+        if ($this->disableWebTools) {
+            $toml .= "\n[tools]\n"
+                ."web_search = false\n"
+                ."web_fetch = false\n";
+        }
         // The PM contract is strictly sequential, but Codex runs sub-agents in parallel by default.
         // A gated run pins one sub-agent at a time so the gate can verify the serial start/stop
         // sequence; an arch run keeps the default parallelism.

@@ -368,6 +368,97 @@ final class CodexRunnerTest extends TestCase
         $runner->kill();
     }
 
+    /** The read-only diagnosis profile drops the bypass, never resumes, and pins the sandbox + policy. */
+    public function testReadOnlyArgvPinsSandboxAndApprovalNeverWithoutBypassOrResume(): void
+    {
+        $bin = $this->versionFake('0.180.0', 'plain.jsonl');
+        $runner = $this->runner($bin, codexModel: 'gpt-5-codex', readOnly: true, verifiedReadOnlyVersions: ['0.180.0']);
+
+        $runner->start('diagnose this', 'thread-1');
+        $this->waitDone($runner);
+
+        $argv = $this->recordedArgv();
+        self::assertSame(
+            ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'read-only', '--approval-policy', 'never', '-m', 'gpt-5-codex', '--', 'diagnose this'],
+            $argv,
+        );
+        self::assertNotContains('resume', $argv, 'A diagnosis never resumes a thread.');
+        self::assertNotContains('--dangerously-bypass-approvals-and-sandbox', $argv, 'The diagnosis must not bypass the sandbox.');
+        self::assertNotContains('--dangerously-bypass-hook-trust', $argv);
+    }
+
+    /** The read-only home renders generated config only: no hooks.json, no agents, no sessions link. */
+    public function testReadOnlyRunRendersSandboxConfigWithoutHooksAgentsOrSessions(): void
+    {
+        $bin = $this->versionFake('0.180.0', 'plain.jsonl', sleepAfterUs: 3_000_000);
+        $runner = $this->runner($bin, readOnly: true, withAgents: true, verifiedReadOnlyVersions: ['0.180.0']);
+
+        $runner->start('diagnose this', null);
+        $this->waitForFile($this->doneFile());
+        $runner->poll();
+
+        $homes = glob($this->root.'/state/codex-*') ?: [];
+        self::assertCount(1, $homes);
+        $home = $homes[0].'/home';
+        $config = (string) file_get_contents($home.'/config.toml');
+        self::assertStringContainsString('[sandbox]', $config);
+        self::assertStringContainsString('mode = "read-only"', $config);
+        self::assertStringContainsString('network_access = false', $config);
+        self::assertStringContainsString('[approval_policy]', $config);
+        self::assertStringContainsString('mode = "never"', $config);
+        self::assertFileDoesNotExist($home.'/hooks.json', 'The diagnosis must not inherit hooks.');
+        self::assertDirectoryDoesNotExist($home.'/agents', 'The diagnosis must not inherit agents.');
+        self::assertFileDoesNotExist($home.'/sessions', 'The diagnosis must not reach the retained sessions.');
+
+        $runner->kill();
+    }
+
+    /** An unverified CLI version refuses before any `codex exec` starts. */
+    public function testReadOnlyRefusesAnUnverifiedVersion(): void
+    {
+        $bin = $this->versionFake('0.999.0', 'plain.jsonl');
+        $runner = $this->runner($bin, readOnly: true);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('0.999.0');
+
+        $runner->start('diagnose this', null);
+    }
+
+    /** A version probe that fails refuses before any `codex exec` starts. */
+    public function testReadOnlyRefusesWhenTheVersionProbeFails(): void
+    {
+        $bin = $this->root.'/codex';
+        file_put_contents($bin, '#!'.PHP_BINARY."\n<?php exit(2);\n");
+        chmod($bin, 0o755);
+        $runner = $this->runner($bin, readOnly: true);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('not been verified');
+
+        $runner->start('diagnose this', null);
+    }
+
+    /** The coder's normal Codex run disables the web tools in the rendered config. */
+    public function testDisableWebToolsRendersTheWebToolsOff(): void
+    {
+        $bin = $this->fake('plain.jsonl', sleepAfterUs: 3_000_000);
+        $runner = $this->runner($bin, disableWebTools: true);
+
+        $runner->start('hello', null);
+        $this->waitForFile($this->doneFile());
+        $runner->poll();
+
+        $homes = glob($this->root.'/state/codex-*') ?: [];
+        self::assertCount(1, $homes);
+        $config = (string) file_get_contents($homes[0].'/home/config.toml');
+        self::assertStringContainsString('[tools]', $config);
+        self::assertStringContainsString('web_search = false', $config);
+        self::assertStringContainsString('web_fetch = false', $config);
+
+        $runner->kill();
+    }
+
     public function testPurgeRemovesDeadRunHomesAndKeepsLiveOnes(): void
     {
         $dead = $this->root.'/state/codex-20260101-120000-999999-abcd';
@@ -383,9 +474,32 @@ final class CodexRunnerTest extends TestCase
         self::assertDirectoryExists($live);
     }
 
+    /** The purge removes only the orphaned home, never the symlink targets (credential, sessions). */
+    public function testPurgeNeverFollowsSymlinksOrRemovesCredentialsOrRetainedSessions(): void
+    {
+        $loginHome = $this->root.'/login-home';
+        mkdir($loginHome, 0700, true);
+        file_put_contents($loginHome.'/auth.json', '{"OPENAI_API_KEY":"x"}');
+        mkdir($loginHome.'/sessions', 0700, true);
+        file_put_contents($loginHome.'/sessions/rollout.jsonl', '{"type":"thread.started"}');
+
+        $dead = $this->root.'/state/codex-20260101-120000-999999-abcd';
+        mkdir($dead, 0700, true);
+        file_put_contents($dead.'/config.toml', 'model_instructions_file = "x"');
+        symlink($loginHome.'/auth.json', $dead.'/auth.json');
+        symlink($loginHome.'/sessions', $dead.'/sessions');
+
+        CodexRunner::purgeRunHomes($this->root.'/state');
+
+        self::assertDirectoryDoesNotExist($dead, 'The orphaned home is reclaimed.');
+        self::assertFileExists($loginHome.'/auth.json', 'The login credential must survive.');
+        self::assertFileExists($loginHome.'/sessions/rollout.jsonl', 'The retained sessions must survive.');
+    }
+
     /**
      * @param list<string>          $extraArgs
      * @param array<string, string> $extraEnv
+     * @param list<string>          $verifiedReadOnlyVersions
      */
     private function runner(
         string $bin,
@@ -397,6 +511,9 @@ final class CodexRunnerTest extends TestCase
         string $codexHome = '',
         ?MemoryContext $memory = null,
         array $extraEnv = [],
+        bool $readOnly = false,
+        bool $disableWebTools = false,
+        array $verifiedReadOnlyVersions = CodexRunner::VERIFIED_READONLY_VERSIONS,
     ): CodexRunner {
         return new CodexRunner(
             codexBin: $bin,
@@ -413,6 +530,9 @@ final class CodexRunnerTest extends TestCase
             codexModel: $codexModel,
             codexHome: $codexHome,
             memory: $memory,
+            readOnly: $readOnly,
+            disableWebTools: $disableWebTools,
+            verifiedReadOnlyVersions: $verifiedReadOnlyVersions,
         );
     }
 
@@ -432,6 +552,31 @@ final class CodexRunnerTest extends TestCase
             .'$lines = file('.var_export($fixturePath, true).', FILE_IGNORE_NEW_LINES);'."\n"
             .'foreach ($lines as $line) { fwrite(STDOUT, $line."\n"); fflush(STDOUT); }'."\n"
             .($stderr !== '' ? 'fwrite(STDERR, '.var_export($stderr, true).');'."\n" : '')
+            .'touch('.var_export($this->doneFile(), true).');'."\n"
+            .($sleepAfterUs > 0 ? 'usleep('.$sleepAfterUs.');'."\n" : '')
+            .'exit('.$exitCode.');'."\n";
+        file_put_contents($bin, $script);
+        chmod($bin, 0o755);
+
+        return $bin;
+    }
+
+    /**
+     * A fake `codex` that answers `--version` with $version, and otherwise records its argv and
+     * `CODEX_HOME` and replays $fixture exactly like {@see fake()}.
+     */
+    private function versionFake(string $version, string $fixture, int $exitCode = 0, int $sleepAfterUs = 0): string
+    {
+        $bin = $this->root.'/codex';
+        $fixturePath = $this->root.'/'.$fixture;
+        $this->writeFixture($fixturePath, $fixture);
+        $script = '#!'.PHP_BINARY."\n<?php\n"
+            .'if (($argv[1] ?? null) === "--version") { fwrite(STDOUT, '.var_export('codex '.$version, true).'."\n"); exit(0); }'."\n"
+            .'file_put_contents('.var_export($this->binFile(), true).', $argv[0]);'."\n"
+            .'file_put_contents('.var_export($this->argvFile(), true).', json_encode(array_slice($argv, 1)));'."\n"
+            .'file_put_contents('.var_export($this->envFile(), true).', json_encode(["CODEX_HOME" => getenv("CODEX_HOME")]));'."\n"
+            .'$lines = file('.var_export($fixturePath, true).', FILE_IGNORE_NEW_LINES);'."\n"
+            .'foreach ($lines as $line) { fwrite(STDOUT, $line."\n"); fflush(STDOUT); }'."\n"
             .'touch('.var_export($this->doneFile(), true).');'."\n"
             .($sleepAfterUs > 0 ? 'usleep('.$sleepAfterUs.');'."\n" : '')
             .'exit('.$exitCode.');'."\n";
