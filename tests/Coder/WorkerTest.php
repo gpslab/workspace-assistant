@@ -1319,17 +1319,37 @@ final class WorkerTest extends TestCase
         self::assertSame('quota', $result->limitClass, 'The codex limit signal reaches the worker classifier.');
     }
 
-    public function testCodexWorkerDiagnosisRunnerRefusesTheUnverifiedVersionGate(): void
+    public function testCodexWorkerDiagnosisRunnerAcceptsTheVerifiedVersion(): void
     {
         $worker = new Worker($this->config(engine: 'codex', codexBin: $this->fakeCodexBin()), $this->store);
+        /** @var CodexRunner $runner */
+        $runner = (new \ReflectionMethod(Worker::class, 'runner'))->invoke($worker, $this->repository, true);
+
+        // The worker builds the read-only diagnosis runner with the verified set (0.180.0), so a fake
+        // CLI that reports 0.180.0 passes the gate and runs.
+        $runner->start('diagnose this', null);
+        while ($runner->poll() === RunnerState::Running) {
+            usleep(20_000);
+        }
+        self::assertFalse($runner->result()->isError, (string) $runner->result()->text);
+    }
+
+    public function testCodexWorkerDiagnosisRunnerRefusesAnUnverifiedVersionBeforeExec(): void
+    {
+        $bin = $this->root.'/codex-unverified';
+        file_put_contents($bin, '#!'.PHP_BINARY."\n<?php\n"
+            .'if (($argv[1] ?? null) === "--version") { fwrite(STDOUT, "codex-cli 0.999.0\n"); exit(0); }'."\n"
+            .'exit(0);'."\n");
+        chmod($bin, 0o755);
+
+        $worker = new Worker($this->config(engine: 'codex', codexBin: $bin), $this->store);
         /** @var CodexRunner $runner */
         $runner = (new \ReflectionMethod(Worker::class, 'runner'))->invoke($worker, $this->repository, true);
 
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('not been verified');
 
-        // The worker builds the read-only diagnosis runner with the empty verified set, so the version
-        // gate refuses before any exec — the diagnosis fails closed, never a privileged retry.
+        // An unverified build identity fails before any diagnosis exec — never a privileged retry.
         $runner->start('diagnose this', null);
     }
 
@@ -1352,15 +1372,18 @@ final class WorkerTest extends TestCase
         self::assertSame('diagnosis_failed', $job['diagnostics']['failure']['reason'] ?? null, 'The diagnosis failure is never retried through the privileged runner.');
         self::assertSame(0, $this->store->attemptCount($id), 'No retry attempt is recorded.');
 
-        // The recorded invocations prove the diagnosis reached the version probe but never an exec, so
-        // there was no privileged fallback.
+        // The recorded invocations prove the diagnosis reached the version probe and then the read-only
+        // exec (which also failed), so there was no privileged fallback: exactly two execs (the main run
+        // and the read-only diagnosis) and one version probe, with the sandbox flag only on the
+        // diagnosis exec.
         $invocations = file($this->logDir.'/codex-invocations.log', FILE_IGNORE_NEW_LINES) ?: [];
         $argvList = array_map(static fn (string $line): array => json_decode($line, true, 512, JSON_THROW_ON_ERROR), $invocations);
         $execs = array_values(array_filter($argvList, static fn (array $a): bool => ($a[0] ?? null) === 'exec'));
         $versions = array_values(array_filter($argvList, static fn (array $a): bool => ($a[0] ?? null) === '--version'));
-        self::assertCount(1, $execs, 'Exactly one main engine exec runs; the read-only diagnosis never reaches exec.');
+        self::assertCount(2, $execs, 'Exactly the main exec and the read-only diagnosis exec run.');
         self::assertCount(1, $versions, 'Exactly one diagnosis version probe runs.');
-        self::assertNotContains('--sandbox', $execs[0], 'The single exec is the privileged main run, not the read-only diagnosis.');
+        self::assertNotContains('--sandbox', $execs[0], 'The first exec is the privileged main run, not the read-only diagnosis.');
+        self::assertContains('--sandbox', $execs[1], 'The second exec is the read-only diagnosis.');
     }
 
     /** @return iterable<string, array{string, bool, string}> */

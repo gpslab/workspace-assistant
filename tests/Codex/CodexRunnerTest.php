@@ -406,11 +406,14 @@ final class CodexRunnerTest extends TestCase
         self::assertStringContainsString('approval_policy = "never"', $config);
         self::assertStringNotContainsString('[sandbox]', $config, 'sandbox_mode is a top-level string, not a [sandbox] table.');
         self::assertStringNotContainsString('[approval_policy]', $config, 'approval_policy is a top-level string, not a table.');
-        // The feature toggles are the controls that enforce isolation: shell_tool and apps are the two
-        // the authenticated smoke confirmed effective; the rest are the remaining candidates.
-        foreach (['shell_tool', 'apps', 'multi_agent', 'mcp', 'network'] as $feature) {
+        // The feature toggles that enforce isolation are `shell_tool` and `apps` (the two the
+        // authenticated smoke confirmed effective); web search, MCP and collaboration are accepted.
+        foreach (['shell_tool', 'apps'] as $feature) {
             self::assertStringContainsString($feature.' = false', $config, 'The diagnosis must disable '.$feature.'.');
         }
+        self::assertStringNotContainsString('multi_agent = false', $config, 'The diagnosis must not claim to disable sub-agents it accepts.');
+        self::assertStringNotContainsString('mcp = false', $config, 'The diagnosis must not claim to disable MCP it accepts.');
+        self::assertStringNotContainsString('network = false', $config, 'The diagnosis must not claim to disable the network it accepts.');
         self::assertFileDoesNotExist($home.'/hooks.json', 'The diagnosis must not inherit hooks.');
         self::assertDirectoryDoesNotExist($home.'/agents', 'The diagnosis must not inherit agents.');
         self::assertFileDoesNotExist($home.'/sessions', 'The diagnosis must not reach the retained sessions.');
@@ -488,6 +491,50 @@ final class CodexRunnerTest extends TestCase
         self::assertStringNotContainsString('web_fetch', $config, '`web_fetch` is not a Codex key and must not be written.');
 
         $runner->kill();
+    }
+
+    /** The read-only diagnosis profile with the default verified set accepts a fake 0.180.0 CLI. */
+    public function testReadOnlyAcceptsTheVerifiedZeroOneEightyByDefault(): void
+    {
+        $bin = $this->versionFake('0.180.0', 'plain.jsonl');
+        $runner = $this->runner($bin, readOnly: true);
+
+        $runner->start('diagnose this', null);
+        $this->waitDone($runner);
+
+        self::assertFalse($runner->result()->isError);
+        self::assertSame(['exec', '--json', '--skip-git-repo-check', '--sandbox', 'read-only', '--', 'diagnose this'], $this->recordedArgv());
+    }
+
+    /** `observedItems()` exposes the raw `item` payloads, including types the normal parser drops. */
+    public function testObservedItemsExposesTheRawItemPayloadsIncludingUnknownTypes(): void
+    {
+        $bin = $this->fake('raw-items.jsonl');
+        $runner = $this->runner($bin);
+
+        $runner->start('hello', null);
+        $this->waitDone($runner);
+
+        self::assertSame(
+            ['command_execution', 'agent_message', 'web_search', 'new_tool_call'],
+            array_map(static fn (array $item): string => (string) $item['type'], $runner->observedItems()),
+        );
+    }
+
+    /** A second start resets the accumulated raw items, so a diagnosis never sees the prior run's tools. */
+    public function testObservedItemsAreResetBetweenRuns(): void
+    {
+        $bin = $this->fake('raw-items.jsonl');
+        $runner = $this->runner($bin);
+
+        $runner->start('hello', null);
+        $this->waitDone($runner);
+        self::assertNotSame([], $runner->observedItems(), 'The first run records raw items.');
+
+        $runner->start('again', null);
+        self::assertSame([], $runner->observedItems(), 'start() resets the accumulated raw items before the new run.');
+        $this->waitDone($runner);
+        self::assertNotSame([], $runner->observedItems(), 'The second run records its own raw items.');
     }
 
     public function testPurgeRemovesDeadRunHomesAndKeepsLiveOnes(): void
@@ -660,6 +707,12 @@ final class CodexRunnerTest extends TestCase
             'no-rollout.jsonl' => [
                 '{"type":"thread.started","thread_id":"codex-thread-5"}',
                 '{"type":"turn.failed","error":{"message":"No rollout found for thread id thread-1"}}',
+            ],
+            'raw-items.jsonl' => [
+                '{"type":"item.completed","item":{"type":"command_execution","command":"ls","exit_code":0}}',
+                '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"done"}}',
+                '{"type":"item.completed","item":{"type":"web_search","query":"x"}}',
+                '{"type":"item.started","item":{"type":"new_tool_call","name":"lookup"}}',
             ],
             default => throw new \RuntimeException("Unknown fixture {$name}."),
         };
