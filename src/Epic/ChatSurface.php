@@ -34,6 +34,9 @@ final class ChatSurface
     /** `answerCallbackQuery` shows at most 200 characters; longer callback text is cut to fit. */
     private const int CALLBACK_ANSWER_MAX = 200;
 
+    /**
+     * @param ?\Closure(string): void $stopJobs cancel the epic's active coder jobs (pause)
+     */
     public function __construct(
         private readonly Database $db,
         private readonly TelegramClient $tg,
@@ -42,6 +45,7 @@ final class ChatSurface
         private readonly Card $card,
         private readonly Locale $locale,
         private readonly KimiGateGuard $kimiGate,
+        private readonly ?\Closure $stopJobs = null,
     ) {
     }
 
@@ -210,6 +214,9 @@ final class ChatSurface
             return $this->t('epic.already_paused', ['slug' => $epic['slug']]);
         }
         $this->db->epicSetStatus($epic['slug'], self::EPIC_PAUSED);
+        if ($this->stopJobs !== null) {
+            ($this->stopJobs)($epic['slug']);
+        }
         $this->card->update($epic['slug']);
 
         return $this->t('epic.paused', ['slug' => $epic['slug']]);

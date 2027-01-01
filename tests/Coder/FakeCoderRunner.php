@@ -59,6 +59,16 @@ final class FakeCoderRunner implements AgentRunner
                 'expired' => $expired, 'jobs' => $store->jobs(),
             ], JSON_THROW_ON_ERROR));
         }
+        if (str_starts_with($this->mode, 'epic_terminal')) {
+            $state = $this->mode === 'epic_terminal_cancel' ? Store::CANCELLED : Store::DONE;
+            $store = new Store($this->stateDir);
+            foreach ($store->jobs(Store::RUNNING) as $job) {
+                if (($job['source'] ?? null) === Store::SOURCE_EPIC && $job['issue_number'] !== null) {
+                    $store->terminateEpic((string) $job['repository'], (int) $job['issue_number'], $state, time());
+                    break;
+                }
+            }
+        }
         if ($this->mode === 'worker_env') {
             // Simulate a worker-side environmental failure: revoke the shared branch namespace so the
             // worker's own `git commit` fails "Permission denied" (never an engine `RunAnswer`). The

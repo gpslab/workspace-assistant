@@ -270,7 +270,21 @@ final class OrchestratorTest extends TestCase
 
     private function orchestrator(int $tick = 1800, int $stall = 3, int $quiet = 600, int $answer = 7200, int $budget = 20, ?Card $card = null, ?string $locale = 'en', ?Routing $coderRouting = null, ?Store $coderStore = null, bool $multiRepoReady = false): Orchestrator
     {
-        return new Orchestrator(
+        /** @var Orchestrator|null $orchestrator */
+        $orchestrator = null;
+        // Mirror the production block wiring: record the block, then stop the epic's active coder
+        // jobs; a failed stop must never swallow the already-recorded block reason.
+        $block = function (string $slug, string $reason) use (&$orchestrator): void {
+            $this->blocked[] = [$slug, $reason];
+            $this->db->epicBlock($slug, $reason);
+            try {
+                $orchestrator?->stopEpicJobs($slug);
+            } catch (\Throwable) {
+                // A failed job stop must never swallow the block.
+            }
+        };
+
+        return $orchestrator = new Orchestrator(
             $this->db,
             $this->gh,
             function (string $slug, string $run, ?string $pr): bool {
@@ -278,10 +292,7 @@ final class OrchestratorTest extends TestCase
 
                 return $this->enqueueOk;
             },
-            function (string $slug, string $reason): void {
-                $this->blocked[] = [$slug, $reason];
-                $this->db->epicBlock($slug, $reason);
-            },
+            $block,
             $tick,
             $stall,
             $quiet,
@@ -825,6 +836,136 @@ final class OrchestratorTest extends TestCase
         self::assertSame([$jobId], array_column($store->jobs(), 'id'), 'a failed label write must not enqueue a second epic job');
     }
 
+    public function testMergedEpicTaskTerminatesItsJobAsDoneAndSchedulesCleanup(): void
+    {
+        $this->gh->states['a#1'] = $this->pr('a#1', 'merged');
+        $this->gh->states['b#2'] = $this->pr('b#2', 'merged');
+        $store = $this->coderStore();
+        $store->enqueue('anime-db/b', 'coder/issue-2', 2, worktree: '/tmp/wt-2', diagnostics: ['epic' => 'epic', 'task' => 'b#2'], source: Store::SOURCE_EPIC, now: $this->now);
+
+        $this->orchestrator(coderStore: $store)->poll();
+
+        $job = $store->job($store->jobs()[0]['id']);
+        self::assertNotNull($job);
+        self::assertSame(Store::DONE, $job['state'], 'a merged epic task moves its job to done.');
+        self::assertNotNull($job['cleanup_scheduled_at'], 'the merged epic job schedules worktree cleanup.');
+    }
+
+    public function testBlockingTheEpicCancelsItsActiveJob(): void
+    {
+        $store = $this->coderStore();
+        $store->enqueue('anime-db/b', 'coder/issue-2', 2, worktree: '/tmp/wt-2', diagnostics: ['epic' => 'epic', 'task' => 'b#2'], source: Store::SOURCE_EPIC, now: $this->now);
+
+        $c = $this->orchestrator(tick: 100, stall: 2, coderStore: $store);
+        $this->settle($c);
+        for ($i = 0; $i < 2; ++$i) {
+            $this->now += 100;
+            $c->poll();
+            $this->enqueued = [];
+        }
+        $this->now += 100;
+        $c->poll();
+
+        self::assertSame(1, $this->blockedCount());
+        $job = $store->job($store->jobs()[0]['id']);
+        self::assertNotNull($job);
+        self::assertSame(Store::CANCELLED, $job['state'], 'blocking the epic cancels its active job.');
+        self::assertNotNull($job['cleanup_scheduled_at'], 'the cancelled epic job schedules worktree cleanup.');
+    }
+
+    public function testStopEpicJobsCancelsActiveJobs(): void
+    {
+        $store = $this->coderStore();
+        $store->enqueue('anime-db/b', 'coder/issue-2', 2, worktree: '/tmp/wt-2', source: Store::SOURCE_EPIC, now: $this->now);
+
+        $this->orchestrator(coderStore: $store)->stopEpicJobs('epic');
+
+        $job = $store->job($store->jobs()[0]['id']);
+        self::assertNotNull($job);
+        self::assertSame(Store::CANCELLED, $job['state'], 'the cancel/pause seam cancels active epic jobs.');
+        self::assertNotNull($job['cleanup_scheduled_at']);
+    }
+
+    public function testFailedEpicJobBlocksTheEpicWithTheFailureReason(): void
+    {
+        $store = $this->coderStore();
+        $this->failEpicJob($store, [
+            'failure' => ['reason' => 'machine-token', 'diagnosis' => ['reason' => 'diag reason']],
+            'error' => 'raw error',
+        ], 'raw error');
+
+        $this->orchestrator(coderStore: $store)->poll();
+
+        self::assertSame(1, $this->blockedCount());
+        self::assertSame('machine-token', $this->blockedReason(), 'failure.reason wins over the diagnosis and the last error.');
+    }
+
+    public function testFailedEpicJobBlocksTheEpicWithTheDiagnosisReason(): void
+    {
+        $store = $this->coderStore();
+        $this->failEpicJob($store, [
+            'failure' => ['diagnosis' => ['reason' => 'diag reason']],
+            'error' => 'raw error',
+        ], 'raw error');
+
+        $this->orchestrator(coderStore: $store)->poll();
+
+        self::assertSame(1, $this->blockedCount());
+        self::assertSame('diag reason', $this->blockedReason(), 'the diagnosed reason is projected when failure.reason is absent.');
+    }
+
+    public function testFailedEpicJobBlocksTheEpicWithTheLastError(): void
+    {
+        $store = $this->coderStore();
+        $this->failEpicJob($store, ['error' => 'raw error'], 'raw error');
+
+        $this->orchestrator(coderStore: $store)->poll();
+
+        self::assertSame(1, $this->blockedCount());
+        self::assertSame('raw error', $this->blockedReason(), 'the last error is projected when no failure reason exists.');
+    }
+
+    public function testResumedEpicIsNotReblockedByAnAlreadyProjectedFailure(): void
+    {
+        $store = $this->coderStore();
+        $this->failEpicJob($store, ['failure' => ['reason' => 'machine-token']], 'raw error');
+
+        $c = $this->orchestrator(coderStore: $store);
+        $c->poll();
+        self::assertSame(1, $this->blockedCount());
+        self::assertSame('machine-token', $this->blockedReason());
+
+        // /epic resume puts the epic back to running; the failure is already projected.
+        $this->db->epicResume('epic');
+        self::assertSame('running', $this->db->epicGet('epic')['status'] ?? null);
+        // epicResume() stamps the wall clock, so the next poll's stagnation timer starts from it.
+        $this->now = time();
+
+        $c->poll();
+
+        self::assertSame(1, $this->blockedCount(), 'an already-projected failure must not re-block the resumed epic.');
+        self::assertSame('running', $this->db->epicGet('epic')['status'] ?? null, 'the epic stays running after resume.');
+    }
+
+    public function testAMergedSiblingIsDoneBeforeAFailedSiblingBlocks(): void
+    {
+        $store = $this->coderStore();
+        $this->failEpicJob($store, ['failure' => ['reason' => 'engine exploded']], 'raw error');
+        $this->gh->states['a#1'] = $this->pr('a#1', 'merged');
+        $aId = $store->enqueue('anime-db/a', 'coder/issue-1', 1, worktree: '/tmp/wt-a', diagnostics: ['epic' => 'epic', 'task' => 'a#1'], source: Store::SOURCE_EPIC, now: $this->now);
+
+        $this->orchestrator(
+            coderRouting: new Routing(['anime-db/a' => 'coder', 'anime-db/b' => 'coder']),
+            coderStore: $store,
+        )->poll();
+
+        $aJob = $store->job($aId);
+        self::assertNotNull($aJob);
+        self::assertSame(Store::DONE, $aJob['state'], 'the merged sibling is done before the failed sibling blocks.');
+        self::assertSame(1, $this->blockedCount());
+        self::assertSame('engine exploded', $this->blockedReason());
+    }
+
     /** An epic task whose hot review requested changes: `$reviewedOnHead` says whether the review sits on the current head. */
     private function requestChanges(string $head, bool $reviewedOnHead, string $reviewHead): TaskState
     {
@@ -840,6 +981,22 @@ final class OrchestratorTest extends TestCase
             epicVerdict: 'CHANGES_REQUESTED',
             epicReviewHead: $reviewHead,
         );
+    }
+
+    /**
+     * Fail an epic job for `b#2` with the given diagnostics and a distinct `last_error`.
+     *
+     * @param array<string, mixed> $diagnostics
+     */
+    private function failEpicJob(Store $store, array $diagnostics, string $lastError): int
+    {
+        $store->registerWorker(1, $this->now);
+        $jobId = $store->enqueue('anime-db/b', 'coder/issue-2', 2, diagnostics: array_merge(['epic' => 'epic', 'task' => 'b#2'], $diagnostics), source: Store::SOURCE_EPIC, now: $this->now);
+        $lease = $store->assign(1, 300, $this->now);
+        self::assertNotNull($lease);
+        self::assertTrue($store->fail($jobId, 1, $lease['lease_token'], $lastError, null, $this->now));
+
+        return $jobId;
     }
 
     /** Park an epic job in `awaiting_action` at `$head`, as the controller leaves it after publishing the draft PR. */

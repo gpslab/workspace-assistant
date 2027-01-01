@@ -127,6 +127,31 @@ final class Orchestrator
     }
 
     /**
+     * Cancel every active `source=epic` job of the epic's tasks. It is the single seam for the
+     * epic's stop transitions: the block transition (the bot's wrapped block closure), and the
+     * external pause/cancel transitions (ChatSurface and JobRunner). Idempotent — a task with no
+     * active job is a no-op, and a terminal job is never touched again.
+     */
+    public function stopEpicJobs(string $slug): void
+    {
+        if ($this->coderStore === null) {
+            return;
+        }
+        $now = ($this->now ?? time(...))();
+        foreach ($this->db->epicTasks($slug) as $task) {
+            $number = $this->owners->parse($task['task'])[2];
+            if ($number === null) {
+                continue;
+            }
+            $repository = $this->owners->slug($task['task']);
+            if (!$this->coderStore->hasActiveEpicJob($repository, $number)) {
+                continue;
+            }
+            $this->coderStore->terminateEpic($repository, $number, Store::CANCELLED, $now);
+        }
+    }
+
+    /**
      * @return array{fingerprint:string, attention:string, external:string, states:array<string, TaskState>, master:array<string, array{state: string, oid: string, branch: string}>}
      */
     private function snapshot(string $slug): array
@@ -227,6 +252,16 @@ final class Orchestrator
         $snap = $this->snapshot($slug);
         $states = $snap['states'];
 
+        // Confirmed merges are processed before the failure projection: a block on a failed task must
+        // never cancel the already-merged sibling's active job before it is marked done.
+        $this->terminateMergedEpicJobs($slug, $states, $now);
+
+        // A failed epic job blocks the epic with the job's own diagnostic reason — never the generic
+        // `no_movement` timeout — so a real failure stays distinguishable from stagnation.
+        if ($this->blockOnFailedEpicJob($slug, $states)) {
+            return $states;
+        }
+
         if ($this->blockOnStaleAnswer($slug, $states, $now)) {
             return $states;
         }
@@ -320,6 +355,95 @@ final class Orchestrator
         if (($this->enqueue)($slug, Run::TICK, null)) {
             $this->db->epicTickQueued($slug, $now, $stale);
         }
+    }
+
+    /**
+     * The failure projection: a `failed` `source=epic` job blocks the epic with the reason taken from
+     * the job's diagnostics (last error / failure reason), not the `no_movement` timeout. The first
+     * unprojected failed task wins; the epic stops on the next poll after the job failed. Once the
+     * failure is projected it is recorded on the job, so a resume never re-blocks the epic on it.
+     *
+     * @param array<string, TaskState> $states
+     */
+    private function blockOnFailedEpicJob(string $slug, array $states): bool
+    {
+        if ($this->coderStore === null) {
+            return false;
+        }
+        foreach ($this->db->epicTasks($slug) as $task) {
+            // A task whose PR has since merged is no longer failing: its work landed another way.
+            if (($states[$task['task']]->prState ?? null) === TaskState::MERGED) {
+                continue;
+            }
+            $number = $this->owners->parse($task['task'])[2];
+            if ($number === null) {
+                continue;
+            }
+            $job = $this->coderStore->unprojectedEpicFailure($this->owners->slug($task['task']), $number);
+            if ($job === null) {
+                continue;
+            }
+            ($this->block)($slug, $this->epicFailureReason($job));
+            $this->coderStore->projectEpicFailure($job['id']);
+
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * A merged task's active epic job is done. The job may already be terminal (an earlier poll, or a
+     * task the orchestrator dispatched and the coder then abandoned); `terminateEpic()` is idempotent
+     * and returns null for a non-active job, so the call is always safe.
+     *
+     * @param array<string, TaskState> $states
+     */
+    private function terminateMergedEpicJobs(string $slug, array $states, int $now): void
+    {
+        if ($this->coderStore === null) {
+            return;
+        }
+        foreach ($this->db->epicTasks($slug) as $task) {
+            if (($states[$task['task']]->prState ?? null) !== TaskState::MERGED) {
+                continue;
+            }
+            $number = $this->owners->parse($task['task'])[2];
+            if ($number === null) {
+                continue;
+            }
+            $repository = $this->owners->slug($task['task']);
+            if (!$this->coderStore->hasActiveEpicJob($repository, $number)) {
+                continue;
+            }
+            $this->coderStore->terminateEpic($repository, $number, Store::DONE, $now);
+        }
+    }
+
+    /**
+     * The block reason projected from a failed epic job: the durable failure reason the worker wrote
+     * centrally, then the diagnosed reason, then the last error. A real failure must be
+     * distinguishable from the generic `no_movement` stagnation timeout.
+     *
+     * @param array<string, mixed> $job
+     */
+    private function epicFailureReason(array $job): string
+    {
+        $diagnostics = $job['diagnostics'];
+        $reason = $diagnostics['failure']['reason'] ?? null;
+        if (is_string($reason) && $reason !== '') {
+            return $reason;
+        }
+        $reason = $diagnostics['failure']['diagnosis']['reason'] ?? null;
+        if (is_string($reason) && $reason !== '') {
+            return $reason;
+        }
+        $error = $job['last_error'] ?? null;
+        if (is_string($error) && $error !== '') {
+            return $error;
+        }
+
+        return (string) ($diagnostics['error'] ?? '');
     }
 
     /**

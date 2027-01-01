@@ -94,7 +94,7 @@ final class Bot implements LoopControl
     private readonly JobRunner $jobRunner;
     private readonly MemorySync $memorySync;
     private readonly KimiGateGuard $kimiGate;
-    private readonly ?Orchestrator $orchestrator;
+    private ?Orchestrator $orchestrator;
     private readonly Locales $locales;
     private readonly QueueScheduler $queueScheduler;
     private readonly RunLifecycle $runLifecycle;
@@ -139,14 +139,19 @@ final class Bot implements LoopControl
         $this->kimiGate = $kimiGate ?? new KimiGateGuard($config, $this->locale);
         $this->albumBuffer = new AlbumBuffer();
         $this->epicCard = new Card($db, $tg, $config->repoPath, $config->epicsDir, $config->epicTickMinutes * 60, $this->locale);
-        $this->epicChat = new ChatSurface($db, $tg, $config, $git, $this->epicCard, $this->locale, $this->kimiGate);
+        // The epic pause/cancel seams stop the epic's active coder jobs. The orchestrator is built later
+        // in this constructor, so the closure dereferences it lazily at invocation time.
+        $stopEpicJobs = function (string $slug): void {
+            $this->orchestrator?->stopEpicJobs($slug);
+        };
+        $this->epicChat = new ChatSurface($db, $tg, $config, $git, $this->epicCard, $this->locale, $this->kimiGate, $stopEpicJobs);
         $this->queueTexts = new QueueTexts($this->locale);
         // Memory of the instance: off unless MEMORY_3LAYER_BIN is set, and off on Claude Code whatever the
         // setting says, because that engine reads the user scope itself (Config::memoryBin()) — OpenCode
         // and Kimi read none, so both get it. JobRunner starts a pull before a run and a push after it;
         // the loop reaps them here, outside the job.
         $this->memorySync = new MemorySync($config->memoryBin(), $config->stateDir, $config->repoPath);
-        $this->jobRunner = new JobRunner($config, $db, $tg, $git, $this->delivery, $this->locale, $this->inbox, $this->subRepoSync, $this->queueTexts, $this->epicCard, $this->runState, $runnerFactory ?? new RunnerFactory($config, $this->locale), $this->memorySync);
+        $this->jobRunner = new JobRunner($config, $db, $tg, $git, $this->delivery, $this->locale, $this->inbox, $this->subRepoSync, $this->queueTexts, $this->epicCard, $this->runState, $runnerFactory ?? new RunnerFactory($config, $this->locale), $this->memorySync, stopJobs: $stopEpicJobs);
         $this->modeAndLang = new ModeAndLang($db, $tg, $this->locale, $this->jobRunner, $this->locales);
         $this->modelSwitcher = new ModelSwitcher($config, $db, $tg, $this->locale, $this->jobRunner);
         $this->dirtyTree = new DirtyTreeDecision($config, $db, $tg, $git, $this->delivery, $this->locale, $this->queueTexts, $this->runResult, $this->secretBlocker);
@@ -165,8 +170,19 @@ final class Bot implements LoopControl
             $this->dirtyTree,
         ];
         $notifier = new EpicNotifier($db, $this->delivery, $this->epicCard, $this->locale);
+        // Every block transition routes through this closure: record the block, then stop the epic's
+        // active coder jobs. The orchestrator is built later in this constructor, so stopEpicJobs is
+        // dereferenced lazily; a failed job stop must never swallow the already-recorded block reason.
+        $blockEpic = function (string $slug, string $reason) use ($notifier): void {
+            $notifier->blockEpic($slug, $reason);
+            try {
+                $this->orchestrator?->stopEpicJobs($slug);
+            } catch (\Throwable $e) {
+                Log::line("epic {$slug}: failed to stop coder jobs: ".$e->getMessage());
+            }
+        };
         $runPrompt = new RunPrompt($db, $config, $github);
-        $this->queueScheduler = new QueueScheduler($config, $db, $tg, $git, $sessionFiles, $this->delivery, $this->locale, $this->locales, $this->queueTexts, $this->dirtyTree, $this->runState, $runPrompt, $this->inbox, $this->subRepoSync, $this->jobRunner, $this->kimiGate, $notifier->blockEpic(...));
+        $this->queueScheduler = new QueueScheduler($config, $db, $tg, $git, $sessionFiles, $this->delivery, $this->locale, $this->locales, $this->queueTexts, $this->dirtyTree, $this->runState, $runPrompt, $this->inbox, $this->subRepoSync, $this->jobRunner, $this->kimiGate, $blockEpic);
         $this->commandRouter = $this->buildCommandRouter();
         $this->commandMenu = new Menu($this->commandRouter, $tg, $this->locale);
         // The Orchestrator connects wherever epics do, Kimi included: what a gated epic run needs is
@@ -176,7 +192,7 @@ final class Bot implements LoopControl
             $db,
             $github,
             $this->queueScheduler->enqueueEpicRun(...),
-            $notifier->blockEpic(...),
+            $blockEpic,
             $config->epicTickMinutes * 60,
             $config->epicStallTicks,
             $config->epicQuietMinutes * 60,
@@ -193,7 +209,7 @@ final class Bot implements LoopControl
                 : null,
             multiRepoReady: $config->coderMultiRepoReady,
         );
-        $this->runLifecycle = new RunLifecycle($config, $db, $git, $this->delivery, $this->locale, $this->epicCard, $notifier, $this->runResult, $this->dirtyTree, $this->orchestrator, $this->secretBlocker, $github);
+        $this->runLifecycle = new RunLifecycle($config, $db, $git, $this->delivery, $this->locale, $this->epicCard, $notifier, $this->runResult, $this->dirtyTree, $this->orchestrator, $this->secretBlocker, $github, block: $blockEpic);
         $this->compactFlow = new CompactFlow($config, $db, $tg, $git, $sessionFiles, $this->delivery, $this->locale, $this->dirtyTree, $this->runState, $this->jobRunner, $this->kimiGate);
         $this->coderIntake = $coderIntake ?? ($github instanceof IntakeApi && $config->coderIntake->routing->coderRepositories() !== []
             ? new IntakeController(

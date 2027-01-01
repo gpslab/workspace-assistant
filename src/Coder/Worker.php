@@ -85,6 +85,7 @@ final class Worker
         // admission must not block it. Orphaned processes are often what is exhausting the RAM and
         // CPU the admission check is protecting, so refusing before recovery could refuse forever.
         $this->recoverExpired();
+        $this->recoverEpicTerminals();
         if ($this->stopRequested()) {
             return null;
         }
@@ -972,6 +973,34 @@ final class Worker
     }
 
     /**
+     * Recover pending live epic terminal handoffs a previous worker left behind: `terminateEpic()`
+     * reserved the worker slot but the worker died before `completeEpicTerminal()` ran. Reconcile the
+     * orphaned process first (under the job lock), then free the slot and schedule cleanup for both
+     * outcomes.
+     */
+    private function recoverEpicTerminals(): void
+    {
+        foreach ($this->store->pendingEpicTerminals() as $jobId) {
+            $lock = $this->lock($jobId);
+            if ($lock === null) {
+                continue;
+            }
+            try {
+                $job = $this->store->job($jobId);
+                if ($job !== null) {
+                    $this->reconcileProcesses($job['diagnostics'] ?? []);
+                    $this->store->completeEpicTerminal($jobId, ($this->clock)());
+                }
+            } catch (\Throwable $e) {
+                Log::line('warning: coder epic terminal recovery failed for job '.$jobId.': '.$e->getMessage());
+            } finally {
+                flock($lock, LOCK_UN);
+                fclose($lock);
+            }
+        }
+    }
+
+    /**
      * Compute the base head for a fix-run resume. If the branch already contains a merge commit (a previous
      * run was interrupted after the engine committed it, and its worktree may already be cleaned up), verify
      * it against the branch ref in the shared `.git` and return the advanced base head; otherwise return the
@@ -1279,6 +1308,9 @@ final class Worker
     /** @param array<string, mixed> $diagnostics */
     private function interruptedResult(int $jobId, string $runId, string $branch, string $path, ?string $head, ?string $sessionId, array $diagnostics = []): LocalResult
     {
+        // Complete a requested live epic terminal transition now that the engine has stopped: free
+        // the reserved slot and schedule cleanup. It is a no-op for a non-epic interruption.
+        $this->store->completeEpicTerminal($jobId, ($this->clock)());
         if (($this->store->job($jobId)['state'] ?? null) === Store::CANCELLED) {
             return $this->cancelledResult($jobId, $runId, $branch, $path, $head, $sessionId);
         }
@@ -1289,6 +1321,9 @@ final class Worker
 
     private function cancelledResult(int $jobId, string $runId, string $branch, string $path, ?string $head, ?string $sessionId): LocalResult
     {
+        // Complete a requested live epic terminal transition now that the engine has stopped.
+        $this->store->completeEpicTerminal($jobId, ($this->clock)());
+
         return new LocalResult(LocalResult::CANCELLED, $jobId, $runId, $branch, $path, $head, $sessionId);
     }
 

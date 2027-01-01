@@ -25,6 +25,9 @@ final class RunLifecycle
     /** Failed hot-review runs on one head before the task is blocked. */
     public const int GATE_REVIEW_FAILURES = 2;
 
+    /**
+     * @param ?\Closure(string, string): void $block the single guarded epic block transition (block + stop jobs)
+     */
     public function __construct(
         private readonly Config $config,
         private readonly Database $db,
@@ -38,6 +41,7 @@ final class RunLifecycle
         private readonly ?Orchestrator $orchestrator,
         private readonly SecretBlocker $secretBlocker,
         private readonly ?Forge $forge = null,
+        private readonly ?\Closure $block = null,
     ) {
     }
 
@@ -132,7 +136,7 @@ final class RunLifecycle
             $this->delivery->deliver($chatId, $threadId, $signal->message);
         }
         if ($signal->blocked !== null) {
-            $this->notifier->blockEpic($slug, $signal->blocked);
+            $this->blockEpic($slug, $signal->blocked);
         }
         $this->card->update($slug);
 
@@ -158,7 +162,7 @@ final class RunLifecycle
                 } catch (SecretFoundException $e) {
                     // The finding goes to the epic like a `blocked` of the run signal: the epic stops.
                     $this->secretBlocker->block($chatId, $threadId, $e);
-                    $this->notifier->blockEpic($slug, $this->locale->t('epicrun.secret_blocked', ['slug' => $slug, 'findings' => SecretBlocker::lines($e->findings, $this->locale)]));
+                    $this->blockEpic($slug, $this->locale->t('epicrun.secret_blocked', ['slug' => $slug, 'findings' => SecretBlocker::lines($e->findings, $this->locale)]));
                 } catch (\RuntimeException $e) {
                     $this->delivery->deliver($chatId, $threadId, $this->locale->t('epicrun.git_failed', ['slug' => $slug, 'error' => $e->getMessage()]));
                     $this->dirtyTree->offerDecisionIfDirty($chatId, $threadId);
@@ -414,5 +418,16 @@ final class RunLifecycle
     {
         $line = date('c').' '.str_replace(["\r", "\n"], ' ', $reason).($patchName !== null ? ' patch='.$patchName : '')."\n";
         file_put_contents($dir.'/failures.log', $line, FILE_APPEND);
+    }
+
+    /** The single guarded block transition: record the block, then stop the epic's active coder jobs. */
+    private function blockEpic(string $slug, string $reason): void
+    {
+        if ($this->block !== null) {
+            ($this->block)($slug, $reason);
+
+            return;
+        }
+        $this->notifier->blockEpic($slug, $reason);
     }
 }
