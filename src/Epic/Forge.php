@@ -35,6 +35,15 @@ interface Forge
     public function masterCi(string $repo): array;
 
     /**
+     * The current title and body of the issue `owner/repo#N`, read bot-side for the coder's prompt
+     * (the same bounded snapshot standalone intake uses). `lastEditedAt` is null when the title/body
+     * have never been edited. A network or `gh` error is a \RuntimeException (the poll is retried later).
+     *
+     * @return array{title: string, body: string, lastEditedAt: ?string}
+     */
+    public function issueContent(string $repository, int $issueNumber, int $timeoutSeconds): array;
+
+    /**
      * Failed CI runs on the default branch SHA (one per workflow, the latest).
      *
      * @return list<array{id: int, url: string, workflow: string}>

@@ -61,6 +61,8 @@ final class Orchestrator
     /** How many consecutive epic polls must fail before the topic is told about it. */
     private const int NOTIFY_AFTER_FAILURES = 5;
     private const int EXECUTOR_GRACE_SEC = 60;
+    /** Timeout for the bot-side title/body read that builds an epic task's coder prompt. */
+    private const int ISSUE_CONTENT_TIMEOUT_SEC = 10;
 
     private int $cursor = 0;
 
@@ -562,9 +564,11 @@ final class Orchestrator
 
     /**
      * Enqueue the durable `source=epic` coder job for a ready task in a coder-routed repository, once.
-     * The branch and diagnostics carry the issue number, the epic slug and the task reference; execution
-     * semantics for epic jobs arrive in later tasks. The active-job check keeps a failed label write
-     * (or a later label removal) from enqueueing a second job for the same issue.
+     * The branch and diagnostics carry the issue number, the epic slug, the task reference and the
+     * coder prompt built from the issue's current title and body; execution semantics for epic jobs
+     * arrive in later tasks. The active-job check keeps a failed label write (or a later label removal)
+     * from enqueueing a second job for the same issue. A title/body read failure writes no job and no
+     * labels: it is re-thrown as a safe `repo#N` diagnostic and retried by the next poll.
      */
     private function enqueueEpicJob(string $slug, string $task, string $repository, int $now): void
     {
@@ -572,14 +576,36 @@ final class Orchestrator
         if ($number === null || $this->coderStore?->hasActiveEpicJob($repository, $number) === true) {
             return;
         }
+        $prompt = $this->issuePrompt($repository, $number);
         $this->coderStore?->enqueue(
             repository: $repository,
             branch: "coder/issue-{$number}",
             issueNumber: $number,
-            diagnostics: ['epic' => $slug, 'task' => $task],
+            diagnostics: ['epic' => $slug, 'task' => $task, 'prompt' => $prompt],
             source: Store::SOURCE_EPIC,
             now: $now,
         );
+    }
+
+    /**
+     * The coder prompt for an epic task, built from the issue's current title and body with the same
+     * format, URL and limits as standalone intake ({@see \GpsLab\WorkspaceAssistant\Coder\IntakeController}).
+     * The title and body are data for the coder — never a signal for the orchestrator, which does not
+     * parse them. A read failure is re-thrown as a safe `repo#N` diagnostic: the raw `gh` output may
+     * carry the (untrusted) issue body, which must not leak into logs or the topic notification.
+     */
+    private function issuePrompt(string $repository, int $number): string
+    {
+        try {
+            $content = $this->github->issueContent($repository, $number, self::ISSUE_CONTENT_TIMEOUT_SEC);
+        } catch (\Throwable) {
+            throw new \RuntimeException("cannot read issue content for {$repository}#{$number}");
+        }
+        $url = "https://github.com/{$repository}/issues/{$number}";
+
+        return "Implement GitHub issue {$repository}#{$number}: {$content['title']}\n\n{$content['body']}\n\nIssue URL: {$url}\n"
+            .'Work in the isolated local checkout. Do not push, open a pull request, mutate labels, or comment on GitHub.'."\n"
+            .'Commit each change with the subject "#'.$number.': <short description of what this commit does>" (the issue number is '.$number.').';
     }
 
     /**
