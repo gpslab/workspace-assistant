@@ -295,6 +295,9 @@ final class FakeCoderRunner implements AgentRunner
             // An `unknown` failure: `is_error` with no text and no errorText, so the classifier finds
             // no signal at all (an empty error text the diagnosis must then make sense of).
             'unknown' => new RunAnswer(true, '', 'coder-session-1'),
+            // A Codex resume of a thread whose rollout is gone: the `session_not_found` class the
+            // worker reacts to by clearing the persisted id and rerunning fresh.
+            'codex_session_gone' => new RunAnswer(true, 'No rollout found for thread id thread-1', 'coder-session-1', errorClass: 'session_not_found'),
             default => new RunAnswer(false, 'Fake engine finished.', 'coder-session-1'),
         };
     }

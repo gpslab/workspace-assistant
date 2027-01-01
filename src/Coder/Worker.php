@@ -7,6 +7,7 @@ namespace GpsLab\WorkspaceAssistant\Coder;
 use GpsLab\WorkspaceAssistant\AgentRunner;
 use GpsLab\WorkspaceAssistant\ClaudeErrorText;
 use GpsLab\WorkspaceAssistant\Coder\Publication\CleanupScheduler;
+use GpsLab\WorkspaceAssistant\Codex\CodexErrorClass;
 use GpsLab\WorkspaceAssistant\Config as BotConfig;
 use GpsLab\WorkspaceAssistant\EngineRunnerFactory;
 use GpsLab\WorkspaceAssistant\EngineRunnerParams;
@@ -186,7 +187,10 @@ final class Worker
         $isMergeConflictRun = $isFixRun && $fixRunKind === FixRunPrompt::KIND_MERGE_CONFLICT;
         $path = $this->config->worktreeDir.'/job-'.$jobId;
         $branch = Worktree::branch($jobId);
-        $sessionId = self::nullableString($job['session_id']);
+        // The stored id crosses the worker/store boundary once: a Codex id is marked, and only the
+        // native id (prefix stripped) ever reaches the CLI. A stored id of the other engine kind is
+        // never resumed — the run starts fresh.
+        $sessionId = EngineSession::native($this->config->engine, self::nullableString($job['session_id']));
         $head = self::nullableString($job['current_head']);
         $nextHeartbeat = 0.0;
         $tick = function () use ($jobId, $lease, &$nextHeartbeat): void {
@@ -511,6 +515,17 @@ final class Worker
         \Closure $tick,
     ): LocalResult {
         $jobId = $job['id'];
+        // A Codex resume whose rollout is gone (session_not_found) must clear the stale persisted id
+        // and rerun fresh — never diagnose it as a code failure. The clear is explicit: the store's
+        // COALESCE would retain the stale id when null is passed through updateContext().
+        if ($this->config->engine === BotConfig::ENGINE_CODEX
+            && self::nullableString($diagnostics['error_class'] ?? null) === CodexErrorClass::SessionNotFound->value) {
+            if ($this->store->resetSession($jobId, $this->workerId, $lease['lease_token'], ($this->clock)())) {
+                return new LocalResult(LocalResult::RETRIED, $jobId, $runId, $branch, $path, $head, null, $diagnostics);
+            }
+
+            return $this->interruptedResult($jobId, $runId, $branch, $path, $head, null, $diagnostics);
+        }
         // The engine's own error text, falling back to the status `error` (which is `errorText ?? text`):
         // the default Claude runner never sets `error_text`, so its limit message arrives only in
         // `error`. Without the fallback the default engine would classify every limit as `unknown`.
@@ -654,7 +669,7 @@ final class Worker
             // hint into the resumed prompt so the retry is guided.
             $diagnostics = $this->resetForDiagnosisRetry($diagnostics, $parsed->reason, $parsed->fixHint);
             if ($this->store->retryFailure(
-                $jobId, $this->workerId, $lease['lease_token'], $attemptNumber, $signature, $failure->class, $parsed->reason, $diagnostics, $now, $sessionId,
+                $jobId, $this->workerId, $lease['lease_token'], $attemptNumber, $signature, $failure->class, $parsed->reason, $diagnostics, $now, EngineSession::persisted($this->config->engine, $sessionId),
             )) {
                 return new LocalResult(LocalResult::RETRIED, $jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
             }
@@ -1230,7 +1245,7 @@ final class Worker
     private function persist(int $jobId, array $lease, array $diagnostics, ?string $head, ?string $sessionId, string $path, string $progress): void
     {
         if (!$this->store->updateContext(
-            $jobId, $this->workerId, $lease['lease_token'], $head, $sessionId, $path, $diagnostics, $progress,
+            $jobId, $this->workerId, $lease['lease_token'], $head, EngineSession::persisted($this->config->engine, $sessionId), $path, $diagnostics, $progress,
             now: ($this->clock)(),
             branch: is_string($diagnostics['branch'] ?? null) ? $diagnostics['branch'] : null,
         )) {
@@ -1421,14 +1436,17 @@ final class Worker
     /**
      * The runner of the effective coder engine (see {@see Config::$engine}), built by the shared
      * {@see EngineRunnerFactory}. Isolation holds for every engine: the secret guard runs through
-     * Claude's PreToolUse hook, OpenCode's always-on plugin or Kimi's `bin/kimi-hook.php`, and
-     * `GitHooks::ENV_FILE_ENV` is passed on every engine so the guard reads the coder env, never the
-     * bot's secret-bearing `.env`. The PM gate stays off because no gate-kind variable is set.
+     * Claude's PreToolUse hook, OpenCode's always-on plugin, Kimi's `bin/kimi-hook.php` or Codex's
+     * native `hooks.json`, and `GitHooks::ENV_FILE_ENV` is passed on every engine so the guard reads
+     * the coder env, never the bot's secret-bearing `.env`. The PM gate stays off because no gate-kind
+     * variable is set, and web tools and custom agents are disabled.
      *
      * `$readOnly` (the failure-diagnosis runner) forces the read-only mode: Claude runs under
-     * `--permission-mode plan`, and every engine carries the {@see GitHooks::DIAGNOSIS_ENV} marker, which
-     * makes the OpenCode plugin and the Kimi gate shim deny every tool call. A diagnosis whose prompt
-     * carries untrusted failure text can therefore change neither files nor commits.
+     * `--permission-mode plan`, and OpenCode and Kimi carry the {@see GitHooks::DIAGNOSIS_ENV} marker,
+     * which makes the OpenCode plugin and the Kimi gate shim deny every tool call. Codex does not read
+     * that marker: its read-only diagnosis profile is the Codex runner's read-only argv and config
+     * (read-only sandbox, approval policy `never`, no tools) plus the verified-version gate. A diagnosis
+     * whose prompt carries untrusted failure text can therefore change neither files nor commits.
      */
     private function runner(string $worktree, bool $readOnly = false): AgentRunner
     {
@@ -1461,6 +1479,20 @@ final class Worker
                 homeDir: '',
                 model: $this->config->kimiModel,
                 home: $this->config->kimiHome,
+            ),
+            BotConfig::ENGINE_CODEX => new EngineRunnerParams(
+                bin: $this->config->codexBin,
+                repoPath: $worktree,
+                timeout: 0,
+                extraEnv: $extraEnv,
+                mode: SystemPrompt::MODE_ARCH,
+                stateDir: $this->config->stateDir,
+                withAgents: false,
+                disableWebTools: true,
+                homeDir: '',
+                model: $this->config->codexModel,
+                home: $this->config->codexHome,
+                readOnly: $readOnly,
             ),
             default => new EngineRunnerParams(
                 bin: $this->config->claudeBin,

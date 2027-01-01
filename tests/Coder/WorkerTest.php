@@ -34,6 +34,7 @@ use GpsLab\WorkspaceAssistant\Coder\Review\ReviewTrust;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Coder\Worker;
 use GpsLab\WorkspaceAssistant\Coder\Worktree;
+use GpsLab\WorkspaceAssistant\Codex\CodexRunner;
 use GpsLab\WorkspaceAssistant\GitHooks;
 use GpsLab\WorkspaceAssistant\KimiRunner;
 use GpsLab\WorkspaceAssistant\OpencodeRunner;
@@ -1196,6 +1197,73 @@ final class WorkerTest extends TestCase
         self::assertSame($id, $result->jobId);
     }
 
+    public function testCodexJobPersistsAMarkedSession(): void
+    {
+        $id = $this->enqueue();
+
+        $result = $this->worker(engine: 'codex')->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $result->status, (string) ($result->details['error'] ?? ''));
+        self::assertSame('coder-session-1', $result->sessionId, 'The local result carries the native id, not the stored marker.');
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame('codex:coder-session-1', $job['session_id'] ?? null, 'The persisted Codex id is marked at the worker/store boundary.');
+    }
+
+    public function testCodexJobResumesOnlyAMarkedSessionAndStripsTheMarker(): void
+    {
+        $id = $this->store->enqueue('example/repo', 'fixture', issueNumber: 1, sessionId: 'codex:stale-thread', diagnostics: ['prompt' => 'Resume the fixture']);
+
+        $result = $this->worker(engine: 'codex')->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $result->status, (string) ($result->details['error'] ?? ''));
+        $sessions = file($this->logDir.'/sessions.log', FILE_IGNORE_NEW_LINES) ?: [];
+        self::assertCount(1, $sessions);
+        $session = json_decode($sessions[0], true, 512, JSON_THROW_ON_ERROR);
+        self::assertSame('stale-thread', $session['session_id'], 'Only the native id (marker stripped) reaches the CLI.');
+        self::assertSame($id, $result->jobId);
+    }
+
+    public function testCodexJobStartsFreshWhenTheStoredIdIsUnmarkedLegacy(): void
+    {
+        $this->store->enqueue('example/repo', 'fixture', issueNumber: 1, sessionId: 'legacy-claude-session', diagnostics: ['prompt' => 'Implement the fixture']);
+
+        $result = $this->worker(engine: 'codex')->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $result->status, (string) ($result->details['error'] ?? ''));
+        $sessions = file($this->logDir.'/sessions.log', FILE_IGNORE_NEW_LINES) ?: [];
+        self::assertCount(1, $sessions);
+        $session = json_decode($sessions[0], true, 512, JSON_THROW_ON_ERROR);
+        self::assertNull($session['session_id'], 'An unmarked legacy id must never resume on Codex.');
+    }
+
+    public function testCodexSessionNotFoundClearsThePersistedIdAndRerunsFresh(): void
+    {
+        $id = $this->store->enqueue('example/repo', 'fixture', issueNumber: 1, sessionId: 'codex:stale-thread', diagnostics: ['prompt' => 'Implement the fixture']);
+
+        $result = $this->worker(engine: 'codex', mode: 'codex_session_gone')->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::RETRIED, $result->status, (string) ($result->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::QUEUED, $job['state'], 'A session_not_found reset requeues the job.');
+        self::assertNull($job['session_id'], 'The stale persisted id is cleared, never retained by COALESCE.');
+        self::assertSame(0, $this->store->attemptCount($id), 'A session reset never counts against the retry ceiling.');
+
+        // The next permitted run starts fresh (null session) and completes.
+        $second = $this->worker(engine: 'codex')->runNext();
+        self::assertNotNull($second);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $second->status, (string) ($second->details['error'] ?? ''));
+        $sessions = file($this->logDir.'/sessions.log', FILE_IGNORE_NEW_LINES) ?: [];
+        self::assertCount(2, $sessions, 'The reset and the fresh run are two separate engine starts.');
+        $fresh = json_decode($sessions[1], true, 512, JSON_THROW_ON_ERROR);
+        self::assertNull($fresh['session_id'], 'The fresh run passes no session to the engine.');
+    }
+
     /** @return iterable<string, array{string, bool, string}> */
     public static function engineGitViolations(): iterable
     {
@@ -1310,6 +1378,7 @@ final class WorkerTest extends TestCase
             'claude' => ClaudeRunner::class,
             'opencode' => OpencodeRunner::class,
             'kimi' => KimiRunner::class,
+            'codex' => CodexRunner::class,
         ];
         foreach ($engines as $engine => $class) {
             $worker = new Worker($this->config(engine: $engine), $this->store);
@@ -1320,7 +1389,7 @@ final class WorkerTest extends TestCase
 
     public function testRunnerPassesTheCoderEnvFileToEveryEngineGuard(): void
     {
-        foreach (['claude', 'opencode', 'kimi'] as $engine) {
+        foreach (['claude', 'opencode', 'kimi', 'codex'] as $engine) {
             $worker = new Worker($this->config(engine: $engine, envFile: '/etc/coder.env'), $this->store);
             $runner = (new \ReflectionMethod(Worker::class, 'runner'))->invoke($worker, $this->repository);
             /** @var array<string, string> $extraEnv */
@@ -1366,6 +1435,32 @@ final class WorkerTest extends TestCase
         );
         self::assertInstanceOf(OpencodeRunner::class, $opencode);
         self::assertTrue((new \ReflectionProperty(OpencodeRunner::class, 'disableWebTools'))->getValue($opencode));
+    }
+
+    public function testRunnerWiresTheCodexSettingsIntoTheRunner(): void
+    {
+        $codex = (new \ReflectionMethod(Worker::class, 'runner'))->invoke(
+            new Worker($this->config(engine: 'codex', codexBin: '/x/codex', codexHome: '/x/ch', codexModel: 'm-c'), $this->store),
+            $this->repository,
+        );
+        self::assertInstanceOf(CodexRunner::class, $codex);
+        self::assertSame('/x/codex', (new \ReflectionProperty(CodexRunner::class, 'codexBin'))->getValue($codex));
+        self::assertSame('/x/ch', (new \ReflectionProperty(CodexRunner::class, 'codexHome'))->getValue($codex));
+        self::assertSame('m-c', (new \ReflectionProperty(CodexRunner::class, 'codexModel'))->getValue($codex));
+        self::assertFalse((new \ReflectionProperty(CodexRunner::class, 'withAgents'))->getValue($codex));
+        self::assertTrue((new \ReflectionProperty(CodexRunner::class, 'disableWebTools'))->getValue($codex));
+        self::assertFalse((new \ReflectionProperty(CodexRunner::class, 'readOnly'))->getValue($codex));
+    }
+
+    public function testCodexDiagnosisRunnerIsReadOnly(): void
+    {
+        $codex = (new \ReflectionMethod(Worker::class, 'runner'))->invoke(
+            new Worker($this->config(engine: 'codex'), $this->store),
+            $this->repository,
+            true,
+        );
+        self::assertInstanceOf(CodexRunner::class, $codex);
+        self::assertTrue((new \ReflectionProperty(CodexRunner::class, 'readOnly'))->getValue($codex));
     }
 
     public function testSecretGuardBlocksTheLocalCommit(): void
@@ -3622,7 +3717,7 @@ final class WorkerTest extends TestCase
         self::assertCount($before, $this->transport->writes(), 'No GitHub write may happen before rejection.');
     }
 
-    private function worker(?Store $store = null, string $mode = 'write', int $leaseSeconds = 300, ?string $worktreeDir = null, ?\Closure $clock = null, ?\Closure $diagnosis = null, string $baseBranch = 'master'): Worker
+    private function worker(?Store $store = null, string $mode = 'write', int $leaseSeconds = 300, ?string $worktreeDir = null, ?\Closure $clock = null, ?\Closure $diagnosis = null, string $baseBranch = 'master', string $engine = 'claude'): Worker
     {
         $diagnosis ??= fn (string $worktree): AgentRunner => new RecordingDiagnosisRunner(
             $this->logDir,
@@ -3630,7 +3725,7 @@ final class WorkerTest extends TestCase
         );
 
         return new Worker(
-            $this->config($leaseSeconds, $worktreeDir, baseBranch: $baseBranch),
+            $this->config($leaseSeconds, $worktreeDir, baseBranch: $baseBranch, engine: $engine),
             $store ?? $this->store,
             fn (string $worktree): FakeCoderRunner => new FakeCoderRunner($worktree, $this->stateDir, $this->logDir, $mode),
             clock: $clock,
@@ -3648,6 +3743,9 @@ final class WorkerTest extends TestCase
         string $kimiBin = 'kimi',
         string $kimiHome = '',
         string $kimiModel = '',
+        string $codexBin = 'codex',
+        string $codexHome = '',
+        string $codexModel = '',
         string $baseBranch = 'master',
     ): Config {
         return new Config(
@@ -3666,6 +3764,9 @@ final class WorkerTest extends TestCase
             kimiBin: $kimiBin,
             kimiHome: $kimiHome,
             kimiModel: $kimiModel,
+            codexBin: $codexBin,
+            codexHome: $codexHome,
+            codexModel: $codexModel,
             baseBranch: $baseBranch,
             checkoutsDir: $this->checkoutsDir,
             forgeRepo: 'example/repo',
