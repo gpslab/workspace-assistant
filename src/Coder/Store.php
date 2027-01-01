@@ -2105,10 +2105,11 @@ final class Store
             ];
 
             // A live `starting`/`running` job still has an engine process in its worktree. Record the
-            // requested outcome (done or cancelled) and request cancellation, but keep the worker
-            // assignment and schedule no cleanup here: the worker reconciles (stops) the engine first
-            // and the requested outcome survives that reconciliation.
+            // requested outcome and request cancellation, but keep the worker assignment AND the
+            // worker slot reserved and schedule no cleanup here: the worker reconciles (stops) the
+            // engine first, then completes the handoff via {@see completeEpicTerminal()}.
             if (in_array($job['state'], [self::STARTING, self::RUNNING], true)) {
+                $diagnostics['epic_terminal'] = $diagnostics['terminal'];
                 $stmt = $pdo->prepare(
                     <<<'SQL'
                     UPDATE coder_jobs
@@ -2128,8 +2129,6 @@ final class Store
                 if ($stmt->rowCount() !== 1) {
                     return null;
                 }
-                $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE active_job_id = :job')
-                    ->execute(['now' => $now, 'job' => $jobId]);
 
                 return $jobId;
             }
@@ -2170,6 +2169,35 @@ final class Store
             }
 
             return $jobId;
+        });
+    }
+
+    /**
+     * The post-stop half of the live epic terminal handoff. Once the worker has reconciled (stopped)
+     * the engine of a job whose terminal transition was requested by {@see terminateEpic()}, it calls
+     * this to free the reserved worker slot and schedule cleanup for the prepared worktree. The
+     * requested terminal state was already applied by terminateEpic(); this never changes it.
+     */
+    public function completeEpicTerminal(int $jobId, ?int $now = null): bool
+    {
+        $now ??= time();
+        $job = $this->job($jobId);
+        if ($job === null || !array_key_exists('epic_terminal', $job['diagnostics'])) {
+            return false;
+        }
+        $worktree = $job['worktree'];
+
+        return $this->transaction(function (\PDO $pdo) use ($jobId, $worktree, $now): bool {
+            $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE active_job_id = :job')
+                ->execute(['now' => $now, 'job' => $jobId]);
+            if ($worktree !== null && $worktree !== '') {
+                $pdo->prepare(
+                    "UPDATE coder_jobs SET cleanup_path = :path, cleanup_scheduled_at = :now, updated_at = :now
+                      WHERE id = :job AND state IN ('cancelled', 'done') AND cleanup_scheduled_at IS NULL"
+                )->execute(['path' => $worktree, 'now' => $now, 'job' => $jobId]);
+            }
+
+            return true;
         });
     }
 

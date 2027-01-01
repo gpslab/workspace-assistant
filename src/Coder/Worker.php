@@ -1279,6 +1279,9 @@ final class Worker
     /** @param array<string, mixed> $diagnostics */
     private function interruptedResult(int $jobId, string $runId, string $branch, string $path, ?string $head, ?string $sessionId, array $diagnostics = []): LocalResult
     {
+        // Complete a requested live epic terminal transition now that the engine has stopped: free
+        // the reserved slot and schedule cleanup. It is a no-op for a non-epic interruption.
+        $this->store->completeEpicTerminal($jobId, ($this->clock)());
         if (($this->store->job($jobId)['state'] ?? null) === Store::CANCELLED) {
             return $this->cancelledResult($jobId, $runId, $branch, $path, $head, $sessionId);
         }
@@ -1289,6 +1292,9 @@ final class Worker
 
     private function cancelledResult(int $jobId, string $runId, string $branch, string $path, ?string $head, ?string $sessionId): LocalResult
     {
+        // Complete a requested live epic terminal transition now that the engine has stopped.
+        $this->store->completeEpicTerminal($jobId, ($this->clock)());
+
         return new LocalResult(LocalResult::CANCELLED, $jobId, $runId, $branch, $path, $head, $sessionId);
     }
 
