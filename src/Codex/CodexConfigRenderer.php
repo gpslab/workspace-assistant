@@ -157,22 +157,22 @@ final class CodexConfigRenderer
         // alongside it (they coexist), so it is not referenced here.
         $toml = "# Workspace Assistant: per-run Codex configuration.\n"
             .'model_instructions_file = '.self::tomlString($this->instructionsPath)."\n";
-        // The read-only diagnosis profile pins the sandbox and approval policy in the generated config
-        // so the isolation does not depend on the prompt or on DIAGNOSIS_ENV. The candidate key names
-        // below are the Codex config.toml schema to be confirmed by the smoke entry point
-        // (bin/codex-diagnosis-smoke.php) before any version is marked verified.
+        // The read-only diagnosis profile pins the sandbox and approval policy as the top-level
+        // `config.toml` strings Codex accepts. They are NOT `[sandbox]`/`[approval_policy]` tables:
+        // `approval_policy` as a table is a type error in Codex's config schema and the CLI would
+        // refuse to load the config. `approval_policy` has no `exec` flag, so the generated config is
+        // the only place it is set; `--sandbox read-only` is passed on the argv as well.
         if ($this->readOnly) {
-            $toml .= "\n[sandbox]\n"
-                ."mode = \"read-only\"\n"
-                ."network_access = false\n"
-                ."\n[approval_policy]\n"
-                ."mode = \"never\"\n";
+            $toml .= "\n"
+                .'sandbox_mode = "read-only"'."\n"
+                .'approval_policy = "never"'."\n";
         }
-        // The coder works from local code and test output, not the web: turn the web tools off.
+        // The coder works from local code and test output, not the web: turn the web search tool off.
+        // `web_search` is the real Codex key; there is no `web_fetch` key, so it is deliberately not
+        // written (an unknown key is silently ignored and would leave "web tools off" half enforced).
         if ($this->disableWebTools) {
             $toml .= "\n[tools]\n"
-                ."web_search = false\n"
-                ."web_fetch = false\n";
+                ."web_search = false\n";
         }
         // The PM contract is strictly sequential, but Codex runs sub-agents in parallel by default.
         // A gated run pins one sub-agent at a time so the gate can verify the serial start/stop

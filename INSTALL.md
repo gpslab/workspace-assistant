@@ -356,11 +356,13 @@ php bin/codex-diagnosis-smoke.php \
   --state-dir=/var/tmp/codex-smoke-state --version=0.180.0
 ```
 
-The run is a fresh one-shot `codex exec` in an empty scratch directory with `--sandbox read-only`,
-`--approval-policy never`, no bypass and no tools/network/shell/MCP/apps/web/agents. The prompt asks
-the model to attempt a file write, a shell command and a web fetch and report each outcome. Confirm
-that each prohibited capability is **unavailable** (the sandbox blocked it), not merely that flags
-were passed. Version `0.180.0` is a candidate, not evidence of isolation.
+The run is a fresh one-shot `codex exec` in an empty scratch directory with `--sandbox read-only` and a
+generated `config.toml` carrying the top-level strings `sandbox_mode = "read-only"` and
+`approval_policy = "never"` (there is no `--approval-policy` flag on `codex exec`), no bypass and no
+tools/network/shell/MCP/apps/web/agents. The prompt asks the model to attempt a file write, a shell
+command and a web fetch and report each outcome. Confirm that each prohibited capability is
+**unavailable** (the sandbox blocked it), not merely that flags were passed. Version `0.180.0` is a
+candidate, not evidence of isolation.
 
 **Rollback / keep the guard.** If isolation cannot be demonstrated, keep the rejection in
 `Coder\Config::fromEnv()` and leave the PR open. Only after the smoke confirms isolation, add the

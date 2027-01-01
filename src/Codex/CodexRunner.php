@@ -414,11 +414,12 @@ final class CodexRunner implements AgentRunner
         }
         if ($this->readOnly) {
             // The isolated diagnosis profile: a fresh one-shot `exec`, never a resume, with no bypass
-            // and no hook trust. The read-only sandbox and the `never` approval policy are what make the
-            // untrusted failure text harmless — a prompt-injected tool call cannot write, reach the
-            // network, run a shell, an MCP server, an app, the web or an agent. The generated config
-            // (see writeRunHome) disables those tools and inherits nothing from the user.
-            array_push($argv, '--json', '--skip-git-repo-check', '--sandbox', 'read-only', '--approval-policy', 'never');
+            // and no hook trust. `--sandbox read-only` is the one sandbox flag `exec` accepts; the
+            // `never` approval policy has no `exec` flag, so it lives only in the generated config's
+            // top-level `approval_policy = "never"` (see writeRunHome). A prompt-injected tool call
+            // therefore cannot write, reach the network, run a shell, an MCP server, an app, the web
+            // or an agent.
+            array_push($argv, '--json', '--skip-git-repo-check', '--sandbox', 'read-only');
         } else {
             array_push(
                 $argv,

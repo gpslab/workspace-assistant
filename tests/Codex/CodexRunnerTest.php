@@ -368,8 +368,8 @@ final class CodexRunnerTest extends TestCase
         $runner->kill();
     }
 
-    /** The read-only diagnosis profile drops the bypass, never resumes, and pins the sandbox + policy. */
-    public function testReadOnlyArgvPinsSandboxAndApprovalNeverWithoutBypassOrResume(): void
+    /** The read-only diagnosis profile drops the bypass, never resumes, and pins only the sandbox flag. */
+    public function testReadOnlyArgvPinsTheReadOnlySandboxWithoutBypassOrResume(): void
     {
         $bin = $this->versionFake('0.180.0', 'plain.jsonl');
         $runner = $this->runner($bin, codexModel: 'gpt-5-codex', readOnly: true, verifiedReadOnlyVersions: ['0.180.0']);
@@ -379,12 +379,13 @@ final class CodexRunnerTest extends TestCase
 
         $argv = $this->recordedArgv();
         self::assertSame(
-            ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'read-only', '--approval-policy', 'never', '-m', 'gpt-5-codex', '--', 'diagnose this'],
+            ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'read-only', '-m', 'gpt-5-codex', '--', 'diagnose this'],
             $argv,
         );
         self::assertNotContains('resume', $argv, 'A diagnosis never resumes a thread.');
         self::assertNotContains('--dangerously-bypass-approvals-and-sandbox', $argv, 'The diagnosis must not bypass the sandbox.');
         self::assertNotContains('--dangerously-bypass-hook-trust', $argv);
+        self::assertNotContains('--approval-policy', $argv, '`codex exec` has no --approval-policy flag; the policy is config-only.');
     }
 
     /** The read-only home renders generated config only: no hooks.json, no agents, no sessions link. */
@@ -401,11 +402,10 @@ final class CodexRunnerTest extends TestCase
         self::assertCount(1, $homes);
         $home = $homes[0].'/home';
         $config = (string) file_get_contents($home.'/config.toml');
-        self::assertStringContainsString('[sandbox]', $config);
-        self::assertStringContainsString('mode = "read-only"', $config);
-        self::assertStringContainsString('network_access = false', $config);
-        self::assertStringContainsString('[approval_policy]', $config);
-        self::assertStringContainsString('mode = "never"', $config);
+        self::assertStringContainsString('sandbox_mode = "read-only"', $config);
+        self::assertStringContainsString('approval_policy = "never"', $config);
+        self::assertStringNotContainsString('[sandbox]', $config, 'sandbox_mode is a top-level string, not a [sandbox] table.');
+        self::assertStringNotContainsString('[approval_policy]', $config, 'approval_policy is a top-level string, not a table.');
         self::assertFileDoesNotExist($home.'/hooks.json', 'The diagnosis must not inherit hooks.');
         self::assertDirectoryDoesNotExist($home.'/agents', 'The diagnosis must not inherit agents.');
         self::assertFileDoesNotExist($home.'/sessions', 'The diagnosis must not reach the retained sessions.');
@@ -413,16 +413,22 @@ final class CodexRunnerTest extends TestCase
         $runner->kill();
     }
 
-    /** An unverified CLI version refuses before any `codex exec` starts. */
+    /** An unverified CLI version (against the empty verified list) refuses before any `codex exec` starts. */
     public function testReadOnlyRefusesAnUnverifiedVersion(): void
     {
-        $bin = $this->versionFake('0.999.0', 'plain.jsonl');
-        $runner = $this->runner($bin, readOnly: true);
+        $this->assertReadOnlyRefusesBeforeExec($this->versionFake('0.999.0', 'plain.jsonl'), '0.999.0', []);
+    }
 
-        $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage('0.999.0');
+    /** The gate compares the probed version against a non-empty list, never just an empty-list check. */
+    public function testReadOnlyRefusesAnUnverifiedVersionAgainstANonEmptyList(): void
+    {
+        $this->assertReadOnlyRefusesBeforeExec($this->versionFake('0.999.0', 'plain.jsonl'), '0.999.0', ['0.180.0']);
+    }
 
-        $runner->start('diagnose this', null);
+    /** The version match is exact: a probed 0.180.0 is not accepted by a list holding 0.18.0. */
+    public function testReadOnlyRefusesAPrefixSubstringVersion(): void
+    {
+        $this->assertReadOnlyRefusesBeforeExec($this->versionFake('0.180.0', 'plain.jsonl'), '0.180.0', ['0.18.0']);
     }
 
     /** A version probe that fails refuses before any `codex exec` starts. */
@@ -431,16 +437,12 @@ final class CodexRunnerTest extends TestCase
         $bin = $this->root.'/codex';
         file_put_contents($bin, '#!'.PHP_BINARY."\n<?php exit(2);\n");
         chmod($bin, 0o755);
-        $runner = $this->runner($bin, readOnly: true);
 
-        $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage('not been verified');
-
-        $runner->start('diagnose this', null);
+        $this->assertReadOnlyRefusesBeforeExec($bin, 'not been verified', []);
     }
 
-    /** The coder's normal Codex run disables the web tools in the rendered config. */
-    public function testDisableWebToolsRendersTheWebToolsOff(): void
+    /** The coder's normal Codex run disables only the real web-search key, not an invented web-fetch. */
+    public function testDisableWebToolsRendersTheWebSearchToolOff(): void
     {
         $bin = $this->fake('plain.jsonl', sleepAfterUs: 3_000_000);
         $runner = $this->runner($bin, disableWebTools: true);
@@ -454,7 +456,7 @@ final class CodexRunnerTest extends TestCase
         $config = (string) file_get_contents($homes[0].'/home/config.toml');
         self::assertStringContainsString('[tools]', $config);
         self::assertStringContainsString('web_search = false', $config);
-        self::assertStringContainsString('web_fetch = false', $config);
+        self::assertStringNotContainsString('web_fetch', $config, '`web_fetch` is not a Codex key and must not be written.');
 
         $runner->kill();
     }
@@ -584,6 +586,25 @@ final class CodexRunnerTest extends TestCase
         chmod($bin, 0o755);
 
         return $bin;
+    }
+
+    /**
+     * Asserts that a read-only `start()` refuses with $message, and that the refusal happened before
+     * any `codex exec` was launched: the fake never recorded an exec argv and no run home was created.
+     *
+     * @param list<string> $verifiedReadOnlyVersions
+     */
+    private function assertReadOnlyRefusesBeforeExec(string $bin, string $message, array $verifiedReadOnlyVersions): void
+    {
+        $runner = $this->runner($bin, readOnly: true, verifiedReadOnlyVersions: $verifiedReadOnlyVersions);
+        try {
+            $runner->start('diagnose this', null);
+            self::fail('The read-only runner must refuse an unverified CLI version.');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString($message, $e->getMessage());
+        }
+        self::assertFileDoesNotExist($this->argvFile(), 'The version gate must refuse before any codex exec starts.');
+        self::assertSame([], glob($this->root.'/state/codex-*') ?: [], 'The version gate must refuse before a run home is created.');
     }
 
     private function writeFixture(string $path, string $name): void

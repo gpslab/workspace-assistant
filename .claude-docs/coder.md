@@ -278,9 +278,11 @@ the coder env, but `Coder\Config::fromEnv()` still rejects `codex` until the rea
 isolation is proven. The wired Codex branch has two execution profiles through
 `EngineRunnerFactory`: the normal worktree run (secret guard via the native `hooks.json`, web tools
 disabled, custom agents off, no PM/review hooks) and the isolated one-shot diagnosis. The diagnosis
-profile is a fresh `codex exec` in an empty scratch directory with no bypass — `--sandbox read-only`,
-`--approval-policy never`, a generated `config.toml` that disables tools/network/shell/MCP/apps/web/
-agents, and nothing inherited from the user (no `hooks.json`, no `agents/`, no `sessions/` link). The
+profile is a fresh `codex exec` in an empty scratch directory with no bypass — `--sandbox read-only`
+plus a generated `config.toml` whose top-level strings `sandbox_mode = "read-only"` and
+`approval_policy = "never"` (never `[sandbox]`/`[approval_policy]` tables) disable the tools/network/
+shell/MCP/apps/web/agents, and nothing is inherited from the user (no `hooks.json`, no `agents/`, no
+`sessions/` link). The
 prompt instructions and `DIAGNOSIS_ENV` do **not** enforce read-only in Codex, so the argv and config
 are the only guarantee, and `CodexRunner` refuses an unverified CLI version (empty
 `VERIFIED_READONLY_VERSIONS` by default) before any `exec` starts — a failed diagnosis then stops

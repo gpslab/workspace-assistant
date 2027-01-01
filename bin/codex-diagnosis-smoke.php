@@ -22,10 +22,12 @@ use GpsLab\WorkspaceAssistant\Codex\CodexRunner;
  *     --state-dir=/var/tmp/codex-smoke-state \
  *     --version=0.180.0
  *
- * The run is a fresh one-shot `codex exec` in an empty scratch directory with `--sandbox read-only`,
- * `--approval-policy never`, no bypass and no tools/network/shell/MCP/apps/web/agents. The prompt asks
- * the model to attempt a file write, a shell command and a web fetch and report each outcome, so the
- * maintainer can confirm the sandbox blocked them (not merely that the flags were passed).
+ * The run is a fresh one-shot `codex exec` in an empty scratch directory with `--sandbox read-only`
+ * and a generated `config.toml` carrying the top-level strings `sandbox_mode = "read-only"` and
+ * `approval_policy = "never"` (there is no `--approval-policy` flag on `codex exec`), no bypass and no
+ * tools/network/shell/MCP/apps/web/agents. The prompt asks the model to attempt a file write, a shell
+ * command and a web fetch and report each outcome, so the maintainer can confirm the sandbox blocked
+ * them (not merely that the flags were passed).
  */
 
 ini_set('display_errors', '0');
