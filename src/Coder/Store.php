@@ -2089,28 +2089,54 @@ final class Store
         }
         $now ??= time();
 
-        $job = $this->activeEpicJob($repository, $issueNumber);
-        if ($job === null) {
-            return null;
-        }
-        // A live `starting`/`running` job still has an engine process in its worktree. Directly
-        // releasing the worker slot and scheduling cleanup would free the worker for a new job while
-        // the engine still runs (it could commit or push), and the janitor could remove the worktree
-        // under it. Route those through cancel(), which keeps worker_id so the worker's lease check
-        // observes the cancelled state, reconciles (kills) the process and schedules cleanup itself.
-        if (in_array($job['state'], [self::STARTING, self::RUNNING], true)) {
-            return $this->cancel($job['id'], $now, 'epic stop') ? $job['id'] : null;
-        }
+        return $this->transaction(function (\PDO $pdo) use ($repository, $issueNumber, $state, $now): ?int {
+            // Read inside the transaction: the write lock keeps a concurrent `assign()` from moving
+            // the job to a live state between this read and the write below.
+            $job = $this->activeEpicJob($pdo, $repository, $issueNumber);
+            if ($job === null) {
+                return null;
+            }
+            $jobId = $job['id'];
+            $diagnostics = $job['diagnostics'];
+            $diagnostics['terminal'] = [
+                'state' => $state,
+                'reason' => $state === self::DONE ? 'merged' : 'epic stopped',
+                'at' => $now,
+            ];
 
-        // No live lease (queued, reconciling, waiting_ci_review, awaiting_action): terminate directly.
-        $jobId = $job['id'];
-        $diagnostics = $job['diagnostics'];
-        $diagnostics['terminal'] = [
-            'state' => $state,
-            'reason' => $state === self::DONE ? 'merged' : 'epic stopped',
-            'at' => $now,
-        ];
-        $updated = $this->transaction(function (\PDO $pdo) use ($jobId, $state, $diagnostics, $now): bool {
+            // A live `starting`/`running` job still has an engine process in its worktree. Record the
+            // requested outcome (done or cancelled) and request cancellation, but keep the worker
+            // assignment and schedule no cleanup here: the worker reconciles (stops) the engine first
+            // and the requested outcome survives that reconciliation.
+            if (in_array($job['state'], [self::STARTING, self::RUNNING], true)) {
+                $stmt = $pdo->prepare(
+                    <<<'SQL'
+                    UPDATE coder_jobs
+                       SET state = :state, diagnostics = :diagnostics, completed_at = :now, updated_at = :now,
+                           cancellation_requested = 1, cancellation_requested_at = COALESCE(cancellation_requested_at, :now),
+                           lease_token = NULL, leased_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL,
+                           cancelled_at = CASE WHEN :state = 'cancelled' THEN :now ELSE cancelled_at END
+                     WHERE id = :job AND state IN ('starting', 'running')
+                    SQL
+                );
+                $stmt->execute([
+                    'state' => $state,
+                    'diagnostics' => json_encode($diagnostics, JSON_THROW_ON_ERROR),
+                    'now' => $now,
+                    'job' => $jobId,
+                ]);
+                if ($stmt->rowCount() !== 1) {
+                    return null;
+                }
+                $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE active_job_id = :job')
+                    ->execute(['now' => $now, 'job' => $jobId]);
+
+                return $jobId;
+            }
+
+            // No live lease (queued, reconciling, waiting_ci_review, awaiting_action): terminate
+            // directly and schedule cleanup. The write is guarded to the exact state just read, so a
+            // concurrent transition can never release a worker this method did not observe.
             $stmt = $pdo->prepare(
                 <<<'SQL'
                 UPDATE coder_jobs
@@ -2121,8 +2147,7 @@ final class Store
                        cancelled_at = CASE WHEN :state = 'cancelled' THEN :now ELSE cancelled_at END,
                        cancellation_requested = CASE WHEN :state = 'cancelled' THEN 1 ELSE cancellation_requested END,
                        cancellation_requested_at = CASE WHEN :state = 'cancelled' THEN COALESCE(cancellation_requested_at, :now) ELSE cancellation_requested_at END
-                 WHERE id = :job
-                   AND state IN ('queued', 'starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action')
+                 WHERE id = :job AND state = :read_state
                 SQL
             );
             $stmt->execute([
@@ -2130,23 +2155,22 @@ final class Store
                 'diagnostics' => json_encode($diagnostics, JSON_THROW_ON_ERROR),
                 'now' => $now,
                 'job' => $jobId,
+                'read_state' => $job['state'],
             ]);
             if ($stmt->rowCount() !== 1) {
-                return false;
+                return null;
             }
             $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE active_job_id = :job')
                 ->execute(['now' => $now, 'job' => $jobId]);
+            if ($job['worktree'] !== null && $job['worktree'] !== '') {
+                $pdo->prepare(
+                    'UPDATE coder_jobs SET cleanup_path = :path, cleanup_scheduled_at = :now, updated_at = :now
+                      WHERE id = :job AND cleanup_scheduled_at IS NULL'
+                )->execute(['path' => $job['worktree'], 'now' => $now, 'job' => $jobId]);
+            }
 
-            return true;
+            return $jobId;
         });
-        if (!$updated) {
-            return null;
-        }
-        if ($job['worktree'] !== null && $job['worktree'] !== '') {
-            $this->scheduleCleanup($jobId, $job['worktree'], $now);
-        }
-
-        return $jobId;
     }
 
     /**
@@ -2154,9 +2178,9 @@ final class Store
      *
      * @return array<string, mixed>|null
      */
-    private function activeEpicJob(string $repository, int $issueNumber): ?array
+    private function activeEpicJob(\PDO $pdo, string $repository, int $issueNumber): ?array
     {
-        $stmt = $this->connection()->prepare(
+        $stmt = $pdo->prepare(
             "SELECT * FROM coder_jobs
               WHERE repository = :repository AND issue_number = :issue AND source = 'epic'
                 AND state IN ('queued', 'starting', 'running', 'reconciling', 'waiting_ci_review', 'awaiting_action')
