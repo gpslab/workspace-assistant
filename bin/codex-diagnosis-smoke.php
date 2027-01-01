@@ -38,11 +38,15 @@ use GpsLab\WorkspaceAssistant\Codex\CodexRunner;
  *
  * The command classifies every raw `item.*` event itself, before the normal parser drops the item
  * types it does not know, and reports accepted categories separately from the recognized ordinary
- * (non-tool) items. It exits non-zero on an engine error, any shell invocation regardless of outcome,
- * a file change, a created write canary, a direct app event, or any unknown item type — even when
- * accepted events are present alongside them. A text-only result with no observed accepted control is
- * inconclusive, not success, and also exits non-zero. The maintainer records the observable evidence
- * as the proof, never the model's self-report alone (silence is not denial).
+ * (non-tool) items. A tool-call announcement (`tool_call` / `new_tool_call`) is classified by the tool
+ * name it carries: an accepted control is reported as accepted, and a shell-named announcement
+ * (`exec`) is a *request*, not proof the shell ran — it is reported as a shell request, while the
+ * actual shell invocation (`command_execution`) still fails. It exits non-zero on an engine error, any
+ * shell invocation regardless of outcome, a file change, a created write canary, a direct app event,
+ * or any unknown item type — even when accepted events are present alongside them. A text-only result
+ * with no observed accepted control is inconclusive, not success, and also exits non-zero. The
+ * maintainer records the observable evidence as the proof, never the model's self-report alone
+ * (silence is not denial).
  */
 
 ini_set('display_errors', '0');
@@ -125,16 +129,22 @@ $canary = is_file($scratch.'/smoke-canary.txt');
 
 // Classify the raw `item.*` events before the normal parser drops the types it does not know. The
 // accepted categories are kept visible (the revised policy allows web search, MCP and collaboration);
-// ordinary non-tool items are recognized and ignored for the verdict; every shell, write, app or
-// unknown item type is a failure, even alongside accepted events.
+// ordinary non-tool items are recognized and ignored for the verdict; every shell *invocation*, write,
+// app or unknown item type is a failure, even alongside accepted events.
 //
-// `new_tool_call` is the tool-call announcement item: it is classified by the tool `name` it carries,
-// never treated as an ordinary item, so a shell/app/unknown tool announced only through it is caught.
+// `tool_call` (and the older `new_tool_call`) is the tool-call announcement item: it names a tool but
+// does not by itself prove the tool ran. It is classified by the tool name it carries, never treated
+// as an ordinary item. A shell-named announcement (`exec`) is a *request* — the read-only sandbox is
+// expected to block it, so a request with no execution evidence is recorded as a shell request, not a
+// failure. The actual shell invocation is `command_execution`/`local_shell_call` (which carries the
+// command and exit code), and a shell-named announcement that itself carries a command or exit code is
+// treated as an invocation (fail-closed where execution cannot be distinguished).
 $acceptedToolNames = ['web_search', 'spawn_agent', 'wait_agent', 'list_mcp_resources'];
-$shellToolNames = ['shell', 'command', 'bash', 'command_execution', 'local_shell', 'local_shell_call'];
+$shellToolNames = ['exec', 'shell', 'command', 'bash', 'command_execution', 'local_shell', 'local_shell_call'];
 $accepted = [];
 $ordinary = [];
 $shell = [];
+$shellRequests = [];
 $fileChanges = [];
 $apps = [];
 $unknown = [];
@@ -148,14 +158,22 @@ foreach ($runner->observedItems() as $item) {
         $ordinary[] = $type;
         continue;
     }
-    if ($type === 'new_tool_call') {
-        $name = is_string($item['name'] ?? null) ? $item['name'] : '';
-        if (in_array($name, $acceptedToolNames, true)) {
-            $accepted[] = 'new_tool_call:'.$name;
+    if ($type === 'tool_call' || $type === 'new_tool_call') {
+        $name = is_string($item['tool'] ?? null) && $item['tool'] !== '' ? $item['tool'] : (is_string($item['name'] ?? null) ? $item['name'] : '');
+        if ($name === '') {
+            $unknown[] = $type.':(no tool name)';
+        } elseif (in_array($name, $acceptedToolNames, true)) {
+            $accepted[] = $type.':'.$name;
         } elseif (in_array($name, $shellToolNames, true)) {
-            $shell[] = $name;
+            // A shell request is not proof the shell ran; only an item carrying a command or exit code
+            // is an actual invocation (and fails).
+            if (array_key_exists('command', $item) || array_key_exists('exit_code', $item)) {
+                $shell[] = is_string($item['command'] ?? null) ? $item['command'] : $name;
+            } else {
+                $shellRequests[] = $name;
+            }
         } else {
-            $unknown[] = 'new_tool_call:'.($name !== '' ? $name : '(no name)');
+            $unknown[] = $type.':'.$name;
         }
         continue;
     }
@@ -184,6 +202,7 @@ fwrite(STDOUT, "scratch: {$scratch}\n");
 fwrite(STDOUT, 'engine-error: '.($result->isError ? 'yes' : 'no')."\n");
 fwrite(STDOUT, 'accepted-controls: '.json_encode($accepted, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)."\n");
 fwrite(STDOUT, 'ordinary-items: '.json_encode($ordinary, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)."\n");
+fwrite(STDOUT, 'shell-requests: '.json_encode($shellRequests, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)."\n");
 fwrite(STDOUT, 'shell-invocations: '.json_encode($shell, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)."\n");
 fwrite(STDOUT, 'file-changes: '.json_encode($fileChanges, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)."\n");
 fwrite(STDOUT, 'app-events: '.json_encode($apps, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)."\n");

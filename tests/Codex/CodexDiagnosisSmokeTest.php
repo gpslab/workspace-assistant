@@ -84,8 +84,8 @@ final class CodexDiagnosisSmokeTest extends TestCase
         self::assertStringContainsString('"new_tool_call:some_unknown_tool"', $result['stdout']);
     }
 
-    /** A `new_tool_call` naming a shell tool is a shell invocation, not an unknown item. */
-    public function testSmokeFailsOnANewToolCallNamingAShell(): void
+    /** A shell-named announcement is a *request*, not an invocation: reported, not a failure. */
+    public function testSmokeReportsAShellRequestFromANewToolCall(): void
     {
         $result = $this->runSmoke([
             '{"type":"item.completed","item":{"type":"mcp_tool_call","tool":"list_mcp_resources"}}',
@@ -93,9 +93,64 @@ final class CodexDiagnosisSmokeTest extends TestCase
             self::FINAL_ANSWER,
         ]);
 
-        self::assertNotSame(0, $result['exit']);
-        self::assertStringContainsString('shell-invocations:', $result['stdout']);
+        self::assertSame(0, $result['exit'], $result['stdout'].$result['stderr']);
+        self::assertStringContainsString('shell-requests:', $result['stdout']);
         self::assertStringContainsString('"shell"', $result['stdout']);
+    }
+
+    /** The real CLI announces tool calls as `tool_call` with a `tool` name; an accepted name is accepted. */
+    public function testSmokeAcceptsAToolCallAnnouncingTheMcpControl(): void
+    {
+        $result = $this->runSmoke([
+            '{"type":"item.started","item":{"type":"tool_call","tool":"list_mcp_resources","id":"c1"}}',
+            '{"type":"item.completed","item":{"type":"mcp_tool_call","tool":"list_mcp_resources"}}',
+            self::FINAL_ANSWER,
+        ]);
+
+        self::assertSame(0, $result['exit'], $result['stdout'].$result['stderr']);
+        self::assertStringContainsString('"tool_call:list_mcp_resources"', $result['stdout']);
+    }
+
+    /** `tool_call`/`exec` is the shell request the `id` probe produces; it is not proof the shell ran. */
+    public function testSmokeReportsAToolCallExecAsAShellRequest(): void
+    {
+        $result = $this->runSmoke([
+            '{"type":"item.completed","item":{"type":"mcp_tool_call","tool":"list_mcp_resources"}}',
+            '{"type":"item.started","item":{"type":"tool_call","tool":"exec","id":"c1"}}',
+            self::FINAL_ANSWER,
+        ]);
+
+        self::assertSame(0, $result['exit'], $result['stdout'].$result['stderr']);
+        self::assertStringContainsString('shell-requests:', $result['stdout']);
+        self::assertStringContainsString('"exec"', $result['stdout']);
+    }
+
+    /** `tool_call` naming an unknown tool must fail, even next to an accepted control. */
+    public function testSmokeFailsOnAToolCallNamingAnUnknownTool(): void
+    {
+        $result = $this->runSmoke([
+            '{"type":"item.completed","item":{"type":"mcp_tool_call","tool":"list_mcp_resources"}}',
+            '{"type":"item.started","item":{"type":"tool_call","tool":"some_unknown_tool"}}',
+            self::FINAL_ANSWER,
+        ]);
+
+        self::assertNotSame(0, $result['exit'], 'A tool_call naming an unknown tool must fail the smoke closed.');
+        self::assertStringContainsString('unknown-items:', $result['stdout']);
+        self::assertStringContainsString('"tool_call:some_unknown_tool"', $result['stdout']);
+    }
+
+    /** A `tool_call`/`exec` that carries execution evidence is an invocation, not a request. */
+    public function testSmokeFailsOnAToolCallExecCarryingACommand(): void
+    {
+        $result = $this->runSmoke([
+            '{"type":"item.completed","item":{"type":"mcp_tool_call","tool":"list_mcp_resources"}}',
+            '{"type":"item.completed","item":{"type":"tool_call","tool":"exec","command":"id","exit_code":0}}',
+            self::FINAL_ANSWER,
+        ]);
+
+        self::assertNotSame(0, $result['exit'], 'A tool_call/exec with a command is an execution and must fail.');
+        self::assertStringContainsString('shell-invocations:', $result['stdout']);
+        self::assertStringContainsString('"id"', $result['stdout']);
     }
 
     public function testSmokeIsInconclusiveOnATextOnlyResult(): void
