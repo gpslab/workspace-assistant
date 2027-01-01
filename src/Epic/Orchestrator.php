@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Epic;
 
+use GpsLab\WorkspaceAssistant\Coder\EpicBase;
 use GpsLab\WorkspaceAssistant\Coder\EpicFixRunPrompt;
 use GpsLab\WorkspaceAssistant\Coder\IssuePrompt;
 use GpsLab\WorkspaceAssistant\Coder\Routing;
@@ -56,6 +57,7 @@ final class Orchestrator
         private readonly ?Routing $coderRouting = null,
         private readonly ?Store $coderStore = null,
         private readonly bool $multiRepoReady = false,
+        private readonly string $coderBaseBranch = 'master',
     ) {
     }
 
@@ -166,6 +168,8 @@ final class Orchestrator
             $states[$task['task']] = $this->github->taskState($task['task'], $marker, (string) ($task['counters']['coverage_head'] ?? '') ?: null);
             $repos[$this->owners->repoKey($task['task'])] = true;
         }
+        // Read every branch after all dependency states. act() only dispatches against these
+        // observed merges, never a merge requested later in this poll.
         $master = [];
         $names = array_keys($repos);
         sort($names);
@@ -287,7 +291,7 @@ final class Orchestrator
             }
             $this->external[$slug] = $snap['external'];
         }
-        $acted = $this->act($slug, $states, $now, $busy);
+        $acted = $this->act($slug, $states, $now, $busy, $snap['master']);
         if ($acted === 'routing') {
             return $states;
         }
@@ -476,12 +480,13 @@ final class Orchestrator
     /**
      * Deterministic actions by facts, without a tick.
      *
-     * @param array<string, TaskState> $states mutated: reflects our actions
+     * @param array<string, TaskState>                                      $states mutated: reflects our actions
+     * @param array<string, array{state:string, oid:string, branch:string}> $master
      *
      * @return string|null 'review' — hot review enqueued, 'routing' — a coder-routed task was stopped,
      *                     'other' — another action, null — nothing
      */
-    private function act(string $slug, array &$states, int $now, bool $busy): ?string
+    private function act(string $slug, array &$states, int $now, bool $busy, array $master): ?string
     {
         $result = null;
         $this->reviewEnqueued = null;
@@ -507,7 +512,8 @@ final class Orchestrator
                     }
                     // The epic job must be durable before the labels: when intake next polls the
                     // labelled issue, it already sees an epic job and enqueues no duplicate standalone job.
-                    $this->enqueueEpicJob($slug, $task['task'], $repository, $now);
+                    $ref = $master[$this->owners->repoKey($repository)];
+                    $this->enqueueEpicJob($slug, $task['task'], $repository, $now, $ref['branch'], $ref['oid']);
                 }
                 $this->github->addLabel($task['task'], self::LABEL_DO_IT);
                 $states[$task['task']] = $s->withLabel(self::LABEL_DO_IT);
@@ -571,18 +577,21 @@ final class Orchestrator
      * from enqueueing a second job for the same issue. A title/body read failure writes no job and no
      * labels: it is re-thrown as a safe `repo#N` diagnostic and retried by the next poll.
      */
-    private function enqueueEpicJob(string $slug, string $task, string $repository, int $now): void
+    private function enqueueEpicJob(string $slug, string $task, string $repository, int $now, string $branch, string $oid): void
     {
         $number = $this->owners->parse($task)[2];
         if ($number === null || $this->coderStore?->hasActiveEpicJob($repository, $number) === true) {
             return;
+        }
+        if ($branch === '' || $branch !== $this->coderBaseBranch || !EpicBase::valid($oid)) {
+            throw new \RuntimeException("Missing valid base commit for {$repository}:{$this->coderBaseBranch}.");
         }
         $prompt = $this->issuePrompt($repository, $number);
         $this->coderStore?->enqueue(
             repository: $repository,
             branch: "coder/issue-{$number}",
             issueNumber: $number,
-            diagnostics: ['epic' => $slug, 'task' => $task, 'prompt' => $prompt],
+            diagnostics: ['epic' => $slug, 'task' => $task, 'prompt' => $prompt, 'initial_base_head' => $oid],
             source: Store::SOURCE_EPIC,
             now: $now,
         );

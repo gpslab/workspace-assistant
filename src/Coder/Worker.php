@@ -192,6 +192,7 @@ final class Worker
         // never resumed — the run starts fresh.
         $sessionId = EngineSession::native($this->config->engine, self::nullableString($job['session_id']));
         $head = self::nullableString($job['current_head']);
+        $baseUnavailable = false;
         $nextHeartbeat = 0.0;
         $tick = function () use ($jobId, $lease, &$nextHeartbeat): void {
             $this->assertLease($jobId, $lease, $nextHeartbeat);
@@ -212,9 +213,26 @@ final class Worker
             // foreign commits stay below the author/subject gate and the DiffGuard, and the follow-up
             // fix run can actually publish (the pushed head is then an ancestor of its new head).
             $targetHead = $this->recoveredHead($job);
+            $initialEpic = $job['source'] === Store::SOURCE_EPIC && $targetHead === null && $baseHead === null;
+            if ($initialEpic) {
+                $baseUnavailable = true;
+                $baseHead = self::nullableString($diagnostics['initial_base_head'] ?? null);
+                if ($isFixRun || $baseHead === null || !EpicBase::valid($baseHead)) {
+                    throw new \RuntimeException('Missing valid epic base commit; refusing to prepare from HEAD.');
+                }
+                if (!EpicBase::available($this->checkout($job), $baseHead, min(180, $this->config->runTimeout), $tick)) {
+                    throw new \RuntimeException("Timed out waiting for pinned epic base commit {$baseHead} in {$job['repository']}.");
+                }
+                $diagnostics['base_head'] = $baseHead;
+                $baseUnavailable = false;
+            }
             $prepared = $worktrees->prepare($jobId, $issueNumber, $targetHead ?? $baseHead, $tick, $targetHead);
             $path = $prepared['path'];
             $head = $worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
+            if ($initialEpic && $head !== $baseHead) {
+                $baseUnavailable = true;
+                throw new \RuntimeException('Initial epic worktree does not match the pinned commit.');
+            }
             $diagnostics = array_merge($diagnostics, $prepared, [
                 'run_id' => $runId, 'phase' => 'prepared', 'engine_pid' => null, 'pgid' => null,
                 'timeouts' => [
@@ -461,6 +479,14 @@ final class Worker
                 return $this->interruptedResult($jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
             }
             $diagnostics['error'] = $e->getMessage();
+            // Never diagnose or self-heal against a missing or mismatched dispatch base.
+            if ($baseUnavailable) {
+                if (!$this->store->fail($jobId, $this->workerId, $lease['lease_token'], $e->getMessage(), $diagnostics, ($this->clock)())) {
+                    return $this->interruptedResult($jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
+                }
+
+                return new LocalResult(LocalResult::FAILED, $jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
+            }
             // A worker-side failure (a git/composer/check error before or after the engine) carries no
             // engine signal, so it is classified from the message text alone. An environmental failure
             // self-heals; a code/unknown failure is diagnosed and bounded-retried.
@@ -879,9 +905,12 @@ final class Worker
             );
         }
         try {
-            $baseHead = $diagnostics['base_head'] ?? null;
+            $baseHead = self::nullableString($diagnostics['base_head'] ?? null);
+            if ($job['source'] === Store::SOURCE_EPIC && $baseHead === null) {
+                throw new \RuntimeException('Cannot restore an epic worktree without a saved base.');
+            }
             $this->worktreesFor($job)->prepare(
-                $jobId, $issueNumber, is_string($baseHead) && $baseHead !== '' ? $baseHead : null, $tick,
+                $jobId, $issueNumber, $baseHead, $tick,
             );
             $diagnostics['failure']['self_healed'] = true;
         } catch (\Throwable $e) {

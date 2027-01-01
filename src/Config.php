@@ -147,6 +147,7 @@ final class Config
         public readonly string $reviewerGithubLogin = '',
         /** Reviewer service-user token (`CODER_REVIEWER_GITHUB_TOKEN`); '' = no standalone reviewer credential. */
         public readonly string $reviewerGithubToken = '',
+        public readonly string $coderBaseBranch = 'master',
     ) {
     }
 
@@ -432,6 +433,7 @@ final class Config
             memory3LayerContextMaxBytes: max(0, (int) $env->get('MEMORY_3LAYER_CONTEXT_MAX_BYTES', (string) self::DEFAULT_MEMORY_CONTEXT_MAX_BYTES)),
             coderIntake: IntakeConfig::fromEnv($env),
             coderMultiRepoReady: $coderMultiRepoReady === '1',
+            coderBaseBranch: (string) $env->get('CODER_BASE_BRANCH', 'master'),
             reviewerGithubLogin: trim((string) $env->get('CODER_REVIEWER_GITHUB_LOGIN', '')),
             reviewerGithubToken: trim((string) $env->get('CODER_REVIEWER_GITHUB_TOKEN', '')),
         );
