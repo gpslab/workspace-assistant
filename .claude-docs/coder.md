@@ -285,9 +285,9 @@ toggles, and nothing is inherited from the user (no `hooks.json`, no `agents/`, 
 The read-only sandbox blocks **writes** only; `[features] shell_tool = false` and
 `[features] apps = false` disable shell and apps (an authenticated smoke saw no shell or app call with
 them off), but `web_search`, `mcp_tool_call:list_mcp_resources` and `collab_tool_call` spawn/wait were
-still observed, so the `multi_agent`/`mcp`/`network` toggles do not yet remove those tools. Isolation is
-therefore not demonstrated and the rejection stays until a Codex build whose tool set can be fully
-restricted is verified. The
+still observed — Codex 0.180.0 has no supported config that removes web search, MCP or sub-agents.
+Isolation is therefore not achievable on 0.180.0 (a blocker for a design decision), and the rejection
+stays until a Codex build with a working no-tools restriction is verified. The
 prompt instructions and `DIAGNOSIS_ENV` do **not** enforce read-only in Codex, and `CodexRunner` refuses
 an unverified CLI build identity (empty `VERIFIED_READONLY_VERSIONS` by default, the full
 `x.y.z[-prerelease]` string matched) before any `exec` starts — a failed diagnosis then stops without

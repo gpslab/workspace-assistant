@@ -163,14 +163,17 @@ final class CodexConfigRenderer
         // refuse to load the config. `approval_policy` has no `exec` flag, so the generated config is
         // the only place it is set; `--sandbox read-only` is passed on the argv as well.
         //
-        // The read-only sandbox blocks writes only — it does NOT disable shell, apps, MCP, web or
-        // sub-agents. The `[features]` toggles below are the real Codex feature names: `shell_tool`
-        // and `apps` disable those two (the authenticated smoke saw no shell or app call with them
-        // off), while `multi_agent`, `mcp` and `network` are the remaining candidates — the same smoke
-        // still observed `web_search`, `mcp_tool_call:list_mcp_resources` and `collab_tool_call`
-        // spawn/wait, so those names do not yet remove those tools and isolation is not demonstrated.
-        // The coder keeps rejecting codex until a Codex build whose tool set is fully restricted is
-        // verified (see Coder\Config::fromEnv()).
+        // The read-only diagnosis profile pins the sandbox and approval policy as the top-level
+        // `config.toml` strings Codex accepts. `--sandbox read-only` blocks writes; `[features]
+        // shell_tool = false` and `apps = false` block shell and apps (both confirmed by the
+        // authenticated smoke).
+        //
+        // BLOCKER: codex 0.180.0 has no supported mechanism to remove web search, MCP or sub-agents
+        // from the model's tool set. The authenticated smoke observed `web_search`,
+        // `mcp_tool_call:list_mcp_resources` and `collab_tool_call` spawn/wait with every candidate
+        // toggle tried (`multi_agent`, `mcp`, `network` are accepted but do not disable those tools).
+        // Full isolation is therefore not achievable on 0.180.0, which is why the coder keeps rejecting
+        // codex (see Coder\Config::fromEnv()) — this needs a design decision, not another key.
         if ($this->readOnly) {
             $toml .= "\n"
                 .'sandbox_mode = "read-only"'."\n"
