@@ -118,25 +118,19 @@ final readonly class Config
             throw new \RuntimeException("Invalid {$engineSource}={$effectiveEngine} in coder env: expected ".BotConfig::engineListText().'.');
         }
 
-        // The coder worker gains a Codex branch only once the read-only diagnosis isolation has been
-        // proven by the smoke entry point (bin/codex-diagnosis-smoke.php) against the real CLI under a
-        // separate account. Until then accepting `codex` here would hand the Claude argv built by the
-        // worker's `default` branch to a CodexRunner, and the read-only diagnosis guarantee
-        // (`--permission-mode plan`, the DIAGNOSIS_ENV marker) would silently vanish. Reject it until
-        // the smoke test establishes isolation; if isolation cannot be guaranteed, the rejection stays.
-        if ($effectiveEngine === BotConfig::ENGINE_CODEX) {
-            throw new \RuntimeException('The coder does not run Codex yet: '.$engineSource.'='.$effectiveEngine.' is not supported by the coder worker.');
-        }
-
+        // Codex is opt-in and runs through the worker's Codex branch (`EngineRunnerFactory`), which
+        // builds the read-only diagnosis profile separately from the normal worktree run. The
+        // read-only diagnosis guarantee is the Codex runner's own argv and config (read-only sandbox,
+        // approval policy `never`, `shell_tool = false`, `apps = false`), never a shared marker like
+        // `--permission-mode plan` or the DIAGNOSIS_ENV env; see Worker::runner() and CodexRunner.
+        //
         // The same absolute-path rule as the bot's Config::fromEnv(): on Kimi a relative KIMI_HOME
         // makes the credential/session symlinks dangle, so the job fails later with an auth error.
         $kimiHome = trim((string) $env->get('KIMI_HOME', ''));
         BotConfig::assertAbsoluteKimiHome($effectiveEngine, $kimiHome, 'coder env');
 
-        // The Codex keys are read from the coder env under the same rules as the bot's Config. The
-        // absolute-home rule for CODEX_HOME fires only when the engine is codex; while the rejection
-        // above is in place that branch is unreachable, but the read keeps the keys populated so the
-        // smoke entry point and a future lift of the rejection share one source of truth.
+        // The Codex keys are read from the coder env under the same rules as the bot's Config; the
+        // absolute-home rule for CODEX_HOME fires only when the engine is codex.
         $codexHome = trim((string) $env->get('CODEX_HOME', ''));
         if ($effectiveEngine === BotConfig::ENGINE_CODEX) {
             BotConfig::assertAbsoluteLoginHome($codexHome, 'CODEX_HOME', 'coder env');

@@ -206,20 +206,27 @@ final class ConfigTest extends TestCase
         self::assertSame('.codex', $config->codexHome);
     }
 
-    public function testCodexEngineIsRejectedUntilTheCoderGrowsACodexBranch(): void
+    public function testCodexEngineIsAcceptedViaTheCoderEngineKey(): void
     {
-        $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage('The coder does not run Codex yet: CODER_ENGINE=codex is not supported by the coder worker.');
-
-        $this->config('CODER_ENGINE=codex');
+        self::assertSame('codex', $this->config('CODER_ENGINE=codex')->engine);
     }
 
-    public function testCodexEngineKeyIsRejectedUntilTheCoderGrowsACodexBranch(): void
+    public function testCodexEngineIsAcceptedViaTheEngineKeyFallback(): void
+    {
+        self::assertSame('codex', $this->config('ENGINE=codex')->engine);
+    }
+
+    public function testCoderEngineWinsOverEngineForCodex(): void
+    {
+        self::assertSame('codex', $this->config("ENGINE=kimi\nCODER_ENGINE=codex")->engine);
+    }
+
+    public function testRelativeCodexHomeIsRejectedOnTheCodexEngine(): void
     {
         $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage('The coder does not run Codex yet: ENGINE=codex is not supported by the coder worker.');
+        $this->expectExceptionMessage('CODEX_HOME=.codex in coder env must be an absolute path');
 
-        $this->config('ENGINE=codex');
+        $this->config("CODER_ENGINE=codex\nCODEX_HOME=.codex");
     }
 
     public function testTmpRetentionAndPhpstanCapAreReadFromTheCoderEnv(): void

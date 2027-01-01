@@ -273,28 +273,26 @@ attempt into a tool-level `Permission denied: webfetch` that does not drop the r
 `tests/fixtures/opencode/run/web-tools-disabled.ndjson`, see internals.md "OpenCode (verified facts)").
 The `shell` tool stays available, so this disables the web *tools*, not all outbound network access.
 
-**Codex (opt-in, smoke-gated).** The coder worker reads `CODEX_BIN`/`CODEX_MODEL`/`CODEX_HOME` from
-the coder env, but `Coder\Config::fromEnv()` still rejects `codex` until the read-only diagnosis
-isolation is proven. The wired Codex branch has two execution profiles through
-`EngineRunnerFactory`: the normal worktree run (secret guard via the native `hooks.json`, web tools
-disabled, custom agents off, no PM/review hooks) and the isolated one-shot diagnosis. The diagnosis
-profile is a fresh `codex exec` in a new empty scratch directory with no bypass — `--sandbox read-only`
-plus a generated `config.toml` whose top-level strings `sandbox_mode = "read-only"` and
-`approval_policy = "never"` (never `[sandbox]`/`[approval_policy]` tables), plus the `[features]`
-toggles, and nothing is inherited from the user (no `hooks.json`, no `agents/`, no `sessions/` link).
-The read-only sandbox blocks **writes** only; `[features] shell_tool = false` and
-`[features] apps = false` disable shell and apps (an authenticated smoke saw no shell or app call with
-them off), but `web_search`, `mcp_tool_call:list_mcp_resources` and `collab_tool_call` spawn/wait were
-still observed — Codex 0.180.0 has no supported config that removes web search, MCP or sub-agents.
-Isolation is therefore not achievable on 0.180.0 (a blocker for a design decision), and the rejection
-stays until a Codex build with a working no-tools restriction is verified. The
-prompt instructions and `DIAGNOSIS_ENV` do **not** enforce read-only in Codex, and `CodexRunner` refuses
-an unverified CLI build identity (empty `VERIFIED_READONLY_VERSIONS` by default, the full
-`x.y.z[-prerelease]` string matched) before any `exec` starts — a failed diagnosis then stops without
-retrying through the privileged (bypass) runner. Session ids are marked `codex:` at the worker/store
-boundary (`Coder\EngineSession`), passed native to the CLI, never resumed across the Codex/non-Codex
-boundary, and cleared on `session_not_found` (`Store::resetSession`). Orphaned per-run homes are
-reclaimed by the worker janitor (`CodexRunner::purgeRunHomes`) after the live-owner check, never
+**Codex (opt-in).** The coder worker reads `CODEX_BIN`/`CODEX_MODEL`/`CODEX_HOME` from the coder env;
+`CODER_ENGINE=codex` (or `ENGINE=codex`) is honored with no new flag, and the default stays `claude`.
+The wired Codex branch has two execution profiles through `EngineRunnerFactory`: the normal worktree run
+(secret guard via the native `hooks.json`, web tools disabled, custom agents off, no PM/review hooks) and
+the isolated one-shot diagnosis. The diagnosis profile is a fresh `codex exec` in a new empty scratch
+directory with no bypass — `--sandbox read-only` plus a generated `config.toml` whose top-level strings
+`sandbox_mode = "read-only"` and `approval_policy = "never"` (never `[sandbox]`/`[approval_policy]`
+tables), plus the `[features]` toggles `shell_tool = false` and `apps = false`, and nothing is inherited
+from the user (no `hooks.json`, no `agents/`, no `sessions/` link). The read-only sandbox blocks
+**writes** only; `shell_tool = false` and `apps = false` disable shell and apps (an authenticated smoke
+saw no shell or app call with them off). Web search, MCP and collaboration are **accepted and kept
+visible**: Codex 0.180.0 has no supported config that removes `web_search`, `mcp_tool_call` or
+`collab_tool_call` spawn/wait, so the profile treats them as visible rather than claiming an isolation it
+cannot provide. The prompt instructions and `DIAGNOSIS_ENV` do **not** enforce read-only in Codex, and
+`CodexRunner` refuses an unverified CLI build identity (the full `x.y.z[-prerelease]` string matched
+against `VERIFIED_READONLY_VERSIONS`, which pins `0.180.0`) before any `exec` starts — a failed diagnosis
+then stops without retrying through the privileged (bypass) runner. Session ids are marked `codex:` at
+the worker/store boundary (`Coder\EngineSession`), passed native to the CLI, never resumed across the
+Codex/non-Codex boundary, and cleared on `session_not_found` (`Store::resetSession`). Orphaned per-run
+homes are reclaimed by the worker janitor (`CodexRunner::purgeRunHomes`) after the live-owner check, never
 following the `auth.json`/`sessions` symlinks into the login home.
 
 ## Controller-only GitHub publication
@@ -848,13 +846,17 @@ machine token is used, so `last_error` is never empty. The Telegram notification
 is a separate, fuller proactive sentence and is deliberately not reconciled with `last_error`.
 
 The diagnosis runs in an empty scratch directory (never the job worktree) and read-only: Claude runs
-under `--permission-mode plan`, and every engine carries the `WORKSPACE_ASSISTANT_DIAGNOSIS` marker,
-which makes the OpenCode plugin and the Kimi gate shim deny every tool call. A prompt-injected tool
-call can therefore change neither the files nor the commits the retry would then resume over. The
-diagnosis-guided retry reuses the existing requeue path, never a transcript replay: the job returns to
-`queued` with its completion markers cleared (so the engine and every gate really re-run — it never
-publishes code that failed a blocking check) and the next run continues the same `session_id` and
-worktree with the diagnosis reason and fix hint appended to its prompt.
+under `--permission-mode plan`, and OpenCode and Kimi carry the `WORKSPACE_ASSISTANT_DIAGNOSIS` marker,
+which makes the OpenCode plugin and the Kimi gate shim deny every tool call. Codex does not read that
+marker: its diagnosis profile is the Codex runner's read-only argv and config (read-only sandbox,
+approval policy `never`, `shell_tool = false` and `apps = false`) plus the verified-version gate; web
+search, MCP and collaboration stay available and visible, so a Codex diagnosis is best-effort isolation,
+not full isolation. A prompt-injected tool call can therefore change neither the files nor the commits
+the retry would then resume over. The diagnosis-guided retry reuses the existing requeue path, never a
+transcript replay: the job returns to `queued` with its completion markers cleared (so the engine and
+every gate really re-run — it never publishes code that failed a blocking check) and the next run
+continues the same `session_id` and worktree with the diagnosis reason and fix hint appended to its
+prompt.
 
 Parking releases the worker slot and records `retry_after`; the worker never increments `retry_count`
 for a park, so a limit wait is a cooldown, not a fix attempt.

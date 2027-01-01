@@ -58,13 +58,17 @@ final class CodexRunner implements AgentRunner
 
     /**
      * Codex CLI versions whose read-only diagnosis isolation has been proven by the smoke entry point
-     * (bin/codex-diagnosis-smoke.php) against the real CLI under a separate account. Empty by default:
-     * nothing is verified, so the read-only diagnosis profile refuses to run until a version is added
-     * here after the smoke test confirms the prohibited capabilities are actually unavailable.
+     * (bin/codex-diagnosis-smoke.php) against the real CLI under a separate account. Only the full
+     * build identity of `codex --version` is matched (see {@see parseVersion()}); anything else refuses
+     * before any `codex exec` starts.
+     *
+     * `0.180.0` is the version the smoke verified under the revised failure-diagnosis policy: writes,
+     * shell and apps are blocked (read-only sandbox + `shell_tool = false` + `apps = false`), while web
+     * search, MCP and collaboration are accepted and kept visible.
      *
      * @var list<string>
      */
-    public const array VERIFIED_READONLY_VERSIONS = [];
+    public const array VERIFIED_READONLY_VERSIONS = ['0.180.0'];
 
     /** @var resource|null */
     private $proc;
@@ -121,6 +125,9 @@ final class CodexRunner implements AgentRunner
     /** @var list<array{category: string, tool: string, command: string|null, status: string|null}> every tool call of the run */
     private array $toolCalls = [];
 
+    /** @var list<array<string, mixed>> the raw `item` payloads of every `item.*` event, in event order */
+    private array $observedItems = [];
+
     /**
      * @param list<string>          $extraArgs                extra argv for the run (`CODEX_EXTRA_ARGS`)
      * @param int                   $timeout                  overall ceiling for a run (sec); 0 disables it
@@ -137,13 +144,19 @@ final class CodexRunner implements AgentRunner
      * @param bool                  $readOnly                 run the isolated one-shot diagnosis profile: a fresh
      *                                                        `exec` in a scratch directory with no bypass, a
      *                                                        read-only sandbox, approval policy `never` and no
-     *                                                        tools/network/shell/MCP/apps/web/agents, with the CLI
-     *                                                        version verified against {@see VERIFIED_READONLY_VERSIONS}
+     *                                                        shell or apps, with the CLI version verified against
+     *                                                        {@see VERIFIED_READONLY_VERSIONS}. MCP and
+     *                                                        collaboration remain in the model's tool set and are
+     *                                                        accepted/kept visible by the diagnosis smoke.
      * @param bool                  $disableWebTools          render the web tools off into the run config (the
      *                                                        coder works from local code, not the web)
      * @param list<string>          $verifiedReadOnlyVersions the Codex CLI versions whose read-only
      *                                                        isolation has been proven; empty (the default) refuses
      *                                                        every version
+     * @param bool                  $recordObservedItems      record the raw `item` payloads for
+     *                                                        {@see observedItems()} (the diagnosis smoke sets this;
+     *                                                        off keeps normal runs from buffering large
+     *                                                        `command_execution` output)
      * @param MemoryContext|null    $memory                   memory of the instance (`MEMORY_3LAYER_BIN`), injected
      *                                                        into `instructions.md`; null = off
      */
@@ -170,6 +183,7 @@ final class CodexRunner implements AgentRunner
         private readonly bool $readOnly = false,
         private readonly bool $disableWebTools = false,
         private readonly array $verifiedReadOnlyVersions = self::VERIFIED_READONLY_VERSIONS,
+        private readonly bool $recordObservedItems = false,
     ) {
     }
 
@@ -299,6 +313,21 @@ final class CodexRunner implements AgentRunner
     public function observedToolCalls(): array
     {
         return $this->toolCalls;
+    }
+
+    /**
+     * The raw `item` payloads of every `item.*` event, in event order. Only populated when the run was
+     * built with `recordObservedItems` (the diagnosis smoke); off, this stays empty so a normal run
+     * never buffers large `command_execution` output in memory. The smoke classifies these itself,
+     * before {@see CodexJsonlParser} drops the item types it does not know, so a tool-call item type the
+     * normal parser does not recognize is still visible and can fail the smoke closed instead of being
+     * silently discarded.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function observedItems(): array
+    {
+        return $this->observedItems;
     }
 
     public function pid(): int
@@ -439,9 +468,9 @@ final class CodexRunner implements AgentRunner
             // The isolated diagnosis profile: a fresh one-shot `exec`, never a resume, with no bypass
             // and no hook trust. `--sandbox read-only` is the one sandbox flag `exec` accepts; the
             // `never` approval policy has no `exec` flag, so it lives only in the generated config's
-            // top-level `approval_policy = "never"` (see writeRunHome). A prompt-injected tool call
-            // therefore cannot write, reach the network, run a shell, an MCP server, an app, the web
-            // or an agent.
+            // top-level `approval_policy = "never"` (see writeRunHome). A prompt-injected tool call can
+            // therefore not write or run shell/apps, but web search, MCP and collaboration remain
+            // available (and are accepted and kept visible by the diagnosis smoke).
             array_push($argv, '--json', '--skip-git-repo-check', '--sandbox', 'read-only');
         } else {
             array_push(
@@ -671,6 +700,7 @@ final class CodexRunner implements AgentRunner
         $this->promptHash = null;
         $this->turnRecord = null;
         $this->toolCalls = [];
+        $this->observedItems = [];
     }
 
     private function drain(): void
@@ -784,6 +814,9 @@ final class CodexRunner implements AgentRunner
             return;
         }
         $item = is_array($event['item'] ?? null) ? $event['item'] : [];
+        if ($this->recordObservedItems) {
+            $this->observedItems[] = $item;
+        }
         if (($item['type'] ?? null) === 'spawn_agent' || ($item['tool'] ?? null) === 'spawn_agent') {
             // From here on stdout may stay silent for the whole sub-agent run: stop treating
             // silence as a hang for the rest of this run.

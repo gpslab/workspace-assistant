@@ -1445,8 +1445,10 @@ final class Worker
      * `--permission-mode plan`, and OpenCode and Kimi carry the {@see GitHooks::DIAGNOSIS_ENV} marker,
      * which makes the OpenCode plugin and the Kimi gate shim deny every tool call. Codex does not read
      * that marker: its read-only diagnosis profile is the Codex runner's read-only argv and config
-     * (read-only sandbox, approval policy `never`, no tools) plus the verified-version gate. A diagnosis
-     * whose prompt carries untrusted failure text can therefore change neither files nor commits.
+     * (read-only sandbox, approval policy `never`, shell and apps disabled, and web tools disabled via
+     * `web_search = false`; MCP and collaboration cannot be removed on 0.180.0 and are accepted/kept
+     * visible) plus the verified-version gate. A diagnosis whose prompt carries untrusted failure text
+     * can therefore change neither files nor commits.
      */
     private function runner(string $worktree, bool $readOnly = false): AgentRunner
     {
