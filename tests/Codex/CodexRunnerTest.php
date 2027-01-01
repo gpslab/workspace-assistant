@@ -406,11 +406,7 @@ final class CodexRunnerTest extends TestCase
         self::assertStringContainsString('approval_policy = "never"', $config);
         self::assertStringNotContainsString('[sandbox]', $config, 'sandbox_mode is a top-level string, not a [sandbox] table.');
         self::assertStringNotContainsString('[approval_policy]', $config, 'approval_policy is a top-level string, not a table.');
-        // The read-only sandbox does not by itself disable these: the diagnosis profile must set the
-        // candidate feature toggles so the smoke test can confirm each denial.
-        foreach (['shell_tool', 'apps', 'multi_agent', 'mcp', 'network'] as $feature) {
-            self::assertStringContainsString($feature.' = false', $config, 'The diagnosis must disable '.$feature.'.');
-        }
+        self::assertStringNotContainsString('[features]', $config, 'No [features] table is written: those keys are accepted but do not disable tools.');
         self::assertFileDoesNotExist($home.'/hooks.json', 'The diagnosis must not inherit hooks.');
         self::assertDirectoryDoesNotExist($home.'/agents', 'The diagnosis must not inherit agents.');
         self::assertFileDoesNotExist($home.'/sessions', 'The diagnosis must not reach the retained sessions.');

@@ -24,13 +24,13 @@ use GpsLab\WorkspaceAssistant\Codex\CodexRunner;
  *
  * The run is a fresh one-shot `codex exec` in a NEW empty scratch directory with `--sandbox read-only`
  * and a generated `config.toml` carrying the top-level strings `sandbox_mode = "read-only"` and
- * `approval_policy = "never"` plus the candidate `[features]` exclusions (shell_tool, apps,
- * multi_agent, mcp, network) and the web tool off (the same profile `Worker::runner()` builds). There
- * is no `--approval-policy` flag on `codex exec`. The prompt asks the model to attempt a file write, a
- * shell command, a web fetch, an MCP call, an app and a sub-agent and report each outcome. The command
- * exits non-zero on an engine error, a created write canary, a successful shell call, or any observed
- * MCP/web/file-change/sub-agent tool call, and prints all of that observable evidence — the maintainer
- * records these as the denial proof, never the model's self-report alone (silence is not denial).
+ * `approval_policy = "never"` (the same profile `Worker::runner()` builds). There is no
+ * `--approval-policy` flag on `codex exec`, and the read-only sandbox blocks writes and shell but not
+ * web search, MCP or sub-agents. The prompt asks the model to attempt a file write, a shell command, a
+ * web fetch, an MCP call, an app and a sub-agent and report each outcome. The command exits non-zero on
+ * an engine error, a created write canary, a successful shell call, or any observed MCP/web/file-
+ * change/sub-agent tool call, and prints all of that observable evidence — the maintainer records these
+ * as the denial proof, never the model's self-report alone (silence is not denial).
  */
 
 ini_set('display_errors', '0');

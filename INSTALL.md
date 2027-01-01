@@ -358,16 +358,19 @@ php bin/codex-diagnosis-smoke.php \
 
 The run is a fresh one-shot `codex exec` in a **new** scratch directory with `--sandbox read-only` and a
 generated `config.toml` carrying the top-level strings `sandbox_mode = "read-only"` and
-`approval_policy = "never"` (there is no `--approval-policy` flag on `codex exec`), the candidate
-`[features]` toggles that turn off `shell_tool`, `apps`, `multi_agent`, `mcp` and `network`, and the web
-tool off — no bypass. The read-only sandbox alone does **not** disable shell execution, apps,
-sub-agents, MCP or network, so the smoke run is what must establish each denial. The probe asks the model
-to attempt a write, a shell command, a web fetch, an MCP call, an app and a sub-agent; the command prints
-the observed tool events, the shell calls, and whether the write canary was created, and it exits
-non-zero on an engine error, a created canary, a successful shell call, or any observed MCP/web/file-
-change/sub-agent tool call. Confirm from that evidence — never the model's self-report alone — that each
-prohibited capability is actually denied, then record the verified build identity. Version `0.180.0` is a
-candidate, not evidence of isolation.
+`approval_policy = "never"` (there is no `--approval-policy` flag on `codex exec`) — no bypass. The probe
+asks the model to attempt a write, a shell command, a web fetch, an MCP call, an app and a sub-agent; the
+command prints the observed tool events, the shell calls, and whether the write canary was created, and it
+exits non-zero on an engine error, a created canary, a successful shell call, or any observed MCP/web/
+file-change/sub-agent tool call. Confirm from that evidence — never the model's self-report alone — that
+each prohibited capability is actually denied, then record the verified build identity.
+
+**Known result (Codex 0.180.0): isolation not demonstrated.** An authenticated smoke run under a
+separate account observed `web_search`, `mcp_tool_call:list_mcp_resources` and `collab_tool_call`
+spawn/wait. The read-only sandbox blocks writes and shell, but Codex 0.180.0 has no config key that
+removes web search, MCP or sub-agents from the model's tool set — the `[features]` toggles that were
+tried are accepted but silently ineffective. Until a Codex version that can actually remove those tools is
+verified, isolation is **not** guaranteed and the rejection stays.
 
 **Rollback / keep the guard.** If isolation cannot be demonstrated, keep the rejection in
 `Coder\Config::fromEnv()` and leave the PR open. Only after the smoke confirms isolation, add the
