@@ -19,6 +19,9 @@ use GpsLab\WorkspaceAssistant\SystemPrompt;
 /** Explicit one-job worker. It has no polling daemon and performs no forge writes. */
 final class Worker
 {
+    /** How often the pinned-base wait re-checks the checkout between heartbeats. */
+    private const int PINNED_BASE_POLL_USEC = 100_000;
+
     /** @var \Closure(string):AgentRunner */
     private readonly \Closure $runnerFactory;
     /** @var \Closure(string):AgentRunner */
@@ -206,15 +209,26 @@ final class Worker
             if ($isFixRun) {
                 $diagnostics = $this->resetForFixRun($job, $diagnostics);
             }
-            $baseHead = $this->fixRunResumeBaseHead($job, self::nullableString($diagnostics['base_head'] ?? null), $tick);
+            $baseHead = self::nullableString($diagnostics['base_head'] ?? null);
             // A recovered merge-conflict job resumes from the human's pushed head, not the stale local
             // branch: reset the branch to the stored head and scope the run to it, so the human's
             // foreign commits stay below the author/subject gate and the DiffGuard, and the follow-up
             // fix run can actually publish (the pushed head is then an ancestor of its new head).
             $targetHead = $this->recoveredHead($job);
-            $prepared = $worktrees->prepare($jobId, $issueNumber, $targetHead ?? $baseHead, $tick, $targetHead);
+            $initialPin = $baseHead !== null && isset($diagnostics['publication_base'])
+                && $job['source'] === Store::SOURCE_STANDALONE && !$isFixRun
+                && self::nullableString($job['current_head']) === null && $targetHead === null;
+            if ($initialPin) {
+                $this->awaitPinnedBase($job, $worktrees, $baseHead, $tick);
+            } else {
+                $baseHead = $this->fixRunResumeBaseHead($job, $baseHead, $tick);
+            }
+            $prepared = $worktrees->prepare($jobId, $issueNumber, $targetHead ?? $baseHead, $tick, $targetHead, $initialPin ? $baseHead : null);
             $path = $prepared['path'];
             $head = $worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
+            if ($initialPin && $head !== $baseHead) {
+                throw new PinnedBaseUnavailable("Prepared HEAD does not match pinned base {$baseHead}.", PinnedBaseUnavailable::MISMATCH);
+            }
             $diagnostics = array_merge($diagnostics, $prepared, [
                 'run_id' => $runId, 'phase' => 'prepared', 'engine_pid' => null, 'pgid' => null,
                 'timeouts' => [
@@ -450,6 +464,15 @@ final class Worker
                 LocalResult::PUBLICATION_REQUESTED, $jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics,
                 $this->workerId, $lease['lease_token'], $lease['lease_generation'],
             );
+        } catch (PinnedBaseUnavailable $e) {
+            // Object delivery and checkout mismatches must not start even the diagnosis engine.
+            $diagnostics['error'] = $e->getMessage();
+            $diagnostics['failure'] = ['reason' => $e->getCode() === PinnedBaseUnavailable::MISMATCH ? 'pinned_base_mismatch' : 'pinned_base_timeout'];
+            if ($this->store->fail($jobId, $this->workerId, $lease['lease_token'], $e->getMessage(), $diagnostics, ($this->clock)())) {
+                return new LocalResult(LocalResult::FAILED, $jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
+            }
+
+            return $this->interruptedResult($jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
         } catch (\Throwable $e) {
             $current = $this->store->job($jobId);
             if (($current['state'] ?? null) === Store::CANCELLED) {
@@ -1118,6 +1141,28 @@ final class Worker
         }
 
         return strtolower($current);
+    }
+
+    /**
+     * Wait for the pinned base commit to appear in the checkout's object store before the first
+     * prepare. The wait is bounded, keeps the lease alive (heartbeat) and aborts on cancellation; on
+     * timeout it fails with an explicit diagnostic instead of starting the engine from a stale HEAD.
+     *
+     * @param array<string, mixed> $job
+     */
+    private function awaitPinnedBase(array $job, Worktree $worktrees, string $commit, \Closure $tick): void
+    {
+        $deadline = ($this->clock)() + $this->config->pinnedBaseTimeoutSeconds;
+        while (true) {
+            if ($worktrees->hasCommit($commit, $tick)) {
+                return;
+            }
+            $tick();
+            if (($this->clock)() >= $deadline) {
+                throw new PinnedBaseUnavailable("The coder task {$this->taskLabel($job)} could not start: the pinned base commit {$commit} is not available in the local checkout after {$this->config->pinnedBaseTimeoutSeconds}s; ".'the checkout refresh has not imported it.');
+            }
+            usleep(self::PINNED_BASE_POLL_USEC);
+        }
     }
 
     /**

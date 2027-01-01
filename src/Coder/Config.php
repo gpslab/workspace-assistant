@@ -72,6 +72,8 @@ final readonly class Config
         public string $checkoutsDir = '',
         /** The managed repository as `owner/repo` (`FORGE_REPO`/`GITHUB_REPO`); its jobs run from `repository`, not a checkout. */
         public string $forgeRepo = '',
+        /** How long the worker waits for a pinned base commit to appear in the checkout before failing (`CODER_PINNED_BASE_TIMEOUT_SECONDS`). */
+        public int $pinnedBaseTimeoutSeconds = 300,
     ) {
         if ($runTimeout < 1 || $leaseSeconds < 1 || $checkTimeout < 1) {
             throw new \InvalidArgumentException('Coder timeouts and leases must be positive.');
@@ -93,6 +95,9 @@ final readonly class Config
         }
         if ($retentionSeconds < 1) {
             throw new \InvalidArgumentException('The coder diagnostic retention must be positive.');
+        }
+        if ($pinnedBaseTimeoutSeconds < 1) {
+            throw new \InvalidArgumentException('The coder pinned-base wait must be positive.');
         }
         if ($tmpRetentionSeconds < 1 || $phpstanCacheMaxBytes < 1) {
             throw new \InvalidArgumentException('The coder tmp retention and the PHPStan cache cap must be positive.');
@@ -170,6 +175,7 @@ final readonly class Config
             baseBranch: (string) $env->get('CODER_BASE_BRANCH', 'master'),
             checkoutsDir: rtrim($checkoutsDir, '/'),
             forgeRepo: trim((string) $env->get('FORGE_REPO', (string) $env->get('GITHUB_REPO', '')), '/'),
+            pinnedBaseTimeoutSeconds: self::positiveInt($env, 'CODER_PINNED_BASE_TIMEOUT_SECONDS', 300),
         );
     }
 

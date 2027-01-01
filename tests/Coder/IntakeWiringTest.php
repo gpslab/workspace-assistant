@@ -22,6 +22,11 @@ final class WiringIntakeApi implements IntakeApi
 {
     public int $issueCalls = 0;
 
+    public function publicationHead(string $repository, string $branch, int $timeoutSeconds): string
+    {
+        return str_repeat('b', 40);
+    }
+
     public function openIssues(string $repository, int $page, int $perPage, int $timeoutSeconds): array
     {
         ++$this->issueCalls;

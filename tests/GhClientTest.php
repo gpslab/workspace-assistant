@@ -97,6 +97,17 @@ final class GhClientTest extends TestCase
         return new GhClient(new ForgeOwners(['o']), 5, static fn (array $cmd): array => $result);
     }
 
+    public function testStandalonePublicationHeadUsesExactRepositoryAndBranch(): void
+    {
+        $gh = new GhClient(new ForgeOwners(['other']), 5, static function (array $cmd, int $timeout): array {
+            self::assertSame(['gh', 'api', 'repos/o/r/git/ref/heads/release%2Fmain'], $cmd);
+            self::assertSame(2, $timeout);
+
+            return ['exit' => 0, 'stdout' => '{"ref":"refs/heads/release/main","object":{"type":"commit","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}', 'stderr' => ''];
+        });
+        self::assertSame(str_repeat('b', 40), $gh->publicationHead('o/r', 'release/main', 2));
+    }
+
     public function testStandaloneIntakeUsesOnlyReadOnlyIssueApis(): void
     {
         $calls = [];

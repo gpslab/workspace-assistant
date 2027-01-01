@@ -34,6 +34,7 @@ final class IntakeController
         private readonly ?GithubClient $reactor = null,
         private readonly ?GitManager $git = null,
         private readonly ?\Closure $refreshAllowed = null,
+        private readonly string $managedRepository = '',
     ) {
         $this->clock = $clock ?? static fn (): float => microtime(true);
     }
@@ -199,22 +200,35 @@ final class IntakeController
         $url = is_string($issue['html_url'] ?? null) ? $issue['html_url'] : IssuePrompt::canonicalUrl($repository, $number);
         $prompt = IssuePrompt::format($repository, $number, $content['title'], $content['body'], $url);
         $eventKey = "standalone-issue:{$number}:label-event:{$eventId}";
+        if (!$this->store->intakeWouldAdmit($repository, $number, $eventKey)) {
+            return;
+        }
+        // Unlike the issue reads, never round this additional request up past the deadline.
+        $timeout = min($this->config->requestTimeoutSeconds, (int) floor($deadline - ($this->clock)()));
+        if ($timeout < 1) {
+            throw new \RuntimeException("Issue #{$number}: no budget for publication base lookup.");
+        }
+        try {
+            $sha = $this->github->publicationHead($repository, $this->config->baseBranch, $timeout);
+        } catch (\Throwable) {
+            throw new \RuntimeException("Issue #{$number}: publication base lookup failed.");
+        }
+        if (($this->clock)() >= $deadline || !preg_match('/^[0-9a-f]{40}$/iD', $sha) || $sha === str_repeat('0', 40)) {
+            throw new \RuntimeException("Issue #{$number}: no valid publication base within the tick budget.");
+        }
         $diagnostics = [
+            'base_head' => strtolower($sha),
+            'publication_base' => $this->config->baseBranch,
             'prompt' => $prompt,
             'source' => 'standalone_issue_intake',
             'issue_url' => $url,
             'label_event_id' => (string) $eventId,
             'approved_by' => $this->config->trustedAuthor,
         ];
-        // Refresh the shared checkout right before the first admission of this pass that will actually
-        // create a job: the worker runs against this checkout's HEAD, so a stale HEAD (behind a
-        // just-merged base) would start the job from an old base. Best-effort and bounded — at most one
-        // pull per pass, only when the store would admit (no active job, unprocessed event key), only
-        // when the checkout may be rewritten now, and only while the remaining tick budget still covers
-        // a full pull. A failed pull is logged, never thrown, and never blocks admission.
+        // Best-effort object delivery only for the Bot's own managed repository.
         if (!$this->refreshedThisPass
             && $this->git !== null
-            && $this->store->intakeWouldAdmit($repository, $number, $eventKey)
+            && strcasecmp($repository, $this->managedRepository) === 0
             && $this->refreshAllowed !== null
             && ($this->refreshAllowed)()
             && floor($deadline - ($this->clock)()) >= $this->config->requestTimeoutSeconds

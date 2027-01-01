@@ -564,6 +564,17 @@ GitHub gotchas, relevant only to the optional hardening above:
 
 ### Standalone coder issue intake
 
+**Before enabling intake**, arrange periodic authenticated fetches of `CODER_BASE_BRANCH`
+(default `master`) into each worker's managed repository object store. Fetching the Bot deployment
+does not update a separate managed `REPO_PATH` checkout. Verify delivery there with
+`git cat-file -e <sha>^{commit}`; keep credentials outside the worker. The Bot's optional refresh
+only helps its matching managed repository and is not guaranteed.
+
+New jobs and fresh-label retries pin the GitHub branch SHA at admission. A failed lookup defers
+admission. Workers wait up to `CODER_PINNED_BASE_TIMEOUT_SECONDS` (default 300) for delivery;
+missing objects or a mismatched existing branch fail before launch, without resetting the branch.
+Resumes, fixes and older unpinned jobs retain their existing bases.
+
 `REPOSITORY_EXECUTORS` is empty by default, so the bot creates no standalone jobs and starts no
 coder worker. Mapping a repository to `coder` enables bounded, read-only polling of its open issues
 in the Bot loop. Standalone intake requires `FORGE=github` and an authenticated `gh` client; on
