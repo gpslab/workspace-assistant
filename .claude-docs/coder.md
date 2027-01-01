@@ -280,12 +280,14 @@ isolation is proven. The wired Codex branch has two execution profiles through
 disabled, custom agents off, no PM/review hooks) and the isolated one-shot diagnosis. The diagnosis
 profile is a fresh `codex exec` in a new empty scratch directory with no bypass — `--sandbox read-only`
 plus a generated `config.toml` whose top-level strings `sandbox_mode = "read-only"` and
-`approval_policy = "never"` (never `[sandbox]`/`[approval_policy]` tables), and nothing is inherited
-from the user (no `hooks.json`, no `agents/`, no `sessions/` link). The read-only sandbox blocks writes
-and shell but does **not** disable web search, MCP or sub-agents — an authenticated smoke run observed
-`web_search`, `mcp_tool_call:list_mcp_resources` and `collab_tool_call` spawn/wait, and the `[features]`
-toggles that were tried are accepted but silently ineffective. Isolation is therefore not demonstrated
-and the rejection stays until a Codex build that can actually remove those tools is verified. The
+`approval_policy = "never"` (never `[sandbox]`/`[approval_policy]` tables), plus the `[features]`
+toggles, and nothing is inherited from the user (no `hooks.json`, no `agents/`, no `sessions/` link).
+The read-only sandbox blocks **writes** only; `[features] shell_tool = false` and
+`[features] apps = false` disable shell and apps (an authenticated smoke saw no shell or app call with
+them off), but `web_search`, `mcp_tool_call:list_mcp_resources` and `collab_tool_call` spawn/wait were
+still observed, so the `multi_agent`/`mcp`/`network` toggles do not yet remove those tools. Isolation is
+therefore not demonstrated and the rejection stays until a Codex build whose tool set can be fully
+restricted is verified. The
 prompt instructions and `DIAGNOSIS_ENV` do **not** enforce read-only in Codex, and `CodexRunner` refuses
 an unverified CLI build identity (empty `VERIFIED_READONLY_VERSIONS` by default, the full
 `x.y.z[-prerelease]` string matched) before any `exec` starts — a failed diagnosis then stops without

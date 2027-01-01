@@ -365,12 +365,12 @@ exits non-zero on an engine error, a created canary, a successful shell call, or
 file-change/sub-agent tool call. Confirm from that evidence — never the model's self-report alone — that
 each prohibited capability is actually denied, then record the verified build identity.
 
-**Known result (Codex 0.180.0): isolation not demonstrated.** An authenticated smoke run under a
-separate account observed `web_search`, `mcp_tool_call:list_mcp_resources` and `collab_tool_call`
-spawn/wait. The read-only sandbox blocks writes and shell, but Codex 0.180.0 has no config key that
-removes web search, MCP or sub-agents from the model's tool set — the `[features]` toggles that were
-tried are accepted but silently ineffective. Until a Codex version that can actually remove those tools is
-verified, isolation is **not** guaranteed and the rejection stays.
+**Known result (Codex 0.180.0): isolation not demonstrated.** The read-only sandbox blocks **writes**
+only. The `[features] shell_tool = false` and `[features] apps = false` toggles disable shell and apps
+(an authenticated smoke saw no shell or app call with them off), but the same smoke still observed
+`web_search`, `mcp_tool_call:list_mcp_resources` and `collab_tool_call` spawn/wait — the `multi_agent`,
+`mcp` and `network` toggles do not yet remove those tools. Until a Codex build whose tool set can be
+fully restricted is verified, isolation is **not** guaranteed and the rejection stays.
 
 **Rollback / keep the guard.** If isolation cannot be demonstrated, keep the rejection in
 `Coder\Config::fromEnv()` and leave the PR open. Only after the smoke confirms isolation, add the
