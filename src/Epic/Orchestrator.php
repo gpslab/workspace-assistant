@@ -39,7 +39,7 @@ final class Orchestrator
         private readonly Database $db,
         private readonly Forge $github,
         private readonly \Closure $enqueue,
-        private \Closure $block,
+        private readonly \Closure $block,
         private readonly int $tickInterval = 1800,
         private readonly int $stallTicks = 6,
         private readonly int $quietSec = 600,
@@ -56,19 +56,6 @@ final class Orchestrator
         private readonly ?Store $coderStore = null,
         private readonly bool $multiRepoReady = false,
     ) {
-        // An epic stop must also stop the epic's active coder jobs: a merged epic PR already left its
-        // job running forever before this wrap. The block itself is the load-bearing transition, so it
-        // runs first; a failed job stop must never swallow the block reason. Gates receives the wrapped
-        // closure too, so its block paths stop jobs as well.
-        $rawBlock = $this->block;
-        $this->block = function (string $slug, string $reason) use ($rawBlock): void {
-            $rawBlock($slug, $reason);
-            try {
-                $this->stopEpicJobs($slug);
-            } catch (\Throwable $e) {
-                Log::line("epic {$slug}: failed to stop coder jobs: ".$e->getMessage());
-            }
-        };
     }
 
     /** How many consecutive epic polls must fail before the topic is told about it. */
@@ -141,8 +128,8 @@ final class Orchestrator
 
     /**
      * Cancel every active `source=epic` job of the epic's tasks. It is the single seam for the
-     * epic's stop transitions: the orchestrator's own block (through the wrapped block closure), and
-     * the external pause/cancel transitions (ChatSurface and JobRunner). Idempotent — a task with no
+     * epic's stop transitions: the block transition (the bot's wrapped block closure), and the
+     * external pause/cancel transitions (ChatSurface and JobRunner). Idempotent — a task with no
      * active job is a no-op, and a terminal job is never touched again.
      */
     public function stopEpicJobs(string $slug): void
@@ -265,13 +252,15 @@ final class Orchestrator
         $snap = $this->snapshot($slug);
         $states = $snap['states'];
 
+        // Confirmed merges are processed before the failure projection: a block on a failed task must
+        // never cancel the already-merged sibling's active job before it is marked done.
+        $this->terminateMergedEpicJobs($slug, $states, $now);
+
         // A failed epic job blocks the epic with the job's own diagnostic reason — never the generic
         // `no_movement` timeout — so a real failure stays distinguishable from stagnation.
         if ($this->blockOnFailedEpicJob($slug, $states)) {
             return $states;
         }
-        // A merged task's epic job is done: the draft PR was merged, so the job must not run forever.
-        $this->terminateMergedEpicJobs($slug, $states, $now);
 
         if ($this->blockOnStaleAnswer($slug, $states, $now)) {
             return $states;

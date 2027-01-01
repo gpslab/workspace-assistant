@@ -4,11 +4,15 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Tests\Epic;
 
+use GpsLab\WorkspaceAssistant\Callback\DirtyTreeDecision;
 use GpsLab\WorkspaceAssistant\Config;
 use GpsLab\WorkspaceAssistant\Database;
 use GpsLab\WorkspaceAssistant\Delivery;
 use GpsLab\WorkspaceAssistant\Epic\Card;
 use GpsLab\WorkspaceAssistant\Epic\ChatSurface;
+use GpsLab\WorkspaceAssistant\Epic\EpicNotifier;
+use GpsLab\WorkspaceAssistant\Epic\RunLifecycle;
+use GpsLab\WorkspaceAssistant\ForgeOwners;
 use GpsLab\WorkspaceAssistant\GitManager;
 use GpsLab\WorkspaceAssistant\Inbox;
 use GpsLab\WorkspaceAssistant\JobRunner;
@@ -17,7 +21,9 @@ use GpsLab\WorkspaceAssistant\Locale;
 use GpsLab\WorkspaceAssistant\Memory\MemorySync;
 use GpsLab\WorkspaceAssistant\Queue\QueueTexts;
 use GpsLab\WorkspaceAssistant\RunnerFactory;
+use GpsLab\WorkspaceAssistant\RunResult;
 use GpsLab\WorkspaceAssistant\RunState;
+use GpsLab\WorkspaceAssistant\SecretBlocker;
 use GpsLab\WorkspaceAssistant\SubRepoSync;
 use GpsLab\WorkspaceAssistant\Tests\FakeTelegram;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -30,6 +36,7 @@ use PHPUnit\Framework\TestCase;
  */
 #[CoversClass(ChatSurface::class)]
 #[CoversClass(JobRunner::class)]
+#[CoversClass(RunLifecycle::class)]
 final class EpicStopWiringTest extends TestCase
 {
     private string $root;
@@ -62,6 +69,7 @@ final class EpicStopWiringTest extends TestCase
             inboxDir: $this->root.'/inbox',
             pollTimeout: 30,
             gitTimeout: 30,
+            forgeOwners: new ForgeOwners(['anime-db']),
         );
     }
 
@@ -125,5 +133,49 @@ final class EpicStopWiringTest extends TestCase
 
         self::assertSame(['demo'], $stopped, '/cancel must stop the paused epic\'s active coder jobs.');
         self::assertSame('paused', $this->db->epicGet('demo')['status'] ?? null);
+    }
+
+    /** @param \Closure(string, string): void $block */
+    private function runLifecycle(\Closure $block): RunLifecycle
+    {
+        $delivery = new Delivery($this->tg, $this->config, $this->locale);
+        $secretBlocker = new SecretBlocker($this->db, $delivery, $this->locale);
+        $subRepoSync = new SubRepoSync($this->config, $this->locale);
+        $runResult = new RunResult($this->config, $this->db, new GitManager($this->root), $subRepoSync, $delivery, $this->locale, new RunState(), $secretBlocker);
+        $queueTexts = new QueueTexts($this->locale);
+        $dirtyTree = new DirtyTreeDecision($this->config, $this->db, $this->tg, new GitManager($this->root), $delivery, $this->locale, $queueTexts, $runResult, $secretBlocker);
+        $notifier = new EpicNotifier($this->db, $delivery, $this->card(), $this->locale);
+
+        return new RunLifecycle(
+            $this->config,
+            $this->db,
+            new GitManager($this->root),
+            $delivery,
+            $this->locale,
+            $this->card(),
+            $notifier,
+            $runResult,
+            $dirtyTree,
+            null,
+            $secretBlocker,
+            null,
+            block: $block,
+        );
+    }
+
+    public function testBlockingAnEpicThroughRunLifecycleStopsItsCoderJobs(): void
+    {
+        $blocked = [];
+        $block = function (string $slug, string $reason) use (&$blocked): void {
+            $blocked[] = [$slug, $reason];
+        };
+        $this->db->epicCreate('demo', 1, 0, [['task' => 'a#1', 'after' => []]], []);
+        $dir = $this->root.'/state/epics/demo';
+        mkdir($dir, 0777, true);
+        file_put_contents($dir.'/signal.json', '{"blocked":"stop reason"}');
+
+        $this->runLifecycle($block)->finishRemembering(1, 0, 'demo', null);
+
+        self::assertSame([['demo', 'stop reason']], $blocked, 'a RunLifecycle block routes through the guarded block transition.');
     }
 }
