@@ -118,7 +118,7 @@ final class CodexRunner implements AgentRunner
     /** The turn of the finished run, from its `--json` stdout ({@see AgentRunner::turnRecord()}). */
     private ?TurnRecord $turnRecord = null;
 
-    /** @var list<array{tool: string, command: string|null, status: string|null}> every tool call of the run */
+    /** @var list<array{category: string, tool: string, command: string|null, status: string|null}> every tool call of the run */
     private array $toolCalls = [];
 
     /**
@@ -290,11 +290,11 @@ final class CodexRunner implements AgentRunner
     }
 
     /**
-     * Every tool call the run made (shell, MCP, web, file change, sub-agent), in event order. The
+     * Every tool call the run made, in event order, as its event category plus display name. The
      * smoke entry point uses this as observable evidence of what the read-only sandbox actually
      * denied, never the model's self-report.
      *
-     * @return list<array{tool: string, command: string|null, status: string|null}>
+     * @return list<array{category: string, tool: string, command: string|null, status: string|null}>
      */
     public function observedToolCalls(): array
     {

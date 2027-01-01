@@ -36,7 +36,7 @@ final class CodexJsonlParser
     {
         $sessionId = null;
         $finalText = '';
-        /** @var list<array{tool: string, command: string|null, status: string|null}> $toolCalls */
+        /** @var list<array{category: string, tool: string, command: string|null, status: string|null}> $toolCalls */
         $toolCalls = [];
         $usage = null;
         $hasSubagent = false;
@@ -106,40 +106,45 @@ final class CodexJsonlParser
     /**
      * The neutral record of one `item.*` event, or null when the item is not a tool call.
      *
-     * A `command_execution` item is a shell call (the `command`); the other tool calls
-     * (`mcp_tool_call`, `file_change`, `web_search`, …) carry a tool name and no command. Codex
-     * addresses a sub-agent through the `spawn_agent` tool, which marks {@see CodexTurn::$hasSubagent}.
+     * The `category` is the event type (`command_execution`, `mcp_tool_call`, `collab_tool_call`,
+     * `file_change`, `web_search`, `spawn_agent`, …); the `tool` is the display name the event carries
+     * (a named MCP tool, `shell` for a command, the event type itself otherwise). The two are kept
+     * apart so a caller can classify the call by category without guessing from the display name.
+     * `collab_tool_call` is Codex's sub-agent spawn event, and marks {@see CodexTurn::$hasSubagent}.
      *
      * @param array<string, mixed> $item        the `item` object of an `item.*` event
-     * @param bool                 $hasSubagent set when a `spawn_agent` call is seen
+     * @param bool                 $hasSubagent set when a sub-agent spawn is seen
      *
-     * @return array{tool: string, command: string|null, status: string|null}|null
+     * @return array{category: string, tool: string, command: string|null, status: string|null}|null
      */
     private static function itemToolCall(array $item, bool &$hasSubagent): ?array
     {
         $type = $item['type'] ?? null;
         $tool = $item['tool'] ?? null;
 
-        if ($type === 'spawn_agent' || $tool === 'spawn_agent') {
+        if ($type === 'spawn_agent' || $tool === 'spawn_agent' || $type === 'collab_tool_call') {
             $hasSubagent = true;
         }
 
         if ($type === 'command_execution') {
             return [
+                'category' => 'command_execution',
                 'tool' => 'shell',
                 'command' => is_string($item['command'] ?? null) ? $item['command'] : null,
                 'status' => self::commandStatus($item),
             ];
         }
-        if ($type === 'mcp_tool_call') {
+        if ($type === 'mcp_tool_call' || $type === 'collab_tool_call') {
             return [
-                'tool' => is_string($tool) && $tool !== '' ? $tool : 'mcp_tool_call',
+                'category' => (string) $type,
+                'tool' => is_string($tool) && $tool !== '' ? $tool : (string) $type,
                 'command' => null,
                 'status' => null,
             ];
         }
         if (in_array($type, ['file_change', 'web_search', 'spawn_agent'], true)) {
             return [
+                'category' => (string) $type,
                 'tool' => (string) $type,
                 'command' => null,
                 'status' => null,

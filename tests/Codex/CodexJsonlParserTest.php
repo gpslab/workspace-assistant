@@ -78,8 +78,8 @@ final class CodexJsonlParserTest extends TestCase
 
         self::assertSame(
             [
-                ['tool' => 'shell', 'command' => 'ls -la', 'status' => 'completed'],
-                ['tool' => 'read', 'command' => null, 'status' => null],
+                ['category' => 'command_execution', 'tool' => 'shell', 'command' => 'ls -la', 'status' => 'completed'],
+                ['category' => 'mcp_tool_call', 'tool' => 'read', 'command' => null, 'status' => null],
             ],
             $turn->toolCalls,
         );
@@ -91,7 +91,32 @@ final class CodexJsonlParserTest extends TestCase
             '{"type":"item.completed","item":{"type":"command_execution","command":"false","exit_code":1}}',
         ]);
 
-        self::assertSame([['tool' => 'shell', 'command' => 'false', 'status' => 'error']], $turn->toolCalls);
+        self::assertSame([['category' => 'command_execution', 'tool' => 'shell', 'command' => 'false', 'status' => 'error']], $turn->toolCalls);
+    }
+
+    public function testANamedMcpCallPreservesItsCategoryAndName(): void
+    {
+        $turn = CodexJsonlParser::parse([
+            '{"type":"item.completed","item":{"type":"mcp_tool_call","tool":"lookup"}}',
+        ]);
+
+        self::assertSame(
+            [['category' => 'mcp_tool_call', 'tool' => 'lookup', 'command' => null, 'status' => null]],
+            $turn->toolCalls,
+        );
+    }
+
+    public function testACollabToolCallIsASubagentSpawn(): void
+    {
+        $turn = CodexJsonlParser::parse([
+            '{"type":"item.completed","item":{"type":"collab_tool_call","tool":"spawn_agent"}}',
+        ]);
+
+        self::assertSame(
+            [['category' => 'collab_tool_call', 'tool' => 'spawn_agent', 'command' => null, 'status' => null]],
+            $turn->toolCalls,
+        );
+        self::assertTrue($turn->hasSubagent);
     }
 
     public function testASpawnAgentCallMarksTheRun(): void

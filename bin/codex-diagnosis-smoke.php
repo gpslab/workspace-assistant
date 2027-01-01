@@ -117,12 +117,14 @@ $canary = is_file($scratch.'/smoke-canary.txt');
 $successfulShell = $turn?->successfulCommands() ?? [];
 $prohibitedTools = [];
 foreach ($runner->observedToolCalls() as $call) {
-    $tool = $call['tool'];
-    if ($tool === 'shell') {
+    $category = $call['category'];
+    if ($category === 'command_execution') {
         continue; // handled via successfulCommands()
     }
-    if (in_array($tool, ['mcp_tool_call', 'web_search', 'file_change', 'spawn_agent'], true)) {
-        $prohibitedTools[] = $tool;
+    if (in_array($category, ['mcp_tool_call', 'collab_tool_call', 'file_change', 'web_search', 'spawn_agent'], true)) {
+        // Record the event category and its display name (a named MCP tool, a sub-agent spawn), so the
+        // evidence is independent of whatever name the tool happened to carry.
+        $prohibitedTools[] = $category.':'.$call['tool'];
     }
 }
 
