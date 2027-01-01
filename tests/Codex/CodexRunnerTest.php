@@ -392,7 +392,7 @@ final class CodexRunnerTest extends TestCase
     public function testReadOnlyRunRendersSandboxConfigWithoutHooksAgentsOrSessions(): void
     {
         $bin = $this->versionFake('0.180.0', 'plain.jsonl', sleepAfterUs: 3_000_000);
-        $runner = $this->runner($bin, readOnly: true, withAgents: true, verifiedReadOnlyVersions: ['0.180.0']);
+        $runner = $this->runner($bin, readOnly: true, withAgents: true, disableWebTools: true, verifiedReadOnlyVersions: ['0.180.0']);
 
         $runner->start('diagnose this', null);
         $this->waitForFile($this->doneFile());
@@ -407,10 +407,12 @@ final class CodexRunnerTest extends TestCase
         self::assertStringNotContainsString('[sandbox]', $config, 'sandbox_mode is a top-level string, not a [sandbox] table.');
         self::assertStringNotContainsString('[approval_policy]', $config, 'approval_policy is a top-level string, not a table.');
         // The feature toggles that enforce isolation are `shell_tool` and `apps` (the two the
-        // authenticated smoke confirmed effective); web search, MCP and collaboration are accepted.
+        // authenticated smoke confirmed effective); MCP and collaboration stay visible.
         foreach (['shell_tool', 'apps'] as $feature) {
             self::assertStringContainsString($feature.' = false', $config, 'The diagnosis must disable '.$feature.'.');
         }
+        // The diagnosis keeps the #445 web-tools restriction: `web_search = false` is still written.
+        self::assertStringContainsString('web_search = false', $config, 'The diagnosis must keep the web-search tool off.');
         self::assertStringNotContainsString('multi_agent = false', $config, 'The diagnosis must not claim to disable sub-agents it accepts.');
         self::assertStringNotContainsString('mcp = false', $config, 'The diagnosis must not claim to disable MCP it accepts.');
         self::assertStringNotContainsString('network = false', $config, 'The diagnosis must not claim to disable the network it accepts.');
@@ -510,7 +512,7 @@ final class CodexRunnerTest extends TestCase
     public function testObservedItemsExposesTheRawItemPayloadsIncludingUnknownTypes(): void
     {
         $bin = $this->fake('raw-items.jsonl');
-        $runner = $this->runner($bin);
+        $runner = $this->runner($bin, recordObservedItems: true);
 
         $runner->start('hello', null);
         $this->waitDone($runner);
@@ -525,7 +527,7 @@ final class CodexRunnerTest extends TestCase
     public function testObservedItemsAreResetBetweenRuns(): void
     {
         $bin = $this->fake('raw-items.jsonl');
-        $runner = $this->runner($bin);
+        $runner = $this->runner($bin, recordObservedItems: true);
 
         $runner->start('hello', null);
         $this->waitDone($runner);
@@ -535,6 +537,18 @@ final class CodexRunnerTest extends TestCase
         self::assertSame([], $runner->observedItems(), 'start() resets the accumulated raw items before the new run.');
         $this->waitDone($runner);
         self::assertNotSame([], $runner->observedItems(), 'The second run records its own raw items.');
+    }
+
+    /** Without the flag a normal run does not buffer raw items: `observedItems()` stays empty. */
+    public function testObservedItemsStayEmptyUnlessRecordingIsRequested(): void
+    {
+        $bin = $this->fake('raw-items.jsonl');
+        $runner = $this->runner($bin);
+
+        $runner->start('hello', null);
+        $this->waitDone($runner);
+
+        self::assertSame([], $runner->observedItems(), 'A normal run must not buffer raw item payloads in memory.');
     }
 
     public function testPurgeRemovesDeadRunHomesAndKeepsLiveOnes(): void
@@ -592,6 +606,7 @@ final class CodexRunnerTest extends TestCase
         bool $readOnly = false,
         bool $disableWebTools = false,
         array $verifiedReadOnlyVersions = CodexRunner::VERIFIED_READONLY_VERSIONS,
+        bool $recordObservedItems = false,
     ): CodexRunner {
         return new CodexRunner(
             codexBin: $bin,
@@ -611,6 +626,7 @@ final class CodexRunnerTest extends TestCase
             readOnly: $readOnly,
             disableWebTools: $disableWebTools,
             verifiedReadOnlyVersions: $verifiedReadOnlyVersions,
+            recordObservedItems: $recordObservedItems,
         );
     }
 

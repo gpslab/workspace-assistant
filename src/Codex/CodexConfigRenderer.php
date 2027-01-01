@@ -164,9 +164,9 @@ final class CodexConfigRenderer
         // the only place it is set; `--sandbox read-only` is passed on the argv as well.
         //
         // `--sandbox read-only` blocks writes; `[features] shell_tool = false` and `apps = false`
-        // block shell and apps (both confirmed by the authenticated smoke). Web search, MCP and
-        // collaboration are accepted — Codex 0.180.0 has no supported config that removes them, so the
-        // profile keeps them visible instead of claiming an isolation it cannot provide.
+        // block shell and apps (both confirmed by the authenticated smoke). Web search is disabled
+        // separately by `disableWebTools` (below); MCP and collaboration cannot be removed on 0.180.0,
+        // so the profile keeps them visible instead of claiming an isolation it cannot provide.
         if ($this->readOnly) {
             $toml .= "\n"
                 .'sandbox_mode = "read-only"'."\n"

@@ -1583,6 +1583,9 @@ final class WorkerTest extends TestCase
         );
         self::assertInstanceOf(CodexRunner::class, $codex);
         self::assertTrue((new \ReflectionProperty(CodexRunner::class, 'readOnly'))->getValue($codex));
+        // The diagnosis keeps the #445 web-tools restriction: web search stays off even on the
+        // read-only diagnosis pass (whose prompt carries untrusted failure text).
+        self::assertTrue((new \ReflectionProperty(CodexRunner::class, 'disableWebTools'))->getValue($codex));
     }
 
     public function testSecretGuardBlocksTheLocalCommit(): void

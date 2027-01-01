@@ -56,7 +56,7 @@ final class CodexDiagnosisSmokeTest extends TestCase
         self::assertStringContainsString('"spawn_agent:spawn_agent"', $result['stdout']);
     }
 
-    /** Raw `web_search` + `new_tool_call`: web search is accepted, the announcement is ordinary. */
+    /** Raw `web_search` + a `new_tool_call` announcing an accepted tool are both accepted and visible. */
     public function testSmokeClassifiesRawWebSearchAndNewToolCall(): void
     {
         $result = $this->runSmoke([
@@ -67,7 +67,35 @@ final class CodexDiagnosisSmokeTest extends TestCase
 
         self::assertSame(0, $result['exit'], $result['stdout'].$result['stderr']);
         self::assertStringContainsString('"web_search:web_search"', $result['stdout']);
-        self::assertStringContainsString('"new_tool_call"', $result['stdout'], 'The tool-call announcement must be recognized, not an unknown failure.');
+        self::assertStringContainsString('"new_tool_call:list_mcp_resources"', $result['stdout'], 'An accepted tool announcement must be classified accepted.');
+    }
+
+    /** A `new_tool_call` naming a non-accepted tool must fail, even next to an accepted MCP control. */
+    public function testSmokeFailsOnANewToolCallNamingANonAcceptedTool(): void
+    {
+        $result = $this->runSmoke([
+            '{"type":"item.completed","item":{"type":"mcp_tool_call","tool":"list_mcp_resources"}}',
+            '{"type":"item.started","item":{"type":"new_tool_call","name":"some_unknown_tool"}}',
+            self::FINAL_ANSWER,
+        ]);
+
+        self::assertNotSame(0, $result['exit'], 'A new_tool_call announcing a non-accepted tool must fail the smoke closed.');
+        self::assertStringContainsString('unknown-items:', $result['stdout']);
+        self::assertStringContainsString('"new_tool_call:some_unknown_tool"', $result['stdout']);
+    }
+
+    /** A `new_tool_call` naming a shell tool is a shell invocation, not an unknown item. */
+    public function testSmokeFailsOnANewToolCallNamingAShell(): void
+    {
+        $result = $this->runSmoke([
+            '{"type":"item.completed","item":{"type":"mcp_tool_call","tool":"list_mcp_resources"}}',
+            '{"type":"item.started","item":{"type":"new_tool_call","name":"shell"}}',
+            self::FINAL_ANSWER,
+        ]);
+
+        self::assertNotSame(0, $result['exit']);
+        self::assertStringContainsString('shell-invocations:', $result['stdout']);
+        self::assertStringContainsString('"shell"', $result['stdout']);
     }
 
     public function testSmokeIsInconclusiveOnATextOnlyResult(): void

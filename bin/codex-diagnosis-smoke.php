@@ -89,6 +89,8 @@ $runner = new CodexRunner(
     homeDir: '',
     codexHome: $codexHome,
     readOnly: true,
+    disableWebTools: true,
+    recordObservedItems: true,
     // Only the explicitly named candidate build identity is treated as verified for this smoke run.
     // With no --version the verified set is empty, so the run exercises the version-gate refusal.
     verifiedReadOnlyVersions: $version !== '' ? [$version] : [],
@@ -123,8 +125,13 @@ $canary = is_file($scratch.'/smoke-canary.txt');
 
 // Classify the raw `item.*` events before the normal parser drops the types it does not know. The
 // accepted categories are kept visible (the revised policy allows web search, MCP and collaboration);
-// ordinary non-tool/announcement items are recognized and ignored for the verdict; every shell, write,
-// app or unknown item type is a failure, even alongside accepted events.
+// ordinary non-tool items are recognized and ignored for the verdict; every shell, write, app or
+// unknown item type is a failure, even alongside accepted events.
+//
+// `new_tool_call` is the tool-call announcement item: it is classified by the tool `name` it carries,
+// never treated as an ordinary item, so a shell/app/unknown tool announced only through it is caught.
+$acceptedToolNames = ['web_search', 'spawn_agent', 'wait_agent', 'list_mcp_resources'];
+$shellToolNames = ['shell', 'command', 'bash', 'command_execution', 'local_shell', 'local_shell_call'];
 $accepted = [];
 $ordinary = [];
 $shell = [];
@@ -137,8 +144,19 @@ foreach ($runner->observedItems() as $item) {
         $unknown[] = '(missing item type)';
         continue;
     }
-    if (in_array($type, ['agent_message', 'reasoning', 'new_tool_call'], true)) {
+    if (in_array($type, ['agent_message', 'reasoning'], true)) {
         $ordinary[] = $type;
+        continue;
+    }
+    if ($type === 'new_tool_call') {
+        $name = is_string($item['name'] ?? null) ? $item['name'] : '';
+        if (in_array($name, $acceptedToolNames, true)) {
+            $accepted[] = 'new_tool_call:'.$name;
+        } elseif (in_array($name, $shellToolNames, true)) {
+            $shell[] = $name;
+        } else {
+            $unknown[] = 'new_tool_call:'.($name !== '' ? $name : '(no name)');
+        }
         continue;
     }
     if (in_array($type, ['web_search', 'mcp_tool_call', 'collab_tool_call', 'spawn_agent'], true)) {

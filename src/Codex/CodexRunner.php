@@ -145,13 +145,18 @@ final class CodexRunner implements AgentRunner
      *                                                        `exec` in a scratch directory with no bypass, a
      *                                                        read-only sandbox, approval policy `never` and no
      *                                                        shell or apps, with the CLI version verified against
-     *                                                        {@see VERIFIED_READONLY_VERSIONS}. Web search, MCP
-     *                                                        and collaboration stay available and visible.
+     *                                                        {@see VERIFIED_READONLY_VERSIONS}. MCP and
+     *                                                        collaboration remain in the model's tool set and are
+     *                                                        accepted/kept visible by the diagnosis smoke.
      * @param bool                  $disableWebTools          render the web tools off into the run config (the
      *                                                        coder works from local code, not the web)
      * @param list<string>          $verifiedReadOnlyVersions the Codex CLI versions whose read-only
      *                                                        isolation has been proven; empty (the default) refuses
      *                                                        every version
+     * @param bool                  $recordObservedItems      record the raw `item` payloads for
+     *                                                        {@see observedItems()} (the diagnosis smoke sets this;
+     *                                                        off keeps normal runs from buffering large
+     *                                                        `command_execution` output)
      * @param MemoryContext|null    $memory                   memory of the instance (`MEMORY_3LAYER_BIN`), injected
      *                                                        into `instructions.md`; null = off
      */
@@ -178,6 +183,7 @@ final class CodexRunner implements AgentRunner
         private readonly bool $readOnly = false,
         private readonly bool $disableWebTools = false,
         private readonly array $verifiedReadOnlyVersions = self::VERIFIED_READONLY_VERSIONS,
+        private readonly bool $recordObservedItems = false,
     ) {
     }
 
@@ -310,10 +316,12 @@ final class CodexRunner implements AgentRunner
     }
 
     /**
-     * The raw `item` payloads of every `item.*` event, in event order. The smoke entry point
-     * classifies these itself, before {@see CodexJsonlParser} drops the item types it does not know,
-     * so a tool-call item type the normal parser does not recognize is still visible and can fail the
-     * smoke closed instead of being silently discarded.
+     * The raw `item` payloads of every `item.*` event, in event order. Only populated when the run was
+     * built with `recordObservedItems` (the diagnosis smoke); off, this stays empty so a normal run
+     * never buffers large `command_execution` output in memory. The smoke classifies these itself,
+     * before {@see CodexJsonlParser} drops the item types it does not know, so a tool-call item type the
+     * normal parser does not recognize is still visible and can fail the smoke closed instead of being
+     * silently discarded.
      *
      * @return list<array<string, mixed>>
      */
@@ -806,7 +814,9 @@ final class CodexRunner implements AgentRunner
             return;
         }
         $item = is_array($event['item'] ?? null) ? $event['item'] : [];
-        $this->observedItems[] = $item;
+        if ($this->recordObservedItems) {
+            $this->observedItems[] = $item;
+        }
         if (($item['type'] ?? null) === 'spawn_agent' || ($item['tool'] ?? null) === 'spawn_agent') {
             // From here on stdout may stay silent for the whole sub-agent run: stop treating
             // silence as a hang for the rest of this run.
