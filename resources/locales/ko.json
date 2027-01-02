@@ -3,6 +3,7 @@
     "_flag": "🇰🇷",
     "_native": "한국어",
     "access.denied": "접근이 거부되었습니다.",
+    "coder.review_no_commit": "커밋이 생성되지 않았습니다. 리뷰 요청 사항을 확인하고 필요하면 PR 설명을 수정한 후 동일한 SHA에 대해 다시 리뷰를 요청하세요.",
     "epic.already_done": "에픽 {slug}은(는) 이미 완료되었습니다.",
     "epic.already_paused": "에픽 {slug}은(는) 이미 일시정지 상태입니다.",
     "epic.blocked": "⛔ 에픽이 멈췄습니다. 대기 중: {reason}",

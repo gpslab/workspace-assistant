@@ -3,6 +3,7 @@
     "_flag": "🇯🇵",
     "_native": "日本語",
     "access.denied": "アクセスが拒否されました。",
+    "coder.review_no_commit": "コミットは作成されませんでした。レビューの指摘を確認し、必要に応じて PR の説明を更新して、同じ SHA の再レビューを依頼してください。",
     "epic.already_done": "エピック {slug} はすでに完了しています。",
     "epic.already_paused": "エピック {slug} はすでに一時停止中です。",
     "epic.blocked": "⛔ エピックは停止しています。待機中：{reason}",

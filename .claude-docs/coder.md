@@ -151,6 +151,10 @@ repository; retry and dispute records are separate rows and never implicitly cha
 `retry_after` column records the moment a limit-parked job may next be assigned; `assign()` skips it
 until then. Durable Telegram notification requests live in the separate `coder_notifications` table
 (never a `coder_job_events` kind, whose CHECK stays `('retry','dispute')`).
+Failure notifications are unique per job and kind. A standalone finding fix that returns without a
+commit on its requested head queues a localized reminder in the same transaction that consumes
+`local_commit`. Its key is repository, PR, head and sorted distinct finding IDs from that run,
+not retained review diagnostics. Retries reuse the record until Telegram delivery succeeds.
 
 ## Lifecycle and leases
 

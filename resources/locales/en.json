@@ -3,6 +3,7 @@
     "_flag": "🇬🇧",
     "_native": "English",
     "access.denied": "Access denied.",
+    "coder.review_no_commit": "No commit was made. Check review requests, update the PR description if needed, and request another review of the same SHA.",
     "epic.already_done": "Epic {slug} is already finished.",
     "epic.already_paused": "Epic {slug} is already paused.",
     "epic.blocked": "⛔ the epic is stopped, waiting: {reason}",

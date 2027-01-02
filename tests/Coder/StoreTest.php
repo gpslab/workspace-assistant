@@ -4,8 +4,12 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Tests\Coder;
 
+use GpsLab\WorkspaceAssistant\Coder\NotificationDispatcher;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Database;
+use GpsLab\WorkspaceAssistant\Exception\TelegramApiException;
+use GpsLab\WorkspaceAssistant\Locale;
+use GpsLab\WorkspaceAssistant\Tests\FakeTelegram;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
 
@@ -39,8 +43,8 @@ final class StoreTest extends TestCase
         self::assertFileExists($this->dir.'/state.sqlite');
         self::assertFileExists($this->dir.'/coder.sqlite');
         self::assertSame($this->dir.'/coder.sqlite', $other->path());
-        self::assertSame(16, $other->schemaVersion());
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], $other->migrationVersions());
+        self::assertSame(17, $other->schemaVersion());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17], $other->migrationVersions());
         self::assertSame(
             ['journal_mode' => 'wal', 'busy_timeout' => 4321, 'foreign_keys' => 1],
             $other->connectionSettings()
@@ -100,7 +104,7 @@ final class StoreTest extends TestCase
     {
         $this->store->enqueue('example/repo', 'coder/one');
         $this->store->reconnect();
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], $this->store->migrationVersions());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17], $this->store->migrationVersions());
         self::assertCount(1, $this->store->jobs());
         self::assertSame(Store::SOURCE_STANDALONE, $this->store->jobs()[0]['source']);
 
@@ -133,7 +137,7 @@ final class StoreTest extends TestCase
         $pdo = null;
 
         $upgraded = new Store($this->dir);
-        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], $upgraded->migrationVersions());
+        self::assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17], $upgraded->migrationVersions());
         $index = $upgraded->connectionSettings();
         self::assertSame('wal', $index['journal_mode']);
         $pdo = new \PDO('sqlite:'.$this->dir.'/coder.sqlite');
@@ -167,7 +171,7 @@ final class StoreTest extends TestCase
         $pdo = null;
 
         $upgraded = new Store($this->dir);
-        self::assertSame(16, $upgraded->schemaVersion());
+        self::assertSame(17, $upgraded->schemaVersion());
         $backfilled = $upgraded->controllerLease(1, 1);
         self::assertNotNull($backfilled, 'Migration 9 must backfill the controller lease for an owned row.');
         self::assertSame(1, $backfilled['worker_id']);
@@ -198,7 +202,7 @@ final class StoreTest extends TestCase
 
         $migrated = new Store($this->dir);
 
-        self::assertSame(16, $migrated->schemaVersion());
+        self::assertSame(17, $migrated->schemaVersion());
         self::assertCount(1, $migrated->jobs());
         self::assertSame(Store::SOURCE_STANDALONE, $migrated->jobs()[0]['source']);
         $migrated->disconnect();
@@ -220,7 +224,7 @@ final class StoreTest extends TestCase
 
         try {
             $results = $this->concurrently([$open, $open]);
-            self::assertSame([16, 16], array_column($results, 'version'));
+            self::assertSame([17, 17], array_column($results, 'version'));
             self::assertSame(['wal', 'wal'], array_column(array_column($results, 'settings'), 'journal_mode'));
             self::assertSame([2345, 2345], array_column(array_column($results, 'settings'), 'busy_timeout'));
 
@@ -478,6 +482,127 @@ final class StoreTest extends TestCase
         self::assertSame(1000, $this->store->controllerLease($id, 1)['expires_at'] ?? null);
         self::assertSame([], $this->store->reconcileExpiredLeases(750), 'Worker recovery never reclaims the controller lease.');
         self::assertSame(Store::AWAITING_ACTION, $this->job($id)['state']);
+    }
+
+    public function testReviewReminderMigrationKeepsPendingAndDeliveredFailures(): void
+    {
+        $id = $this->store->enqueue('example/repo', 'coder/test');
+        $sent = $this->store->recordNotification($id, 'quota', 'sent', 100);
+        $this->store->markNotificationSent($sent, 101);
+        $this->store->recordNotification($id, 'code', 'pending', 102);
+        $pending = $this->store->unsentNotifications();
+        $this->store->disconnect();
+        $pdo = new \PDO('sqlite:'.$this->store->path());
+        $pdo->exec('DELETE FROM coder_schema_migrations WHERE version = 17');
+        $this->store = new Store($this->dir);
+        self::assertSame($sent, $this->store->recordNotification($id, 'quota', 'duplicate'));
+        self::assertSame($pending, $this->store->unsentNotifications());
+    }
+
+    private function publishedJob(string $source = Store::SOURCE_STANDALONE): int
+    {
+        $this->store->registerWorker(1);
+        $id = $this->store->enqueue('example/repo', 'coder/test', 7, 42, currentHead: 'abc',
+            diagnostics: ['local_result' => ['kind' => 'publication_request']], source: $source);
+        $lease = $this->store->assign(1, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->transition($id, Store::AWAITING_ACTION, 1, $lease['lease_token'], 101));
+        self::assertTrue($this->store->transitionToWaitingCiReview($id, 1, $this->controllerTokenForFix($id), 102));
+
+        return $id;
+    }
+
+    private function controllerTokenForFix(int $id): string
+    {
+        $lease = $this->store->controllerLease($id, 1);
+        self::assertNotNull($lease);
+
+        return $lease['token'];
+    }
+
+    /** @param list<string> $ids */
+    private function finishFix(int $id, array $ids, string $kind = 'finding', bool $committed = false, string $head = 'abc'): string
+    {
+        $job = $this->job($id);
+        self::assertTrue($this->store->requestFixRun($id, 1, $this->controllerTokenForFix($id), $job['current_head'],
+            ['kind' => $kind, 'finding_ids' => $ids], $job['diagnostics'], now: 103));
+        $lease = $this->store->assignFixRun(1, 300, 104);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->updateContext($id, 1, $lease['lease_token'], currentHead: $head, diagnostics: [
+            'local_result' => ['kind' => 'publication_request', 'head' => $head],
+            'local_commit' => ['head' => $head, 'committed' => $committed],
+            'review' => ['finding_ids' => ['stale']],
+        ], now: 105));
+        self::assertTrue($this->store->transition($id, Store::AWAITING_ACTION, 1, $lease['lease_token'], 106));
+
+        return $this->controllerTokenForFix($id);
+    }
+
+    public function testReviewReminderSurvivesRestartAndRetriesDeliveryPerFindingSet(): void
+    {
+        $id = $this->publishedJob();
+        $token = $this->finishFix($id, ['b', 'a', 'b']);
+        self::assertFalse($this->store->transitionNoCommitFixRunToWaitingCiReview($id, 1, 'wrong', 107));
+        self::assertSame([], $this->store->unsentNotifications());
+        self::assertTrue($this->store->transitionNoCommitFixRunToWaitingCiReview($id, 1, $token, 107, new Locale('de')));
+        $pending = $this->store->unsentNotifications();
+        self::assertCount(1, $pending);
+        self::assertStringContainsString('example/repo#42 (abc): Es wurde kein Commit erstellt.', $pending[0]['text']);
+        $telegram = new FakeTelegram();
+        $telegram->sendFailures[] = new TelegramApiException('sendMessage', 'boom');
+        try {
+            (new NotificationDispatcher($this->store, $telegram, 100))->dispatch($pending[0]);
+            self::fail('Expected a delivery failure');
+        } catch (TelegramApiException) {
+            self::assertSame($pending, $this->store->unsentNotifications());
+        }
+        $this->store->disconnect();
+        $this->store = new Store($this->dir);
+        (new NotificationDispatcher($this->store, $telegram, 100))->dispatch($this->store->unsentNotifications()[0]);
+        foreach ([['a', 'b'], ['a', 'c']] as $ids) {
+            $token = $this->finishFix($id, $ids);
+            self::assertTrue($this->store->transitionNoCommitFixRunToWaitingCiReview($id, 1, $token, 107));
+        }
+        self::assertCount(1, $this->store->unsentNotifications());
+        self::assertStringContainsString('No commit was made.', $this->store->unsentNotifications()[0]['text']);
+    }
+
+    public function testReviewReminderExcludesEmptyCiCommittedAndMismatchedHeads(): void
+    {
+        $id = $this->publishedJob();
+        $token = $this->finishFix($id, []);
+        self::assertTrue($this->store->transitionNoCommitFixRunToWaitingCiReview($id, 1, $token, 107));
+        $token = $this->finishFix($id, ['a'], committed: true, head: 'def');
+        self::assertTrue($this->store->transitionToWaitingCiReview($id, 1, $token, 107));
+        $token = $this->finishFix($id, [], 'ci', head: 'def');
+        self::assertTrue($this->store->transitionNoCommitFixRunToWaitingCiReview($id, 1, $token, 107));
+        $token = $this->finishFix($id, ['a'], head: 'ghi');
+        self::assertTrue($this->store->transitionNoCommitFixRunToWaitingCiReview($id, 1, $token, 107));
+        self::assertSame([], $this->store->unsentNotifications());
+    }
+
+    public function testEpicDoesNotQueueReviewReminder(): void
+    {
+        $id = $this->publishedJob(Store::SOURCE_EPIC);
+        $token = $this->finishFix($id, ['a']);
+        self::assertTrue($this->store->transitionNoCommitFixRunToWaitingCiReview($id, 1, $token, 107));
+        self::assertSame([], $this->store->unsentNotifications());
+    }
+
+    public function testReminderInsertFailureRollsBackMarkerConsumption(): void
+    {
+        $id = $this->publishedJob();
+        $token = $this->finishFix($id, ['a']);
+        $pdo = new \PDO('sqlite:'.$this->store->path());
+        $pdo->exec("CREATE TRIGGER reject_notice BEFORE INSERT ON coder_notifications BEGIN SELECT RAISE(ABORT, 'rejected'); END");
+        try {
+            $this->store->transitionNoCommitFixRunToWaitingCiReview($id, 1, $token, 107);
+            self::fail('Expected a rollback');
+        } catch (\PDOException) {
+            self::assertSame(Store::AWAITING_ACTION, $this->job($id)['state']);
+            self::assertArrayHasKey('local_commit', $this->job($id)['diagnostics']);
+            self::assertSame([], $this->store->unsentNotifications());
+        }
     }
 
     public function testRequestedFixRunIsReleasableByItsOwningWorkerAndNotReconciled(): void

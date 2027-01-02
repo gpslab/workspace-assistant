@@ -3,6 +3,7 @@
     "_flag": "🇺🇿",
     "_native": "Oʻzbekcha",
     "access.denied": "Kirish taqiqlangan.",
+    "coder.review_no_commit": "Kommit yaratilmadi. Taqrizchining so‘rovlarini tekshiring, kerak bo‘lsa PR tavsifini yangilang va o‘sha SHA uchun qayta ko‘rib chiqishni so‘rang.",
     "epic.already_done": "{slug} epigi allaqachon yakunlangan.",
     "epic.already_paused": "{slug} epigi allaqachon pauzada.",
     "epic.blocked": "⛔ epik to'xtatilgan, kutilmoqda: {reason}",

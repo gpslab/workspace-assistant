@@ -3,6 +3,7 @@
     "_flag": "🇨🇳",
     "_native": "中文",
     "access.denied": "拒绝访问。",
+    "coder.review_no_commit": "未创建提交。请检查评审要求，必要时更新 PR 描述，然后请求再次评审同一 SHA。",
     "epic.already_done": "史诗 {slug} 已完成。",
     "epic.already_paused": "史诗 {slug} 已处于暂停状态。",
     "epic.blocked": "⛔ 史诗已停止，等待：{reason}",

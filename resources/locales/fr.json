@@ -3,6 +3,7 @@
     "_flag": "🇫🇷",
     "_native": "Français",
     "access.denied": "Accès refusé.",
+    "coder.review_no_commit": "Aucun commit n’a été créé. Vérifiez les demandes de modification, mettez à jour la description de la PR si nécessaire et demandez une nouvelle revue du même SHA.",
     "epic.already_done": "L'epic {slug} est déjà terminé.",
     "epic.already_paused": "L'epic {slug} est déjà en pause.",
     "epic.blocked": "⛔ l'epic est à l'arrêt, en attente : {reason}",
