@@ -1002,3 +1002,13 @@ CPU/Memory drop-ins) without adding another provider, cache or startup-validatio
 three actors stay separate: the coder engine/worker (no write credential), the manual review engine
 (per-run reviewer credential only) and the controller (routes each action to the named reviewer or
 coder identity).
+
+### Initial epic checkout
+
+Before deploying pin-aware workers, pause dispatch and drain all queued and in-flight
+initial epic jobs without a pin. Never backfill from local HEAD. The Bot and worker must
+agree on CODER_BASE_BRANCH, which must match the repository default branch. Each poll
+reads branch heads after dependency states. The initial job stores initial_base_head;
+once prepared, base_head is authoritative for recovery and fixes. Provision checkout
+refreshes within 180 seconds (or CODER_RUN_TIMEOUT if shorter). Workers only probe
+local objects and park for 60 seconds without running an engine if the commit does not arrive.

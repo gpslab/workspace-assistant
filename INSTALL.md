@@ -604,6 +604,19 @@ duplicate ownership. Intake skips any issue whose latest job is `source=epic` �
 ended — so the orchestrator's own labels never admit (or retry) the issue as standalone work. The map
 does not disable or drain an external Openronin service.
 
+**Pinned epic bases — deployment order.** Pause new epic dispatch and drain queued and
+in-flight initial epic jobs without a pin before upgrading. Set the same
+`CODER_BASE_BRANCH` (default `master`) on the Bot and workers, restart them together,
+then resume dispatch. Each coder-routed repository's default branch must match this
+global setting; a mismatch blocks the task and epic. Never backfill from local HEAD.
+
+Provision a credentialed refresh timer outside the worker for the managed repository
+and each `CODER_CHECKOUTS_DIR/owner/repo` checkout. Fetch the configured branch into
+the shared object store without resetting worktrees. Refresh within 180 seconds
+(or `CODER_RUN_TIMEOUT` if shorter). If the pinned commit is missing, the credential-free
+worker waits up to that limit, then releases the lease and retries after 60 seconds
+with the same pin. Check the refresh timer if checkout timeouts recur.
+
 **Migration.** The four `openronin:*` machine labels were renamed to `coder:*` (`do-it`,
 `in-progress`, `awaiting-answer`, `awaiting-action`). When deploying this change, rename those labels
 on GitHub and re-attach them to every open issue and pull request — including active coder jobs still

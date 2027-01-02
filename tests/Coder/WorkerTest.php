@@ -1743,7 +1743,7 @@ final class WorkerTest extends TestCase
 
     public function testLiveEpicTerminalDoneIsCompletedByWorkerInterruption(): void
     {
-        $id = $this->store->enqueue('example/repo', 'fixture', 9, source: Store::SOURCE_EPIC, diagnostics: ['prompt' => 'Implement the fixture']);
+        $id = $this->store->enqueue('example/repo', 'fixture', 9, source: Store::SOURCE_EPIC, diagnostics: ['prompt' => 'Implement the fixture', 'initial_base_head' => $this->baseHead]);
 
         $result = $this->worker(mode: 'epic_terminal')->runNext();
 
@@ -1761,7 +1761,7 @@ final class WorkerTest extends TestCase
 
     public function testLiveEpicTerminalCancelledIsCompletedByWorkerInterruption(): void
     {
-        $id = $this->store->enqueue('example/repo', 'fixture', 9, source: Store::SOURCE_EPIC, diagnostics: ['prompt' => 'Implement the fixture']);
+        $id = $this->store->enqueue('example/repo', 'fixture', 9, source: Store::SOURCE_EPIC, diagnostics: ['prompt' => 'Implement the fixture', 'initial_base_head' => $this->baseHead]);
 
         $result = $this->worker(mode: 'epic_terminal_cancel')->runNext();
 

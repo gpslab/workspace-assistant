@@ -208,6 +208,7 @@ final class Bot implements LoopControl
                 ? new CoderStore($this->coderStateDir)
                 : null,
             multiRepoReady: $config->coderMultiRepoReady,
+            coderBaseBranch: $config->coderBaseBranch,
         );
         $this->runLifecycle = new RunLifecycle($config, $db, $git, $this->delivery, $this->locale, $this->epicCard, $notifier, $this->runResult, $this->dirtyTree, $this->orchestrator, $this->secretBlocker, $github, block: $blockEpic);
         $this->compactFlow = new CompactFlow($config, $db, $tg, $git, $sessionFiles, $this->delivery, $this->locale, $this->dirtyTree, $this->runState, $this->jobRunner, $this->kimiGate);
