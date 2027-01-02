@@ -27,6 +27,7 @@ use GpsLab\WorkspaceAssistant\Coder\Routing;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Env;
 use GpsLab\WorkspaceAssistant\Exception\TelegramApiException;
+use GpsLab\WorkspaceAssistant\Locale;
 use GpsLab\WorkspaceAssistant\Tests\Coder\Publication\PublicationTestCase;
 use GpsLab\WorkspaceAssistant\Tests\FakeTelegram;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -36,7 +37,7 @@ use PHPUnit\Framework\Attributes\CoversClass;
 #[CoversClass(NotificationDispatcher::class)]
 final class ControllerDriverTest extends PublicationTestCase
 {
-    private function driver(?Routing $routing = null, int $maxJobs = 10, int $maxAttempts = 3, int $tickBudget = 100, ?NotificationDispatcher $notifications = null, ?StartupValidation $validation = null, ?\Closure $logger = null): ControllerDriver
+    private function driver(?Routing $routing = null, int $maxJobs = 10, int $maxAttempts = 3, int $tickBudget = 100, ?NotificationDispatcher $notifications = null, ?StartupValidation $validation = null, ?\Closure $logger = null, ?Locale $locale = null): ControllerDriver
     {
         $routing ??= new Routing(['acme/repo' => 'coder']);
         $publication = $this->controller();
@@ -55,6 +56,7 @@ final class ControllerDriverTest extends PublicationTestCase
             validation: $validation,
             clock: fn (): int => $this->now,
             logger: $logger,
+            locale: $locale,
         );
     }
 
@@ -561,6 +563,38 @@ final class ControllerDriverTest extends PublicationTestCase
         $job = $this->store->job($request->jobId);
         self::assertNotNull($job);
         self::assertSame(Store::DONE, $job['state'], 'The escalated job reaches done after the PR is merged.');
+    }
+
+    public function testPollDeliversLocalizedReviewReminder(): void
+    {
+        $request = $this->job();
+        $telegram = new FakeTelegram();
+        $driver = $this->driver(notifications: new NotificationDispatcher($this->store, $telegram, 100), locale: new Locale('de'));
+        $driver->poll();
+        $id = $request->jobId;
+        $worker = $request->workerId;
+        $controller = $this->store->controllerLease($id, $worker);
+        self::assertNotNull($controller);
+        $diagnostics = $this->store->job($id)['diagnostics'] ?? [];
+        self::assertTrue($this->store->requestFixRun($id, $worker, $controller['token'], $request->head,
+            ['kind' => 'finding', 'finding_ids' => ['a']], $diagnostics, now: $this->now));
+        $lease = $this->store->assignFixRun($worker, 300, $this->now);
+        self::assertNotNull($lease);
+        $diagnostics['local_result'] = $request->toArray();
+        $diagnostics['local_result']['lease_generation'] = $lease['lease_generation'];
+        $diagnostics['local_commit'] = ['head' => $request->head, 'committed' => false];
+        self::assertTrue($this->store->updateContext($id, $worker, $lease['lease_token'], diagnostics: $diagnostics, now: $this->now));
+        self::assertTrue($this->store->transition($id, Store::AWAITING_ACTION, $worker, $lease['lease_token'], $this->now));
+
+        $this->now += 10;
+        $driver->poll();
+        self::assertSame(Store::WAITING_CI_REVIEW, $this->store->job($id)['state'] ?? null);
+        $this->now += 10;
+        $driver->poll();
+        $messages = $telegram->textsTo(100, 0);
+        self::assertCount(1, $messages);
+        self::assertStringContainsString('Es wurde kein Commit erstellt.', $messages[0]);
+        self::assertSame([], $this->store->unsentNotifications());
     }
 
     public function testNoCommitFixRunMovesToWaitingCiReview(): void

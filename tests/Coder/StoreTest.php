@@ -487,16 +487,40 @@ final class StoreTest extends TestCase
     public function testReviewReminderMigrationKeepsPendingAndDeliveredFailures(): void
     {
         $id = $this->store->enqueue('example/repo', 'coder/test');
-        $sent = $this->store->recordNotification($id, 'quota', 'sent', 100);
-        $this->store->markNotificationSent($sent, 101);
-        $this->store->recordNotification($id, 'code', 'pending', 102);
-        $pending = $this->store->unsentNotifications();
         $this->store->disconnect();
         $pdo = new \PDO('sqlite:'.$this->store->path());
+        $pdo->exec(<<<'SQL'
+            DROP TABLE coder_notifications;
+            CREATE TABLE coder_notifications (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id     INTEGER NOT NULL REFERENCES coder_jobs(id) ON DELETE CASCADE,
+                kind       TEXT NOT NULL CHECK (kind IN ('quota', 'window', 'long_limit', 'rate', 'environmental', 'code')),
+                text       TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                sent_at    INTEGER
+            );
+            CREATE INDEX coder_notifications_unsent ON coder_notifications(sent_at, id);
+            CREATE UNIQUE INDEX coder_notifications_one_per_job_kind ON coder_notifications(job_id, kind);
+            SQL);
+        $pdo->prepare(<<<'SQL'
+            INSERT INTO coder_notifications (id, job_id, kind, text, created_at, sent_at)
+            VALUES (11, :job, 'quota', 'sent', 100, 101), (12, :job, 'code', 'pending', 102, NULL)
+            SQL)->execute(['job' => $id]);
         $pdo->exec('DELETE FROM coder_schema_migrations WHERE version = 17');
         $this->store = new Store($this->dir);
-        self::assertSame($sent, $this->store->recordNotification($id, 'quota', 'duplicate'));
-        self::assertSame($pending, $this->store->unsentNotifications());
+        self::assertSame(11, $this->store->recordNotification($id, 'quota', 'duplicate'));
+        self::assertSame(12, $this->store->recordNotification($id, 'code', 'duplicate'));
+        self::assertSame([[
+            'id' => 12, 'job_id' => $id, 'kind' => 'code', 'text' => 'pending', 'created_at' => 102, 'sent_at' => null,
+        ]], $this->store->unsentNotifications());
+        $statement = $pdo->query('SELECT sent_at FROM coder_notifications WHERE id = 11');
+        self::assertNotFalse($statement);
+        self::assertSame(101, $statement->fetchColumn());
+        $statement = $pdo->query("SELECT name, sql FROM sqlite_master WHERE tbl_name = 'coder_notifications'");
+        self::assertNotFalse($statement);
+        $schema = $statement->fetchAll(\PDO::FETCH_KEY_PAIR);
+        self::assertStringContainsString('WHERE review_key IS NULL', $schema['coder_notifications_one_per_job_kind']);
+        self::assertMatchesRegularExpression("/CHECK \(kind IN \([^)]*'review_no_commit'/", $schema['coder_notifications']);
     }
 
     private function publishedJob(string $source = Store::SOURCE_STANDALONE): int
@@ -572,13 +596,46 @@ final class StoreTest extends TestCase
         $id = $this->publishedJob();
         $token = $this->finishFix($id, []);
         self::assertTrue($this->store->transitionNoCommitFixRunToWaitingCiReview($id, 1, $token, 107));
+        self::assertSame([], $this->store->unsentNotifications());
+
+        // Keep valid evidence and a matching head to isolate the insert's committed guard.
+        $token = $this->finishFix($id, ['a']);
+        $pdo = new \PDO('sqlite:'.$this->store->path());
+        $pdo->prepare("UPDATE coder_jobs SET diagnostics = json_set(diagnostics, '$.local_commit.committed', json('true')) WHERE id = ?")
+            ->execute([$id]);
+        self::assertTrue($this->store->transitionNoCommitFixRunToWaitingCiReview($id, 1, $token, 107));
+        self::assertSame([], $this->store->unsentNotifications());
+
         $token = $this->finishFix($id, ['a'], committed: true, head: 'def');
         self::assertTrue($this->store->transitionToWaitingCiReview($id, 1, $token, 107));
-        $token = $this->finishFix($id, [], 'ci', head: 'def');
+        self::assertSame([], $this->store->unsentNotifications());
+
+        $token = $this->finishFix($id, ['a'], 'ci', head: 'def');
         self::assertTrue($this->store->transitionNoCommitFixRunToWaitingCiReview($id, 1, $token, 107));
+        self::assertSame([], $this->store->unsentNotifications());
+
         $token = $this->finishFix($id, ['a'], head: 'ghi');
         self::assertTrue($this->store->transitionNoCommitFixRunToWaitingCiReview($id, 1, $token, 107));
         self::assertSame([], $this->store->unsentNotifications());
+    }
+
+    public function testResumeDropsPendingRemindersButRetainsDeliveredKeys(): void
+    {
+        $id = $this->publishedJob();
+        foreach (['a', 'b'] as $finding) {
+            $token = $this->finishFix($id, [$finding]);
+            self::assertTrue($this->store->transitionNoCommitFixRunToWaitingCiReview($id, 1, $token, 107));
+        }
+        $pending = $this->store->unsentNotifications();
+        self::assertCount(2, $pending);
+        self::assertTrue($this->store->markNotificationSent($pending[0]['id'], 108));
+        $pdo = new \PDO('sqlite:'.$this->store->path());
+        $pdo->prepare("UPDATE coder_jobs SET state = 'failed' WHERE id = ?")->execute([$id]);
+        self::assertTrue($this->store->resumeJob($id, 109));
+        self::assertSame([], $this->store->unsentNotifications());
+        $statement = $pdo->query('SELECT id FROM coder_notifications WHERE review_key IS NOT NULL');
+        self::assertNotFalse($statement);
+        self::assertSame([$pending[0]['id']], $statement->fetchAll(\PDO::FETCH_COLUMN));
     }
 
     public function testEpicDoesNotQueueReviewReminder(): void

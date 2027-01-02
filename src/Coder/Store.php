@@ -1481,7 +1481,8 @@ final class Store
      *
      * The override clears every marker that would let a background pass act on the revived job: the
      * worker lease and its timestamps, the worker's `active_job_id` when it still points at the job,
-     * and the cleanup markers. It preserves review keys but deletes failure notifications (sent and unsent), not
+     * and the cleanup markers. Only delivered review reminders retain their keys. Pending reminders are stale
+     * after an override. Delete all failure notifications (sent and unsent), not
      * just the unsent ones: `coder_notifications` has a unique `(job_id, kind)` index and
      * `recordNotification()` inserts with `INSERT OR IGNORE`, so a leftover already-sent row would
      * make the next failure of the same kind silently invisible to the controller.
@@ -1555,7 +1556,7 @@ final class Store
             }
             $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE active_job_id = :job')
                 ->execute(['now' => $now, 'job' => $jobId]);
-            $pdo->prepare('DELETE FROM coder_notifications WHERE job_id = :job AND review_key IS NULL')
+            $pdo->prepare('DELETE FROM coder_notifications WHERE job_id = :job AND (review_key IS NULL OR sent_at IS NULL)')
                 ->execute(['job' => $jobId]);
 
             return true;

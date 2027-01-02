@@ -154,7 +154,7 @@ until then. Durable Telegram notification requests live in the separate `coder_n
 Failure notifications are unique per job and kind. A standalone finding fix that returns without a
 commit on its requested head queues a localized reminder in the same transaction that consumes
 `local_commit`. Its key is repository, PR, head and sorted distinct finding IDs from that run,
-not retained review diagnostics. Retries reuse the record until Telegram delivery succeeds.
+not retained review diagnostics. Delivery retries reuse the record. An operator resume drops pending reminders but keeps delivered keys.
 
 ## Lifecycle and leases
 
