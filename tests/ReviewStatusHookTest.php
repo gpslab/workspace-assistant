@@ -931,13 +931,17 @@ final class ReviewStatusHookTest extends TestCase
         $shasFile = ReviewCommitHook::writeShas($dir, 'run-7', ['gpslab/ws#1' => self::SHA]);
         file_put_contents($dir.'/gh', <<<'SH'
 #!/bin/sh
-if [ "$2" = user ]; then echo '{"login":"me"}'; else cat "$(dirname "$0")/reviews"; fi
+case "$2" in
+user) echo '{"login":"me"}';;
+*/pulls/2/*) cat "$(dirname "$0")/second";;
+*) cat "$(dirname "$0")/reviews";;
+esac
 SH);
         chmod($dir.'/gh', 0755);
         file_put_contents($dir.'/reviews', '[]');
         $transcript = $dir.'/t.jsonl';
-        $run = static function (string $body, string $prefix = '', string $runId = 'run-7') use ($dir, $transcript, $shasFile): array {
-            $command = $prefix.'gh api repos/gpslab/ws/pulls/1/reviews -f commit_id='.self::SHA.' -f event=APPROVE -f body="'.$body.'"';
+        $run = static function (string $body, string $prefix = '', string $runId = 'run-7', int $pr = 1) use ($dir, $transcript, $shasFile): array {
+            $command = $prefix.'gh api repos/gpslab/ws/pulls/'.$pr.'/reviews -f commit_id='.self::SHA.' -f event=APPROVE -f body="'.$body.'"';
             file_put_contents($transcript, implode("\n", [
                 self::user('review a#1'),
                 self::bash('t1', $command),
@@ -963,9 +967,14 @@ SH);
         $marker = ReviewMarker::produce('run-7', self::SHA);
         self::assertSame('', $run($marker)[0]);
         self::assertNull(ReviewStatusHook::consumeIdsMarker($dir, 's1'));
-        [, $invalid] = $run('C1 — fixed');
-        self::assertSame('block', $invalid['decision']);
-        self::assertStringContainsString('authenticated marker', $invalid['reason']);
+        self::assertSame('', $run('C1 — fixed')[0]);
+        self::assertTrue(ReviewStatusHook::consumeMarker($dir, 's1', $unverified));
+        self::assertTrue($unverified);
+        file_put_contents($dir.'/ids', '["C1","C2"]');
+        self::assertSame('', $run($marker.' C1')[0]);
+        self::assertSame(['C2'], ReviewStatusHook::consumeIdsMarker($dir, 's1'));
+        self::assertFileDoesNotExist($shasFile.'.retry');
+        unlink($dir.'/ids');
 
         $prefix = 'env GH_PAGER=cat timeout 10 ';
         touch($dir.'/.retry');
@@ -985,6 +994,20 @@ SH);
         self::assertSame('', $run($marker, $prefix)[0]);
         self::assertTrue(ReviewStatusHook::consumeMarker($dir, 's1', $unverified));
         self::assertTrue($unverified);
+
+        unlink($shasFile.'.retry');
+        ReviewCommitHook::writeShas($dir, 'run-7', ['gpslab/ws#1' => self::SHA, 'gpslab/ws#2' => self::SHA]);
+        file_put_contents($dir.'/ids', '["C1","C2"]');
+        $review = ['user' => ['login' => 'me'], 'state' => 'APPROVED', 'commit_id' => self::SHA];
+        file_put_contents($dir.'/reviews', json_encode([$review + ['body' => $marker.' C1']], JSON_THROW_ON_ERROR));
+        file_put_contents($dir.'/second', '[]');
+        [, $retry] = $run($marker, $prefix);
+        self::assertSame('block', $retry['decision']);
+        self::assertStringContainsString('ONLY for: gpslab/ws#2', $retry['reason']);
+        file_put_contents($dir.'/second', json_encode([$review + ['body' => $marker.' C2']], JSON_THROW_ON_ERROR));
+        self::assertSame('', $run($marker.' C2', pr: 2)[0]);
+        self::assertNull(ReviewStatusHook::consumeIdsMarker($dir, 's1'));
+        self::assertFalse(ReviewStatusHook::consumeMarker($dir, 's1'));
 
         exec('rm -rf '.escapeshellarg($dir));
     }

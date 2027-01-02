@@ -35,6 +35,7 @@ use GpsLab\WorkspaceAssistant\Tests\Epic\FakeGitHub;
 use GpsLab\WorkspaceAssistant\UsageTotals;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -3221,7 +3222,27 @@ final class QueueFlowTest extends TestCase
         self::assertStringContainsString((new Locale('en'))->t('result.review_status_missing'), $this->textsOfTopic());
     }
 
-    public function testOpencodeRetriesOnlyAbsentTargetWithSameMarker(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testOpencodeIncompletePublicationWarnsWithoutAnotherPrompt(bool $marked): void
+    {
+        $sha = str_repeat('1', 40);
+        file_put_contents($this->root.'/ids', '["C1","C2"]');
+        $post = $marked ? str_replace('looks good', "<!-- coder:review run=logical sha=$sha --> C1", self::opencodePublish()) : self::opencodePublish();
+        $this->opencodeSessions(self::opencodeTurn($post));
+        $this->bot = $this->makeBot(engine: Config::ENGINE_OPENCODE);
+        $runner = (new \ReflectionProperty(Bot::class, 'jobRunner'))->getValue($this->bot);
+        self::assertNull($runner->launchJob(100, 1, 'chat', 'review', null, 0, null, 'review', 0, idsPath: $this->root.'/ids', reviewShas: ['o/r#1' => $sha], reviewRun: 'logical'));
+        $this->finishJob();
+        self::assertSame(1, $this->launches());
+        $locale = new Locale('en');
+        $warning = $marked ? $locale->t('result.review_verdicts_missing', ['ids' => 'C2']) : $locale->t('result.review_unverified');
+        self::assertStringContainsString($warning, $this->textsOfTopic());
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testOpencodeRetriesOnlyAbsentTargetWithSameMarker(bool $published): void
     {
         $turn = self::opencodeTurn('env GH_PAGER=cat gh pr view 1');
         $this->opencodeSessions($turn, $turn);
@@ -3236,7 +3257,9 @@ SH, FILE_APPEND);
 case "$2" in
 user) echo '{"login":"me"}';;
 repos/o/r/pulls/1/reviews*) cat "$(dirname "$0")/reviews";;
-repos/o/r/pulls/2/reviews*) echo '[]';;
+repos/o/r/pulls/2/reviews*)
+    d=$(dirname "$0")
+    if [ -f "$d/second" ] && [ "$(wc -l < "$d/gates")" -eq 2 ]; then cat "$d/second"; else echo '[]'; fi;;
 *) exit 1;;
 esac
 SH);
@@ -3246,10 +3269,16 @@ SH);
         try {
             $runner = (new \ReflectionProperty(Bot::class, 'jobRunner'))->getValue($this->bot);
             $sha = str_repeat('a', 40);
-            self::assertNull($runner->launchJob(100, 1, 'chat', 'review', null, 0, null, 'review', 0, reviewShas: ['o/r#1' => $sha, 'o/r#2' => $sha]));
+            file_put_contents($this->root.'/ids', '["C1","C2"]');
+            self::assertNull($runner->launchJob(100, 1, 'chat', 'review', null, 0, null, 'review', 0, idsPath: $this->root.'/ids', reviewShas: ['o/r#1' => $sha, 'o/r#2' => $sha]));
             $run = $this->jobContext()['pm_gate_run_id'] ?? null;
             self::assertIsString($run);
-            file_put_contents($this->root.'/reviews', json_encode([['user' => ['login' => 'me'], 'state' => 'APPROVED', 'body' => "<!-- coder:review run=$run sha=$sha -->", 'commit_id' => $sha]], JSON_THROW_ON_ERROR));
+            file_put_contents($this->root.'/reviews', json_encode([['user' => ['login' => 'me'], 'state' => 'APPROVED', 'body' => "<!-- coder:review run=$run sha=$sha --> C1", 'commit_id' => $sha]], JSON_THROW_ON_ERROR));
+            if ($published) {
+                $body = "<!-- coder:review run=$run sha=$sha --> C2";
+                file_put_contents($this->root.'/second', json_encode([['user' => ['login' => 'me'], 'state' => 'APPROVED', 'body' => $body, 'commit_id' => $sha]], JSON_THROW_ON_ERROR));
+                file_put_contents($this->root.'/out.1.ndjson', self::opencodeTurn("gh api repos/o/r/pulls/2/reviews -f commit_id=$sha -f event=APPROVE -f body='$body'")."\n");
+            }
             $this->finishJob();
             self::assertSame(2, $this->launches());
             $gates = file($this->root.'/gates', FILE_IGNORE_NEW_LINES);
@@ -3260,7 +3289,14 @@ SH);
             $prompt = implode("\n", $this->argvOfLaunch(1));
             self::assertStringContainsString("o/r#2: <!-- coder:review run=$run sha=$sha -->", $prompt);
             self::assertStringNotContainsString('o/r#1', $prompt);
-            self::assertStringContainsString((new Locale('en'))->t('result.review_status_missing'), $this->textsOfTopic());
+            $locale = new Locale('en');
+            if ($published) {
+                self::assertStringNotContainsString($locale->t('result.review_verdicts_missing', ['ids' => 'C1']), $this->textsOfTopic());
+                self::assertStringNotContainsString($locale->t('result.review_unverified'), $this->textsOfTopic());
+                self::assertStringNotContainsString($locale->t('result.review_status_missing'), $this->textsOfTopic());
+            } else {
+                self::assertStringContainsString($locale->t('result.review_status_missing'), $this->textsOfTopic());
+            }
         } finally {
             putenv('PATH='.$path);
         }

@@ -229,6 +229,8 @@ a bounded lookup under the publishing account. Only the latest decisive review o
 on each PR counts, with its marker, commit, reply verdict and combined finding coverage checked.
 Confirmed absence allows one retry naming only the missing PRs. The logical marker and start
 time survive a fresh gate; the commit hook checks absence again before a retry POST.
+A successful POST with an invalid marker or incomplete findings never triggers another POST.
+On a scoped retry, finding coverage is checked across all validated reviews of the run.
 Incomplete or conflicting evidence, a possibly current unmarked verdict or an uncertain
 lookup produces a warning instead of credit or another publication request.
 

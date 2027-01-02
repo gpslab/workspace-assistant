@@ -30,15 +30,28 @@ final class ReviewPublication
      * @param list<string>|null    $ids
      * @param array<string,string> $targets
      */
-    public function decide(TurnRecord $turn, bool $repeated, ?array $ids, string $forge, array $targets): string
+    public function decide(TurnRecord $turn, bool $repeated, ?array $ids, string $forge, array $targets, bool $scopedRetry = false): string
     {
         $this->unverified = false;
         $this->missingIds = [];
         $this->missing = [];
         $local = ReviewStatusHook::decideTurn($turn, $repeated, $ids, $this->run, $targets);
         $targets = ReviewCommitHook::normalize($targets);
-        if ($local === ReviewStatusHook::PASS || $forge !== Config::FORGE_GITHUB || $this->run === '' || $targets === [] || ReviewStatusHook::statusSet($turn) !== null) {
+        if ($local === ReviewStatusHook::PASS || $forge !== Config::FORGE_GITHUB || $this->run === '' || $targets === []) {
             return $local;
+        }
+        $status = ReviewStatusHook::statusSet($turn);
+        if ($status !== null) {
+            // A successful POST is not permission to publish a correction. Only finding
+            // coverage can be split across a scoped retry and earlier publications.
+            if ($status !== ReviewStatusHook::verdict($turn->finalText) || ReviewStatusHook::markerError($turn, $this->run, $targets) !== null) {
+                $this->unverified = true;
+
+                return ReviewStatusHook::MISSING;
+            }
+            if (!$scopedRetry || !$repeated || count($targets) < 2) {
+                return ReviewStatusHook::MISSING;
+            }
         }
         try {
             [$missing, $bodies, $states] = $this->lookup($targets);
@@ -48,7 +61,7 @@ final class ReviewPublication
             return ReviewStatusHook::MISSING;
         }
         $reply = ReviewStatusHook::verdict($turn->finalText);
-        if (count($states) > 1 || ($states !== [] && !isset($states[$reply ?? '']))
+        if (($status !== null && $missing !== []) || count($states) > 1 || ($states !== [] && !isset($states[$reply ?? '']))
             || (str_contains($turn->finalText, '🟢') && str_contains($turn->finalText, '🔴'))) {
             $this->unverified = true;
 

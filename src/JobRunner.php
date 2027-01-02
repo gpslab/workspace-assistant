@@ -750,15 +750,14 @@ final class JobRunner implements JobLauncher, RunControl
         // Whether this is the run after the repeat: on Claude Code the same question is what
         // `stop_hook_active` of the second stop answers.
         $publication = new ReviewPublication(new GhClient(environment: $this->config->reviewerEngineEnv()), $markerRunId, $context['review_started'] ?? 0);
-        $decision = $publication->decide($turn, $context['review_repeated'] ?? false, $ids, $this->config->forge, $markerShas);
+        $decision = $publication->decide($turn, $context['review_repeated'] ?? false, $ids, $this->config->forge, $markerShas, ($context['retry_targets'] ?? []) !== []);
         if ($decision === ReviewStatusHook::PASS) {
             return false;
         }
         if ($decision === ReviewStatusHook::MISSING) {
-            // This turn IS the repeat and left the status missing too: release the run with the marker
-            // and let the reply carry the warning — a repeated turn is never asked a third time.
+            // An incomplete publication or exhausted retry is released with a warning.
             $publication->markMissing($this->config->stateDir, $claude->sessionId, $turn, $ids);
-            Log::line('review status check: the repeated turn released without a matching review status, session '.$claude->sessionId);
+            Log::line('review status check: turn released without a matching review status, session '.$claude->sessionId);
 
             return false;
         }
