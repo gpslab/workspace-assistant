@@ -369,6 +369,78 @@ final class StatusTest extends TestCase
         self::assertStringContainsString('lease: waiting for a free worker', $report);
     }
 
+    public function testFixRunWaitsForClaimEvenWithOldWorkerAndControllerLeases(): void
+    {
+        $dir = $this->dir();
+        $rw = $this->rwStore($dir);
+        $worker = $rw->registerWorker();
+        $id = $rw->enqueue('example/one', 'branch', 311);
+        $lease = $rw->assign($worker, 300, 100);
+        self::assertNotNull($lease);
+
+        // Model a retained worker slot from before the request, with no generation advance.
+        $pdo = new \PDO('sqlite:'.$dir.'/coder.sqlite');
+        $pdo->exec("UPDATE coder_jobs SET state = 'running', fix_run_requested = 1,
+            fix_run_base_generation = lease_generation, controller_worker_id = worker_id,
+            controller_lease_expires_at = 350 WHERE id = ".$id);
+
+        self::assertStringContainsString('lease: waiting for a free worker', $this->report($dir, 410));
+        $claim = $rw->assignFixRun($worker, 300, 420);
+        self::assertNotNull($claim);
+        self::assertStringContainsString('lease: alive (heartbeat 1m ago, 4m remaining)', $this->report($dir, 480));
+        self::assertTrue($rw->transition($id, Store::RUNNING, $worker, $claim['lease_token'], 481));
+        self::assertStringContainsString('lease: alive (heartbeat 1m 10s ago, 3m 50s remaining)', $this->report($dir, 490));
+
+        $pdo->exec('UPDATE coder_jobs SET worker_id = NULL');
+        self::assertStringContainsString('lease: waiting for a free worker', $this->report($dir, 491));
+        $pdo->exec('UPDATE coder_jobs SET worker_id = controller_worker_id, lease_expires_at = NULL');
+        self::assertStringContainsString('lease: waiting for a free worker', $this->report($dir, 492));
+    }
+
+    public function testFixRunExpiryRetryAndControllerHandoff(): void
+    {
+        $dir = $this->dir();
+        $rw = $this->rwStore($dir);
+        $worker = $rw->registerWorker();
+        $publication = ['local_result' => ['kind' => 'publication_request']];
+        $id = $rw->enqueue('example/one', 'branch', 311);
+        $lease = $rw->assign($worker, 300, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($rw->updateContext($id, $worker, $lease['lease_token'], currentHead: 'head', diagnostics: $publication, now: 101));
+        self::assertTrue($rw->transition($id, Store::AWAITING_ACTION, $worker, $lease['lease_token'], 102));
+        $controller = $rw->controllerLease($id, $worker);
+        self::assertNotNull($controller);
+        self::assertTrue($rw->transitionToWaitingCiReview($id, $worker, $controller['token'], 103));
+        self::assertTrue($rw->requestFixRun($id, $worker, $controller['token'], 'head', [], [], now: 104));
+
+        $claim = $rw->assignFixRun($worker, 30, 110);
+        self::assertNotNull($claim);
+        self::assertTrue($rw->transition($id, Store::RUNNING, $worker, $claim['lease_token'], 111));
+        self::assertTrue($rw->fail($id, $worker, $claim['lease_token'], 'failed checks', null, 112));
+        self::assertTrue($rw->resumeJob($id, 113));
+        self::assertStringContainsString('lease: waiting for a free worker', $this->report($dir, 114));
+
+        $retry = $rw->assignFixRun($worker, 60, 120);
+        self::assertNotNull($retry);
+        $report = $this->report($dir, 130);
+        self::assertStringContainsString('lease: alive (heartbeat 10s ago, 50s remaining)', $report);
+        self::assertStringNotContainsString($retry['lease_token'], $report);
+        self::assertStringNotContainsString($controller['token'], $report);
+        self::assertStringContainsString('lease: STALE (worker lease expired)', $this->report($dir, 180));
+
+        $next = $rw->assignFixRun($worker, 60, 181);
+        self::assertNotNull($next);
+        self::assertTrue($rw->transition($id, Store::RUNNING, $worker, $next['lease_token'], 182));
+        self::assertStringContainsString('lease: STALE (worker lease expired)', $this->report($dir, 242));
+
+        $last = $rw->assignFixRun($worker, 60, 243);
+        self::assertNotNull($last);
+        self::assertTrue($rw->updateContext($id, $worker, $last['lease_token'], diagnostics: $publication, now: 244));
+        self::assertTrue($rw->transition($id, Store::AWAITING_ACTION, $worker, $last['lease_token'], 245, 60));
+        self::assertStringContainsString('lease: controller alive (50s remaining)', $this->report($dir, 255));
+        self::assertStringContainsString('lease: controller dead (Bot poll stopped)', $this->report($dir, 305));
+    }
+
     public function testControllerOwnedLivenessIsAliveThenDead(): void
     {
         $dir = $this->dir();

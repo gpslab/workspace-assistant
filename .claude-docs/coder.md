@@ -954,11 +954,17 @@ while the resource-admission preflight last refused the worker (the reason is re
 `state`, a wait/reconciliation reason (`wait: awaiting controller publication`,
 `wait: awaiting human decision`, `wait: waiting for CI/review`, `wait: reconciliation required`),
 `progress`, `diagnostics.phase`, `diagnostics.engine_pid`/`pgid`, the shortened `current_head`,
-`last_error` and a liveness verdict keyed on `controller_worker_id IS NOT NULL` (worker lease for
-worker-owned, controller lease for controller-owned, never on the state name), the counts across all
+`last_error` and a liveness verdict based on the governing lease, the counts across all
 nine states, and the last few terminal jobs. It never renders a lease token. The CLI reads only
 `coder.sqlite` — no GitHub credential, no `.env`, no engine — and takes the state directory from
 `--state-dir` or `CODER_STATE_DIR`.
+
+For requested fix runs in `starting` or `running`, a retained controller ID does not imply ownership.
+The report shows waiting until the lease generation advances and both worker ID and worker expiry
+are present. A retry clears the assignment but keeps the advanced generation. Once claimed, the
+worker heartbeat and expiry govern; at expiry the lease is stale and another worker can claim it
+via `assignFixRun()`, not reconciliation. Outside this case a controller ID selects the controller
+lease, including after handoff.
 
 The same report is reachable from Telegram as `/coder_status` (`CoderStatusCommand`, registered in
 `Bot::buildCommandRouter()`). It holds only the coder state directory path and opens
