@@ -77,10 +77,12 @@ final class ReviewCommitHook
     /**
      * The denial text for a command, null when the command may run.
      *
-     * @param array<string, string> $shas lowercase `owner/repo#N` => recorded SHA
+     * @param array<string,string>  $retryTargets
+     * @param array<string, string> $shas         lowercase `owner/repo#N` => recorded SHA
      */
-    public static function check(string $command, array $shas = []): ?string
+    public static function check(string $command, array $shas = [], ?ReviewPublication $retry = null, array $retryTargets = []): ?string
     {
+        $posts = [];
         foreach (PmGateHook::commands($command) as $segment) {
             if (self::match(self::GH_PR_REVIEW_RE, $segment) === 1 && self::match(self::STATE_FLAG_RE, $segment) === 1) {
                 return self::deny('`gh pr review --approve | --request-changes` attaches the review to the PR head at the moment of sending, not to the commit you reviewed.', null);
@@ -108,7 +110,17 @@ final class ReviewCommitHook
                 if ($reason !== null) {
                     return $reason;
                 }
+                if ($retry !== null && PmGateHook::apiIsPost($call['args']) && self::match(self::REVIEWS_ENDPOINT_RE, $call['args'], $path) === 1) {
+                    $key = strtolower($path['owner'].'/'.$path['repo'].'#'.$path['n']);
+                    if (!isset($retryTargets[$key], $shas[$key]) || isset($posts[$key]) || $retryTargets[$key] !== $shas[$key]) {
+                        return 'Not a missing retry target: '.$key;
+                    }
+                    $posts[$key] = $shas[$key];
+                }
             }
+        }
+        if ($retry !== null && $posts !== [] && !$retry->absent($posts)) {
+            return 'Cannot confirm that the review is still absent. Do not publish again.';
         }
 
         return null;
@@ -400,8 +412,17 @@ final class ReviewCommitHook
         return self::normalize($data);
     }
 
+    /** @param array<string,string> $targets */
+    public static function writeRetry(string $path, array $targets): void
+    {
+        if (file_put_contents($path.'.retry', json_encode($targets, JSON_THROW_ON_ERROR)) === false) {
+            throw new \RuntimeException('Cannot save review retry scope');
+        }
+    }
+
     public static function cleanup(string $stateDir, string $runId): void
     {
+        @unlink(self::shasPath($stateDir, $runId).'.retry');
         @unlink(self::shasPath($stateDir, $runId));
     }
 
