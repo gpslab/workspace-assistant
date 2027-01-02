@@ -20,7 +20,7 @@ use GpsLab\WorkspaceAssistant\SystemPrompt;
 final class Worker
 {
     /** How often the pinned-base wait re-checks the checkout between heartbeats. */
-    private const int PINNED_BASE_POLL_USEC = 100_000;
+    private const int PINNED_BASE_POLL_USEC = 1_000_000;
 
     /** @var \Closure(string):AgentRunner */
     private readonly \Closure $runnerFactory;
@@ -469,6 +469,10 @@ final class Worker
             $diagnostics['error'] = $e->getMessage();
             $diagnostics['failure'] = ['reason' => $e->getCode() === PinnedBaseUnavailable::MISMATCH ? 'pinned_base_mismatch' : 'pinned_base_timeout'];
             if ($this->store->fail($jobId, $this->workerId, $lease['lease_token'], $e->getMessage(), $diagnostics, ($this->clock)())) {
+                if ($e->getCode() === PinnedBaseUnavailable::MISMATCH) {
+                    $this->scheduleCleanup($jobId, $this->worktreePath($jobId));
+                }
+
                 return new LocalResult(LocalResult::FAILED, $jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
             }
 
@@ -1161,7 +1165,13 @@ final class Worker
             if (($this->clock)() >= $deadline) {
                 throw new PinnedBaseUnavailable("The coder task {$this->taskLabel($job)} could not start: the pinned base commit {$commit} is not available in the local checkout after {$this->config->pinnedBaseTimeoutSeconds}s; ".'the checkout refresh has not imported it.');
             }
-            usleep(self::PINNED_BASE_POLL_USEC);
+            // Very short leases need intermediate heartbeats even between one-second Git probes.
+            $slice = $this->config->leaseSeconds <= 3 ? 100_000 : self::PINNED_BASE_POLL_USEC;
+            for ($remaining = self::PINNED_BASE_POLL_USEC; $remaining > $slice; $remaining -= $slice) {
+                usleep($slice);
+                $tick();
+            }
+            usleep($remaining);
         }
     }
 

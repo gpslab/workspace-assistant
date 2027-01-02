@@ -340,6 +340,7 @@ final class WorkerTest extends TestCase
         self::assertNotNull($result);
         self::assertSame(LocalResult::FAILED, $result->status);
         self::assertSame('pinned_base_mismatch', $result->details['failure']['reason'] ?? null);
+        self::assertSame(realpath($this->worktreeDir).'/job-'.$id, $this->store->job($id)['cleanup_path'] ?? null);
         self::assertSame($this->baseHead, $this->git($this->repository, ['rev-parse', $branch]));
         self::assertFileDoesNotExist($this->worktreeDir.'/job-'.$id.'/coder.txt');
     }

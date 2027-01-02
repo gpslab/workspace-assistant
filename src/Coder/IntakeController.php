@@ -129,7 +129,9 @@ final class IntakeController
                 if ($number !== null && $number <= $after) {
                     continue;
                 }
-                if (($this->clock)() + 1 > $deadline) {
+                // Allow one attempt even on short ticks. Before starting another issue, leave
+                // a second for its trust reads and a full second for the base lookup.
+                if (($this->clock)() + ($examined === 0 ? 1 : 2) > $deadline) {
                     $completedPage = false;
                     break;
                 }
@@ -211,10 +213,14 @@ final class IntakeController
         try {
             $sha = $this->github->publicationHead($repository, $this->config->baseBranch, $timeout);
         } catch (\Throwable) {
-            throw new \RuntimeException("Issue #{$number}: publication base lookup failed.");
+            Log::line("warning: coder intake {$repository}#{$number} deferred: publication base lookup failed.");
+
+            return;
         }
         if (($this->clock)() >= $deadline || !preg_match('/^[0-9a-f]{40}$/iD', $sha) || $sha === str_repeat('0', 40)) {
-            throw new \RuntimeException("Issue #{$number}: no valid publication base within the tick budget.");
+            Log::line("warning: coder intake {$repository}#{$number} deferred: no valid publication base within the tick budget.");
+
+            return;
         }
         $diagnostics = [
             'base_head' => strtolower($sha),

@@ -18,6 +18,7 @@ use PHPUnit\Framework\TestCase;
 
 final class FakeIntakeApi implements IntakeApi
 {
+    public bool $failNextLookup = false;
     public string $sha = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
     /** @var list<array{string,string,int}> */
     public array $lookups = [];
@@ -25,6 +26,12 @@ final class FakeIntakeApi implements IntakeApi
     public function publicationHead(string $repository, string $branch, int $timeoutSeconds): string
     {
         $this->lookups[] = [$repository, $branch, $timeoutSeconds];
+
+        if ($this->failNextLookup) {
+            $this->failNextLookup = false;
+
+            throw new \RuntimeException('private API details');
+        }
 
         return $this->sha;
     }
@@ -762,8 +769,8 @@ final class IntakeControllerTest extends TestCase
 
         $this->controller(['acme/one' => 'coder'], budget: 2, timeout: 1)->poll();
 
-        self::assertSame(['issues', 'events', 'content', 'events', 'content'], array_column($this->api->calls, 'kind'));
-        self::assertSame([1, 1, 1, 1, 1], array_column($this->api->calls, 'timeout'));
+        self::assertSame(['issues', 'events', 'content'], array_column($this->api->calls, 'kind'));
+        self::assertSame([1, 1, 1], array_column($this->api->calls, 'timeout'));
         self::assertSame([1], array_column($this->store->jobs(), 'issue_number'));
         self::assertSame(['issue_number' => 1, 'page' => 1], $this->store->intakeCursor('acme/one'));
     }
@@ -787,6 +794,40 @@ final class IntakeControllerTest extends TestCase
         self::assertSame([['acme/one', 'master', 1]], $this->api->lookups);
         self::assertSame([5, 2, 2], array_column($this->api->calls, 'timeout'));
         self::assertCount(1, $this->store->jobs());
+    }
+
+    public function testLookupExceptionSkipsOnlyOneIssueAndRetriesNextScan(): void
+    {
+        $this->api->issues['acme/one'] = [self::issue(1), self::issue(2)];
+        $this->api->events['acme/one#1'] = [self::approval(7)];
+        $this->api->events['acme/one#2'] = [self::approval(8)];
+        $this->api->failNextLookup = true;
+        $controller = $this->controller(['acme/one' => 'coder']);
+        $log = $this->capturedLog(fn (): int => $controller->poll());
+        self::assertStringContainsString('publication base lookup failed', $log);
+        self::assertStringNotContainsString('private API details', $log);
+        self::assertSame([2], array_column($this->store->jobs(), 'issue_number'));
+        $this->now += 5;
+        $controller->poll();
+        self::assertSame([2, 1], array_column($this->store->jobs(), 'issue_number'));
+    }
+
+    public function testSlowTrustReadsLeaveInsufficientLookupBudget(): void
+    {
+        $this->api->issues['acme/one'] = [self::issue(1)];
+        $this->api->events['acme/one#1'] = [self::approval(7)];
+        $this->api->onCall = function (): void {
+            $this->now += 0.4;
+        };
+        $controller = $this->controller(['acme/one' => 'coder']);
+        $log = $this->capturedLog(fn (): int => $controller->poll());
+        self::assertStringContainsString('no budget for publication base lookup', $log);
+        self::assertSame([], $this->api->lookups);
+        self::assertSame([], $this->store->jobs());
+        $this->api->onCall = null;
+        $this->now += 5;
+        $controller->poll();
+        self::assertNotNull($this->store->latestIssueJob('acme/one', 1));
     }
 
     public function testInvalidBaseDefersTheSameEventAndActiveJobsSkipLookup(): void
