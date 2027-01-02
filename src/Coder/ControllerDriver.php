@@ -15,6 +15,7 @@ use GpsLab\WorkspaceAssistant\Coder\Publication\PublicationRefused;
 use GpsLab\WorkspaceAssistant\Coder\Review\MentionReactor;
 use GpsLab\WorkspaceAssistant\Coder\Review\ReviewController;
 use GpsLab\WorkspaceAssistant\Env;
+use GpsLab\WorkspaceAssistant\Locale;
 use GpsLab\WorkspaceAssistant\Log;
 use GpsLab\WorkspaceAssistant\SecretScanner;
 use GpsLab\WorkspaceAssistant\TelegramClient;
@@ -116,6 +117,7 @@ final class ControllerDriver
         private readonly ?StartupValidation $validation = null,
         ?\Closure $clock = null,
         ?\Closure $logger = null,
+        private readonly ?Locale $locale = null,
     ) {
         $this->clock = $clock ?? time(...);
         $this->logger = $logger ?? static function (string $message): void {
@@ -130,7 +132,7 @@ final class ControllerDriver
      * A failure is logged as an operator-visible warning and never stops the rest of the Bot. The
      * network-bound self/probe validation is deferred to the first {@see self::poll()}.
      */
-    public static function fromEnv(Env $env, string $repository, string $stateDirectory, string $coderStateDirectory, string $worktreeDirectory, ?TelegramClient $telegram = null, int $chatId = 0): ?self
+    public static function fromEnv(Env $env, string $repository, string $stateDirectory, string $coderStateDirectory, string $worktreeDirectory, ?TelegramClient $telegram = null, int $chatId = 0, ?Locale $locale = null): ?self
     {
         $routing = Routing::fromEnv($env);
         if ($routing->coderRepositories() === []) {
@@ -163,6 +165,7 @@ final class ControllerDriver
             $controllers['labels'],
             $notifications,
             $controllers['validation'],
+            locale: $locale,
         );
     }
 
@@ -351,7 +354,7 @@ final class ControllerDriver
             if ($job['pull_request_number'] !== null
                 && ($job['diagnostics']['local_commit']['committed'] ?? null) === false) {
                 $this->store->transitionNoCommitFixRunToWaitingCiReview(
-                    $job['id'], (int) $job['controller_worker_id'], $this->controllerToken($job), ($this->clock)(),
+                    $job['id'], (int) $job['controller_worker_id'], $this->controllerToken($job), ($this->clock)(), $this->locale,
                 );
 
                 return;

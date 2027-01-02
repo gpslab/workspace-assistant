@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace GpsLab\WorkspaceAssistant\Coder;
 
 use GpsLab\WorkspaceAssistant\Coder\Review\Finding;
+use GpsLab\WorkspaceAssistant\Locale;
 
 /**
  * Durable storage and transactional leasing for standalone coder jobs.
@@ -280,6 +281,24 @@ final class Store
             SQL,
         16 => <<<'SQL'
             ALTER TABLE coder_jobs ADD COLUMN source TEXT NOT NULL DEFAULT 'standalone';
+            SQL,
+        17 => <<<'SQL'
+            CREATE TABLE IF NOT EXISTS coder_notifications_v17 (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id     INTEGER NOT NULL REFERENCES coder_jobs(id) ON DELETE CASCADE,
+                kind       TEXT NOT NULL CHECK (kind IN ('quota', 'window', 'long_limit', 'rate', 'environmental', 'code', 'review_no_commit')),
+                text       TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                review_key TEXT UNIQUE,
+                sent_at    INTEGER,
+                CHECK ((kind = 'review_no_commit') = (review_key IS NOT NULL))
+            );
+            INSERT INTO coder_notifications_v17 (id, job_id, kind, text, created_at, sent_at)
+                SELECT id, job_id, kind, text, created_at, sent_at FROM coder_notifications;
+            DROP TABLE coder_notifications;
+            ALTER TABLE coder_notifications_v17 RENAME TO coder_notifications;
+            CREATE INDEX IF NOT EXISTS coder_notifications_unsent ON coder_notifications(sent_at, id);
+            CREATE UNIQUE INDEX IF NOT EXISTS coder_notifications_one_per_job_kind ON coder_notifications(job_id, kind) WHERE review_key IS NULL;
             SQL,
     ];
 
@@ -886,12 +905,26 @@ final class Store
             }
             $establish = $state === self::AWAITING_ACTION
                 && ($current['diagnostics']['local_result']['kind'] ?? null) === 'publication_request';
+            // Publication clears fix_run_evidence. Bind only this run's findings to the
+            // consumable marker, never to review diagnostics retained across CI runs.
+            $diagnostics = $current['diagnostics'];
+            unset($diagnostics['local_commit']['review_fix']);
+            if ($establish && $current['fix_run_requested']
+                && $current['source'] === self::SOURCE_STANDALONE
+                && ($diagnostics['local_commit']['committed'] ?? null) === false
+                && ($current['fix_run_evidence']['kind'] ?? null) === FixRunPrompt::KIND_FINDING) {
+                $diagnostics['local_commit']['review_fix'] = [
+                    'head' => $current['fix_run_head'],
+                    'ids' => $current['fix_run_evidence']['finding_ids'] ?? [],
+                ];
+            }
             $controllerToken = $establish ? bin2hex(random_bytes(16)) : null;
             $controllerExpires = $establish ? $now + $controllerLeaseSeconds : null;
             $stmt = $pdo->prepare(
                 <<<'SQL'
                 UPDATE coder_jobs
                    SET state = :state, updated_at = :now,
+                       diagnostics = :diagnostics,
                        controller_worker_id = CASE WHEN :establish THEN :worker ELSE controller_worker_id END,
                        controller_lease_token = CASE WHEN :establish THEN :controller_token ELSE controller_lease_token END,
                        controller_lease_expires_at = CASE WHEN :establish THEN :controller_expires ELSE controller_lease_expires_at END,
@@ -912,6 +945,7 @@ final class Store
             );
             $stmt->execute([
                 'state' => $state, 'now' => $now, 'job' => $jobId, 'worker' => $workerId, 'token' => $leaseToken,
+                'diagnostics' => json_encode($diagnostics, JSON_THROW_ON_ERROR),
                 'establish' => $establish ? 1 : 0,
                 'controller_token' => $controllerToken,
                 'controller_expires' => $controllerExpires,
@@ -1260,11 +1294,11 @@ final class Store
      * job's diagnostics) no longer matches the controller's short-circuit, so the escalation is not
      * undone on the next poll.
      */
-    public function transitionNoCommitFixRunToWaitingCiReview(int $jobId, int $workerId, string $controllerToken, ?int $now = null): bool
+    public function transitionNoCommitFixRunToWaitingCiReview(int $jobId, int $workerId, string $controllerToken, ?int $now = null, ?Locale $locale = null): bool
     {
         $now ??= time();
 
-        return $this->transaction(function (\PDO $pdo) use ($jobId, $workerId, $controllerToken, $now): bool {
+        return $this->transaction(function (\PDO $pdo) use ($jobId, $workerId, $controllerToken, $now, $locale): bool {
             $job = $this->job($jobId);
             if ($job === null) {
                 return false;
@@ -1287,7 +1321,39 @@ final class Store
                 'token' => $controllerToken,
             ]);
 
-            return $stmt->rowCount() === 1;
+            if ($stmt->rowCount() !== 1) {
+                return false;
+            }
+            $commit = $job['diagnostics']['local_commit'] ?? [];
+            $head = $job['current_head'];
+            $ids = $commit['review_fix']['ids'] ?? [];
+            if ($job['source'] === self::SOURCE_STANDALONE && $job['pull_request_number'] !== null
+                && ($commit['committed'] ?? null) === false
+                && is_string($head) && $head !== ''
+                && ($commit['head'] ?? null) === $head
+                && ($commit['review_fix']['head'] ?? null) === $head
+                && ($diagnostics['local_result']['head'] ?? null) === $head
+                && is_array($ids) && $ids !== []
+                && array_all($ids, static fn (mixed $id): bool => is_string($id) && trim($id) !== '')) {
+                $ids = array_unique($ids);
+                sort($ids, SORT_STRING);
+                $repo = $job['repository'];
+                $pr = $job['pull_request_number'];
+                $pdo->prepare(
+                    <<<'SQL'
+                    INSERT INTO coder_notifications (job_id, kind, review_key, text, created_at)
+                    VALUES (:job, 'review_no_commit', :key, :text, :now)
+                    ON CONFLICT(review_key) DO NOTHING
+                    SQL
+                )->execute([
+                    'job' => $jobId,
+                    'key' => json_encode([strtolower($repo), $pr, $head, $ids], JSON_THROW_ON_ERROR),
+                    'text' => "{$repo}#{$pr} ({$head}): ".($locale ?? new Locale())->t('coder.review_no_commit'),
+                    'now' => $now,
+                ]);
+            }
+
+            return true;
         });
     }
 
@@ -1415,7 +1481,8 @@ final class Store
      *
      * The override clears every marker that would let a background pass act on the revived job: the
      * worker lease and its timestamps, the worker's `active_job_id` when it still points at the job,
-     * and the cleanup markers. It deletes all of the job's notification rows (sent and unsent), not
+     * and the cleanup markers. Only delivered review reminders retain their keys. Pending reminders are stale
+     * after an override. Delete all failure notifications (sent and unsent), not
      * just the unsent ones: `coder_notifications` has a unique `(job_id, kind)` index and
      * `recordNotification()` inserts with `INSERT OR IGNORE`, so a leftover already-sent row would
      * make the next failure of the same kind silently invisible to the controller.
@@ -1489,7 +1556,7 @@ final class Store
             }
             $pdo->prepare('UPDATE coder_workers SET active_job_id = NULL, updated_at = :now WHERE active_job_id = :job')
                 ->execute(['now' => $now, 'job' => $jobId]);
-            $pdo->prepare('DELETE FROM coder_notifications WHERE job_id = :job')
+            $pdo->prepare('DELETE FROM coder_notifications WHERE job_id = :job AND (review_key IS NULL OR sent_at IS NULL)')
                 ->execute(['job' => $jobId]);
 
             return true;
