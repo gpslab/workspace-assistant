@@ -221,7 +221,17 @@ final class Worker
                     throw new \RuntimeException('Missing valid epic base commit; refusing to prepare from HEAD.');
                 }
                 if (!EpicBase::available($this->checkout($job), $baseHead, min(180, $this->config->runTimeout), $tick)) {
-                    throw new \RuntimeException("Timed out waiting for pinned epic base commit {$baseHead} in {$job['repository']}.");
+                    $diagnostics['error'] = "Timed out waiting for pinned epic base commit {$baseHead} in {$job['repository']}.";
+                    $diagnostics['failure'] = ['class' => Failure::ENVIRONMENTAL, 'reason' => 'checkout_refresh'];
+
+                    return $this->parkFailure(
+                        $job, $lease, $diagnostics,
+                        new FailureAction(FailureAction::PARK, parkUntil: ($this->clock)() + 60, humanReason: $diagnostics['error']),
+                        $runId, $branch, $path, $head, $sessionId,
+                    );
+                }
+                if (($diagnostics['failure']['reason'] ?? null) === 'checkout_refresh') {
+                    unset($diagnostics['failure'], $diagnostics['error']);
                 }
                 $diagnostics['base_head'] = $baseHead;
                 $baseUnavailable = false;
@@ -866,7 +876,7 @@ final class Worker
         $parkUntil = $action->parkUntil ?? $now + FailureHandler::WINDOW_FALLBACK_SEC;
         if (!$this->store->updateContext(
             $jobId, $this->workerId, $lease['lease_token'], diagnostics: $diagnostics,
-            progress: 'Provider limit; parked until '.date('H:i d.m', $parkUntil), now: $now,
+            progress: ($action->humanReason ?? 'Provider limit').'; parked until '.date('H:i d.m', $parkUntil), now: $now,
         )) {
             return $this->interruptedResult($jobId, $runId, $branch, $path, $head, $sessionId, $diagnostics);
         }

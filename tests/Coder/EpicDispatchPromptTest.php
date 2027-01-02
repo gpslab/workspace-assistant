@@ -125,12 +125,6 @@ final class EpicDispatchPromptTest extends TestCase
         self::assertSame([], $this->gh->labelled);
 
         $this->gh->masterOid['repo'] = $b;
-        $this->gh->masterBranch['repo'] = 'wrong';
-        $orchestrator->poll();
-        self::assertSame([], $this->store->jobs());
-        self::assertSame([], $this->gh->labelled);
-
-        $this->gh->masterBranch['repo'] = 'master';
         $orchestrator->poll();
         $jobs = $this->store->jobs();
         self::assertCount(1, $jobs, 'the poll enqueues exactly one epic job');
@@ -173,11 +167,19 @@ final class EpicDispatchPromptTest extends TestCase
     public function testMissingBaseTimesOutWithoutAnEngine(): void
     {
         $pin = sha1('missing');
-        $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['initial_base_head' => $pin]);
+        $id = $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['initial_base_head' => $pin]);
         $never = static fn (): never => self::fail('No engine while waiting for the base.');
         $result = (new Worker($this->config(1), $this->store, $never, diagnosisRunnerFactory: $never))->runNext();
         self::assertNotNull($result);
-        self::assertSame(LocalResult::FAILED, $result->status);
+        self::assertSame(LocalResult::PARKED, $result->status);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::QUEUED, $job['state']);
+        self::assertGreaterThan(time(), $job['retry_after']);
+        self::assertSame($pin, $job['diagnostics']['initial_base_head']);
+        $this->store->registerWorker(2);
+        self::assertNull($this->store->assign(2));
+        self::assertSame($id, $this->store->assign(2, now: $job['retry_after'])['job_id'] ?? null);
         self::assertStringContainsString('Timed out waiting for pinned epic base commit '.$pin, $result->details['error']);
         self::assertDirectoryDoesNotExist($result->worktree);
     }
@@ -199,6 +201,103 @@ final class EpicDispatchPromptTest extends TestCase
         self::assertNotNull($result);
         self::assertSame(LocalResult::CANCELLED, $result->status);
         self::assertDirectoryDoesNotExist($result->worktree);
+    }
+
+    public function testWrongBranchBlocksOnlyAfterIndependentAction(): void
+    {
+        $this->db->epicCreate('epic', 1, 2, [
+            ['task' => 'repo#1', 'after' => []],
+            ['task' => 'other#2', 'after' => []],
+        ], []);
+        $this->gh->masterBranch['repo'] = 'main';
+        $reason = '';
+        $orchestrator = new Orchestrator(
+            $this->db, $this->gh, static fn (): bool => true,
+            static function (string $slug, string $message) use (&$reason): void {
+                $reason = $message;
+            },
+            owners: new ForgeOwners(['example']),
+            coderRouting: new Routing([self::REPOSITORY => 'coder']),
+            coderStore: $this->store,
+            multiRepoReady: true,
+        );
+        $orchestrator->poll();
+        self::assertSame('blocked', $this->db->epicTasks('epic')[0]['status']);
+        self::assertStringContainsString('example/repo expected base branch master, actual main', $reason);
+        self::assertSame(['other#2 coder:do-it'], $this->gh->labelled);
+        self::assertSame([], $this->store->jobs());
+    }
+
+    private function guardedWorker(): Worker
+    {
+        $never = function (): never {
+            ++$this->engines;
+            throw new \RuntimeException('Unexpected engine');
+        };
+
+        return new Worker($this->config(), $this->store, $never, workerId: 1, diagnosisRunnerFactory: $never);
+    }
+
+    private int $engines = 0;
+
+    private function assertRejected(string $message): void
+    {
+        $result = $this->guardedWorker()->runNext();
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status);
+        self::assertSame($message, $result->details['error']);
+        self::assertSame(0, $this->engines);
+    }
+
+    public function testMissingPinFailsClosed(): void
+    {
+        $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC);
+        $this->assertRejected('Missing valid epic base commit; refusing to prepare from HEAD.');
+    }
+
+    public function testInvalidPinFailsClosed(): void
+    {
+        $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['initial_base_head' => 'HEAD']);
+        $this->assertRejected('Missing valid epic base commit; refusing to prepare from HEAD.');
+    }
+
+    public function testFixCannotReuseInitialPinWithoutSavedBase(): void
+    {
+        $pin = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $id = $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC);
+        $this->store->registerWorker(1);
+        $lease = $this->store->assign(1, 20, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->updateContext($id, 1, $lease['lease_token'], currentHead: $pin, now: 101));
+        self::assertTrue($this->store->transition($id, Store::RUNNING, 1, $lease['lease_token'], 102));
+        self::assertTrue($this->store->requestEpicFixRun($id, $pin, ['kind' => 'epic'], ['initial_base_head' => $pin]));
+        $this->assertRejected('Missing valid epic base commit; refusing to prepare from HEAD.');
+    }
+
+    public function testStaleDeterministicBranchFailsClosed(): void
+    {
+        $this->git($this->repository, ['commit', '--allow-empty', '-m', 'New base']);
+        $pin = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $id = $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['initial_base_head' => $pin]);
+        $this->git($this->repository, ['branch', 'coder/job-'.$id, 'HEAD^']);
+        $this->assertRejected('Initial epic worktree does not match the pinned commit.');
+    }
+
+    public function testRestoreWithoutSavedBaseFailsClosed(): void
+    {
+        $id = $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC);
+        $this->store->registerWorker(1);
+        $lease = $this->store->assign(1);
+        self::assertNotNull($lease);
+        // Normal execution rejects this malformed job before the environmental recovery path.
+        $result = (new \ReflectionMethod(Worker::class, 'selfHealFailure'))->invoke(
+            $this->guardedWorker(), $this->store->job($id), $lease, [], 'run', 'fixture',
+            $this->worktreeDir.'/job-'.$id, null, null, 1, static fn (): null => null,
+        );
+        self::assertInstanceOf(LocalResult::class, $result);
+        self::assertSame(LocalResult::FAILED, $result->status);
+        self::assertSame('Cannot restore an epic worktree without a saved base.', $result->details['failure']['self_heal_error']);
+        self::assertSame(0, $this->engines);
     }
 
     private function config(int $timeout = 30, int $lease = 300): Config

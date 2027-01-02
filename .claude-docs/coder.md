@@ -1005,4 +1005,4 @@ agree on CODER_BASE_BRANCH, which must match the repository default branch. Each
 reads branch heads after dependency states. The initial job stores initial_base_head;
 once prepared, base_head is authoritative for recovery and fixes. Provision checkout
 refreshes within 180 seconds (or CODER_RUN_TIMEOUT if shorter). Workers only probe
-local objects and fail without running an engine if the commit does not arrive.
+local objects and park for 60 seconds without running an engine if the commit does not arrive.

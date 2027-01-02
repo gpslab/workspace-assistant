@@ -490,6 +490,7 @@ final class Orchestrator
     {
         $result = null;
         $this->reviewEnqueued = null;
+        $routingErrors = [];
         foreach ($this->db->epicTasks($slug) as $task) {
             $s = $states[$task['task']] ?? null;
             if ($s === null || $task['status'] === 'blocked') {
@@ -513,7 +514,12 @@ final class Orchestrator
                     // The epic job must be durable before the labels: when intake next polls the
                     // labelled issue, it already sees an epic job and enqueues no duplicate standalone job.
                     $ref = $master[$this->owners->repoKey($repository)];
-                    $this->enqueueEpicJob($slug, $task['task'], $repository, $now, $ref['branch'], $ref['oid']);
+                    if ($ref['branch'] === '' || $ref['branch'] !== $this->coderBaseBranch) {
+                        $actual = $ref['branch'] ?: '(missing)';
+                        $routingErrors[$task['task']] = "Stopped {$task['task']}: {$repository} expected base branch {$this->coderBaseBranch}, actual {$actual}.";
+                        continue;
+                    }
+                    $this->enqueueEpicJob($slug, $task['task'], $repository, $now, $ref['oid']);
                 }
                 $this->github->addLabel($task['task'], self::LABEL_DO_IT);
                 $states[$task['task']] = $s->withLabel(self::LABEL_DO_IT);
@@ -566,6 +572,16 @@ final class Orchestrator
             }
         }
 
+        // The block callback stops active epic jobs. Finish unrelated actions first.
+        if ($routingErrors !== []) {
+            foreach (array_keys($routingErrors) as $refName) {
+                $this->db->epicSetTaskStatus($slug, $refName, 'blocked');
+            }
+            ($this->block)($slug, implode("\n", $routingErrors));
+
+            return 'routing';
+        }
+
         return $result;
     }
 
@@ -577,13 +593,13 @@ final class Orchestrator
      * from enqueueing a second job for the same issue. A title/body read failure writes no job and no
      * labels: it is re-thrown as a safe `repo#N` diagnostic and retried by the next poll.
      */
-    private function enqueueEpicJob(string $slug, string $task, string $repository, int $now, string $branch, string $oid): void
+    private function enqueueEpicJob(string $slug, string $task, string $repository, int $now, string $oid): void
     {
         $number = $this->owners->parse($task)[2];
         if ($number === null || $this->coderStore?->hasActiveEpicJob($repository, $number) === true) {
             return;
         }
-        if ($branch === '' || $branch !== $this->coderBaseBranch || !EpicBase::valid($oid)) {
+        if (!EpicBase::valid($oid)) {
             throw new \RuntimeException("Missing valid base commit for {$repository}:{$this->coderBaseBranch}.");
         }
         $prompt = $this->issuePrompt($repository, $number);
