@@ -30,7 +30,7 @@ final class ReviewPublication
      * @param list<string>|null    $ids
      * @param array<string,string> $targets
      */
-    public function decide(TurnRecord $turn, bool $repeated, ?array $ids, string $forge, array $targets, bool $scopedRetry = false): string
+    public function decide(TurnRecord $turn, bool $repeated, ?array $ids, string $forge, array $targets): string
     {
         $this->unverified = false;
         $this->missingIds = [];
@@ -40,18 +40,14 @@ final class ReviewPublication
         if ($local === ReviewStatusHook::PASS || $forge !== Config::FORGE_GITHUB || $this->run === '' || $targets === []) {
             return $local;
         }
-        $status = ReviewStatusHook::statusSet($turn);
-        if ($status !== null) {
-            // A successful POST is not permission to publish a correction. Only finding
-            // coverage can be split across a scoped retry and earlier publications.
-            if ($status !== ReviewStatusHook::verdict($turn->finalText) || ReviewStatusHook::markerError($turn, $this->run, $targets) !== null) {
-                $this->unverified = true;
+        // A successful POST (including a wrapped command) permits verification, never a retry.
+        $status = ReviewStatusHook::statusSet($turn, unwrap: true);
+        $reply = ReviewStatusHook::verdict($turn->finalText);
+        $ambiguous = str_contains($turn->finalText, '🟢') && str_contains($turn->finalText, '🔴');
+        if ($ambiguous || ($status !== null && $status !== $reply)) {
+            $this->unverified = true;
 
-                return ReviewStatusHook::MISSING;
-            }
-            if (!$scopedRetry || !$repeated || count($targets) < 2) {
-                return ReviewStatusHook::MISSING;
-            }
+            return ReviewStatusHook::MISSING;
         }
         try {
             [$missing, $bodies, $states] = $this->lookup($targets);
@@ -60,9 +56,7 @@ final class ReviewPublication
 
             return ReviewStatusHook::MISSING;
         }
-        $reply = ReviewStatusHook::verdict($turn->finalText);
-        if (($status !== null && $missing !== []) || count($states) > 1 || ($states !== [] && !isset($states[$reply ?? '']))
-            || (str_contains($turn->finalText, '🟢') && str_contains($turn->finalText, '🔴'))) {
+        if (($status !== null && $missing !== []) || count($states) > 1 || ($states !== [] && !isset($states[$reply ?? '']))) {
             $this->unverified = true;
 
             return ReviewStatusHook::MISSING;
