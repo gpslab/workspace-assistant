@@ -841,6 +841,27 @@ final class ControllerDriverTest extends PublicationTestCase
         self::assertArrayNotHasKey('lease_token', $job);
     }
 
+    public function testFromEnvForwardsConfiguredReminderLocale(): void
+    {
+        $envPath = $this->root.'/coder.env';
+        file_put_contents($envPath, <<<'ENV'
+            REPOSITORY_EXECUTORS=acme/repo:coder
+            CODER_INTAKE_AUTHOR=peter
+            CODER_REVIEWER_GITHUB_LOGIN=reviewer
+            CODER_REVIEWER_GITHUB_TOKEN=reviewer-token
+            CODER_GITHUB_LOGIN=coder
+            CODER_GITHUB_TOKEN=coder-token
+            ENV);
+        $locale = new Locale('de');
+        $driver = ControllerDriver::fromEnv(
+            Env::load($envPath, true), $this->root.'/managed', $this->stateDir,
+            $this->root.'/coder-state', $this->worktreeRoot, new FakeTelegram(), 100, $locale,
+        );
+        self::assertNotNull($driver);
+        // Inspect composition before poll() would start real GitHub validation.
+        self::assertSame($locale, (new \ReflectionProperty(ControllerDriver::class, 'locale'))->getValue($driver));
+    }
+
     public function testFromEnvDisablesPassOnConfigurationFailure(): void
     {
         $dir = sys_get_temp_dir().'/coder-controller-fromenv-'.uniqid('', true);
