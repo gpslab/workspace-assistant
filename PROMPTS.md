@@ -227,10 +227,12 @@ repeated run the Bot starts in the same session.
 For a marked manual GitHub review with resolved PRs, missing transcript evidence triggers
 a bounded lookup under the publishing account. Only the latest decisive review of this run
 on each PR counts, with its marker, commit, reply verdict and combined finding coverage checked.
-Confirmed absence allows one retry naming only the missing PRs. The logical marker and start
+Only without a successful publication command, confirmed absence allows one retry naming only the missing PRs. The logical marker and start
 time survive a fresh gate; the commit hook checks absence again before a retry POST.
 A successful POST with an invalid marker or incomplete findings never triggers another POST.
-On a scoped retry, finding coverage is checked across all validated reviews of the run.
+If local validation fails, the command status must match an unambiguous reply verdict before
+lookup. Only IDs absent from the union of validated GitHub bodies are reported; an unconfirmed
+target makes the entire publication unverified. Ordinary local passes need no lookup.
 Incomplete or conflicting evidence, a possibly current unmarked verdict or an uncertain
 lookup produces a warning instead of credit or another publication request.
 

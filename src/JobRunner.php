@@ -750,7 +750,7 @@ final class JobRunner implements JobLauncher, RunControl
         // Whether this is the run after the repeat: on Claude Code the same question is what
         // `stop_hook_active` of the second stop answers.
         $publication = new ReviewPublication(new GhClient(environment: $this->config->reviewerEngineEnv()), $markerRunId, $context['review_started'] ?? 0);
-        $decision = $publication->decide($turn, $context['review_repeated'] ?? false, $ids, $this->config->forge, $markerShas, ($context['retry_targets'] ?? []) !== []);
+        $decision = $publication->decide($turn, $context['review_repeated'] ?? false, $ids, $this->config->forge, $markerShas);
         if ($decision === ReviewStatusHook::PASS) {
             return false;
         }

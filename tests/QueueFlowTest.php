@@ -3222,22 +3222,44 @@ final class QueueFlowTest extends TestCase
         self::assertStringContainsString((new Locale('en'))->t('result.review_status_missing'), $this->textsOfTopic());
     }
 
-    #[TestWith([false])]
-    #[TestWith([true])]
-    public function testOpencodeIncompletePublicationWarnsWithoutAnotherPrompt(bool $marked): void
+    #[TestWith(['C1 C2', null])]
+    #[TestWith(['C2', 'C1'])]
+    #[TestWith([null, 'unverified'])]
+    public function testOpencodeVerifiesSuccessfulPublicationWithoutAnotherPrompt(?string $published, ?string $warning): void
     {
         $sha = str_repeat('1', 40);
+        $marker = "<!-- coder:review run=logical sha=$sha -->";
         file_put_contents($this->root.'/ids', '["C1","C2"]');
-        $post = $marked ? str_replace('looks good', "<!-- coder:review run=logical sha=$sha --> C1", self::opencodePublish()) : self::opencodePublish();
+        $post = 'env GH_PAGER=cat timeout 10 '.str_replace('looks good', $marker.' C1', self::opencodePublish());
         $this->opencodeSessions(self::opencodeTurn($post));
         $this->bot = $this->makeBot(engine: Config::ENGINE_OPENCODE);
-        $runner = (new \ReflectionProperty(Bot::class, 'jobRunner'))->getValue($this->bot);
-        self::assertNull($runner->launchJob(100, 1, 'chat', 'review', null, 0, null, 'review', 0, idsPath: $this->root.'/ids', reviewShas: ['o/r#1' => $sha], reviewRun: 'logical'));
-        $this->finishJob();
+        file_put_contents($this->root.'/gh', <<<'SH'
+#!/bin/sh
+case "$2" in
+user) echo '{"login":"me"}';;
+repos/o/r/pulls/1/reviews*) cat "$(dirname "$0")/reviews";;
+*) exit 1;;
+esac
+SH);
+        chmod($this->root.'/gh', 0755);
+        $reviews = $published === null ? [] : [['user' => ['login' => 'me'], 'state' => 'APPROVED', 'commit_id' => $sha, 'body' => $marker.' '.$published]];
+        file_put_contents($this->root.'/reviews', json_encode($reviews, JSON_THROW_ON_ERROR));
+        $path = getenv('PATH');
+        putenv('PATH='.$this->root.':'.$path);
+        try {
+            $runner = (new \ReflectionProperty(Bot::class, 'jobRunner'))->getValue($this->bot);
+            self::assertNull($runner->launchJob(100, 1, 'chat', 'review', null, 0, null, 'review', 0, idsPath: $this->root.'/ids', reviewShas: ['o/r#1' => $sha], reviewRun: 'logical'));
+            $this->finishJob();
+        } finally {
+            putenv('PATH='.$path);
+        }
         self::assertSame(1, $this->launches());
         $locale = new Locale('en');
-        $warning = $marked ? $locale->t('result.review_verdicts_missing', ['ids' => 'C2']) : $locale->t('result.review_unverified');
-        self::assertStringContainsString($warning, $this->textsOfTopic());
+        $text = $this->textsOfTopic();
+        self::assertSame($warning === 'unverified', str_contains($text, $locale->t('result.review_unverified')));
+        self::assertSame($warning === 'C1', str_contains($text, $locale->t('result.review_verdicts_missing', ['ids' => 'C1'])));
+        self::assertStringNotContainsString($locale->t('result.review_verdicts_missing', ['ids' => 'C2']), $text);
+        self::assertStringNotContainsString($locale->t('result.review_status_missing'), $text);
     }
 
     #[TestWith([false])]

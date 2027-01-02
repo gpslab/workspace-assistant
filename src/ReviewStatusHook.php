@@ -680,7 +680,7 @@ final class ReviewStatusHook
      *
      * @return self::APPROVE|self::REQUEST_CHANGES|null
      */
-    public static function statusSet(TurnRecord $turn): ?string
+    public static function statusSet(TurnRecord $turn, bool $unwrap = false): ?string
     {
         $status = null;
         foreach ($turn->successfulCommands() as $command) {
@@ -689,10 +689,12 @@ final class ReviewStatusHook
                     $status = $note['state'];
                 }
             }
-            if (preg_match(self::STATUS_CMD_RE, $command, $m) === 1 || preg_match(self::STATUS_API_RE, $command, $m) === 1) {
-                $status = in_array(trim($m['state']), ['--approve', '-a', 'APPROVE'], true)
-                    ? self::APPROVE
-                    : self::REQUEST_CHANGES;
+            foreach ($unwrap ? PmGateHook::commands($command) : [$command] as $segment) {
+                if (preg_match(self::STATUS_CMD_RE, $segment, $m) === 1 || preg_match(self::STATUS_API_RE, $segment, $m) === 1) {
+                    $status = in_array(trim($m['state']), ['--approve', '-a', 'APPROVE'], true)
+                        ? self::APPROVE
+                        : self::REQUEST_CHANGES;
+                }
             }
         }
 

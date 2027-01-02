@@ -103,7 +103,7 @@ try {
 
     $publication = new ReviewPublication(new GhClient(), $markerRunId, (int) getenv(ReviewPublication::START_ENV));
     $scopedRetry = $shasFile !== '' && is_file($shasFile.'.retry');
-    $decision = $publication->decide($turn, ($input['stop_hook_active'] ?? false) === true || $scopedRetry, $ids, $forge, $markerShas, $scopedRetry);
+    $decision = $publication->decide($turn, ($input['stop_hook_active'] ?? false) === true || $scopedRetry, $ids, $forge, $markerShas);
     if ($decision === ReviewStatusHook::BLOCK && $publication->missing !== []) {
         try {
             ReviewCommitHook::writeRetry($shasFile, $publication->missing);
