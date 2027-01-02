@@ -64,6 +64,11 @@ final class ReviewPublicationTest extends TestCase
         self::assertSame('pass', $check->decide($invalid, false, null, 'github', $targets));
         $success = new TurnRecord([['command' => $post, 'status' => 'completed']], '🟢 Merge');
         self::assertSame('pass', $check->decide($success, false, ['C1', 'C2'], 'github', $targets));
+        $corrected = new TurnRecord([
+            ['command' => "gh api repos/o/r/pulls/2/reviews -f event=REQUEST_CHANGES -f commit_id=$sha", 'status' => 'completed'],
+            ['command' => $post, 'status' => 'completed'],
+        ], '🟢 Merge');
+        self::assertSame('pass', $check->decide($corrected, false, ['C2'], 'github', ['o/r#2' => $sha]));
         $conflict = new TurnRecord([['command' => str_replace('APPROVE', 'REQUEST_CHANGES', $post), 'status' => 'completed']], '🟢 Merge');
         $before = $reads;
         $valid = new TurnRecord([['command' => "gh api repos/o/r/pulls/2/reviews -f event=APPROVE -f body='$marker C1'", 'status' => 'completed']], '🟢 Merge');

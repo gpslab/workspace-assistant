@@ -41,7 +41,7 @@ final class ReviewPublication
             return $local;
         }
         // A successful POST (including a wrapped command) permits verification, never a retry.
-        $status = ReviewStatusHook::statusSet($turn) ?? ReviewStatusHook::statusSet($turn, unwrap: true);
+        $status = ReviewStatusHook::statusSet($turn, unwrap: true);
         $reply = ReviewStatusHook::verdict($turn->finalText);
         $ambiguous = str_contains($turn->finalText, '🟢') && str_contains($turn->finalText, '🔴');
         if ($ambiguous || ($status !== null && $status !== $reply)) {
