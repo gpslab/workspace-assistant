@@ -607,12 +607,15 @@ does not disable or drain an external Openronin service.
 **Pinned epic bases — deployment order.** Keep `CODER_MULTI_REPO_READY=0` during
 provisioning. Pause dispatch and drain all queued and in-flight SHA-less initial
 epic jobs with the old processes before switching. Never backfill from local HEAD.
-Deploy both issue prompts (#437) and SHA pinning (#438) to the Bot and workers,
-set the same `CODER_BASE_BRANCH=master` and restart both roles before enabling.
+Deploy the same release supporting both issue prompts and SHA pinning to the Bot
+and workers. Set the same `CODER_BASE_BRANCH` (default `master`) on both and
+restart both roles before enabling.
 Every routed repository's default branch must match; a mismatch blocks task and epic.
 
-**Automatic checkout refresh.** The timer supplies objects; it cannot guarantee
-freshness. On initial epic dispatch the Bot pins the remote base after dependencies
+**Pinned-base wait and operator-provisioned refresh.** The operator must set up
+the refresh timer below; Workspace Assistant never fetches external checkouts.
+The timer supplies objects but cannot guarantee freshness.
+On initial epic dispatch the Bot pins the remote base after dependencies
 merge. The worker automatically waits for that exact local commit for up to
 180 seconds (or `CODER_RUN_TIMEOUT` if shorter), not for HEAD to catch up. On
 timeout it releases the lease and retries after 60 seconds with the same pin,
@@ -620,11 +623,16 @@ without starting implementation on stale HEAD. Monitor timer failures and repeat
 timeouts. Keep the managed repository's object store refreshed too.
 
 For each external repository, substitute fixed, case-sensitive paths below.
+The examples use the default branch. Replace `refs/heads/master` with the full
+ref for `CODER_BASE_BRANCH` in the publisher, importer and remote verification
+(e.g. `refs/heads/main`). Keep the transfer names `export-master` and
+`master.bundle` unchanged. The disposable smoke test uses the original examples.
+
 Use a separate full, non-shallow trusted checkout with the correct authenticated
 origin. Only the publisher has network access and credentials. Give it a private
 publication directory outside both trees, writable only by it, with a dedicated
-worker-readable group (directory mode 2750). Publish only master history verified
-free of secrets, never configuration, credentials or other refs. Example publisher
+worker-readable group (directory mode 2750). Publish only base branch history
+verified free of secrets, never configuration, credentials or other refs. Example publisher
 script (Bash, run as the trusted account):
 
 ```bash
@@ -690,15 +698,15 @@ and verification otherwise. Only then should the operator enable
 `CODER_MULTI_REPO_READY=1`, restart affected processes, resume dispatch and
 run a control epic to confirm the issue prompt and pinned initial base.
 
-**Offline smoke test.** From the Workspace Assistant root with Composer dependencies
-installed, start Bash and paste just the importer function above (not its production
-invocation). This exercises the actual availability barrier with short deadlines
+**Offline smoke test.** From the Workspace Assistant root, start Bash and paste
+just the unmodified importer function above (not its production invocation).
+This exercises the actual availability barrier with short deadlines
 in two disposable repositories; the first stands in for remote master.
 
 ```bash
 (
     set -eu
-    autoload=$PWD/vendor/autoload.php
+    autoload=$PWD/bootstrap.php
     d=$(mktemp -d)
     trap 'rm -rf "$d"' EXIT
     a=$d/source b=$d/owner/repo
