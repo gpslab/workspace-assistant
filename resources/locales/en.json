@@ -262,6 +262,7 @@
     "result.changed_files": "— this run changed files: {count}",
     "result.empty": "(empty reply)",
     "result.git_failed": "— there are changes, but git failed: {error}",
+    "result.review_unverified": "⚠️ Review publication could not be verified. Check the PR before posting again.",
     "result.review_status_missing": "⚠️ The review status (Approve / Request changes) was not set in the PR — set it manually.",
     "result.review_verdicts_missing": "⚠️ The review body has no verdict on the cold reviewer findings: {ids} — check manually.",
     "result.tokens": "[tokens: in {input} · cache read {cache_read} · cache write {cache_write} · out {output}{cost}]",

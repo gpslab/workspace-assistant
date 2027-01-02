@@ -325,19 +325,19 @@ final class ReviewStatusHook
      *
      * @param list<string>|null $ids finding ids the review body must cover; null/[] — do not check
      */
-    public static function markMissing(string $stateDir, string $sessionId, TurnRecord $turn, ?array $ids): void
+    public static function markMissing(string $stateDir, string $sessionId, TurnRecord $turn, ?array $ids, bool $unverified = false): void
     {
         if ($stateDir === '' || $sessionId === '') {
             return;
         }
-        if (self::statusSatisfied($turn)) {
+        if (!$unverified && self::statusSatisfied($turn)) {
             self::writeIdsMarker($stateDir, $sessionId, self::missingIdsIn($turn, $ids ?? []));
 
             return;
         }
         $marker = self::markerPath($stateDir, $sessionId);
         @mkdir(dirname($marker), 0775, true);
-        @touch($marker);
+        @file_put_contents($marker, $unverified ? 'unverified' : '');
     }
 
     /**
@@ -369,6 +369,16 @@ final class ReviewStatusHook
             $body .= "\n".self::reviewBody($command);
         }
 
+        return self::missingInBody($body, $ids);
+    }
+
+    /**
+     * @param list<string> $ids
+     *
+     * @return list<string>
+     */
+    public static function missingInBody(string $body, array $ids): array
+    {
         return array_values(array_filter($ids, static fn (string $id): bool => preg_match(
             '/(?<![A-Za-z0-9_-])'.preg_quote($id, '/').'(?![0-9])/',
             $body,
@@ -670,7 +680,7 @@ final class ReviewStatusHook
      *
      * @return self::APPROVE|self::REQUEST_CHANGES|null
      */
-    private static function statusSet(TurnRecord $turn): ?string
+    public static function statusSet(TurnRecord $turn): ?string
     {
         $status = null;
         foreach ($turn->successfulCommands() as $command) {
@@ -841,12 +851,13 @@ final class ReviewStatusHook
     }
 
     /** Whether there is a "status not set" marker for the session; the marker is deleted. */
-    public static function consumeMarker(string $stateDir, string $sessionId): bool
+    public static function consumeMarker(string $stateDir, string $sessionId, ?bool &$unverified = null): bool
     {
         $path = self::markerPath($stateDir, $sessionId);
         if (!is_file($path)) {
             return false;
         }
+        $unverified = @file_get_contents($path) === 'unverified';
         @unlink($path);
 
         return true;

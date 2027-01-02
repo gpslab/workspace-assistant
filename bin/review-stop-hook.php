@@ -76,6 +76,7 @@ try {
     // bound to. Only a manual review carries the marker env; an epic review run keeps its `epic:` marker.
     $markerRunId = (string) getenv(ReviewStatusHook::MARKER_RUN_ENV);
     $markerShas = [];
+    $shasFile = '';
     if ($markerRunId !== '') {
         $shasFile = (string) getenv(ReviewCommitHook::SHAS_ENV);
         if ($shasFile !== '' && is_file($shasFile)) {
@@ -100,13 +101,22 @@ try {
         $turn = ReviewStatusHook::turnRecord($lines, ReviewStatusHook::replyOf($input));
     }
 
-    $decision = ReviewStatusHook::decideTurn($turn, ($input['stop_hook_active'] ?? false) === true, $ids, $markerRunId, $markerShas);
+    $publication = new ReviewPublication(new GhClient(), $markerRunId, (int) getenv(ReviewPublication::START_ENV));
+    $scopedRetry = $shasFile !== '' && is_file($shasFile.'.retry');
+    $decision = $publication->decide($turn, ($input['stop_hook_active'] ?? false) === true || $scopedRetry, $ids, $forge, $markerShas, $scopedRetry);
+    if ($decision === ReviewStatusHook::BLOCK && $publication->missing !== []) {
+        try {
+            ReviewCommitHook::writeRetry($shasFile, $publication->missing);
+        } catch (\Throwable) {
+            $decision = ReviewStatusHook::MISSING;
+        }
+    }
     $log("{$sessionId} {$decision}");
 
     if ($decision === ReviewStatusHook::BLOCK) {
-        echo json_encode(['decision' => 'block', 'reason' => ReviewStatusHook::reasonForTurnOrFallback($turn, $ids, static fn (\Throwable $e) => $log('reason error: '.$e->getMessage()), $forge, $markerRunId, $markerShas)], JSON_UNESCAPED_UNICODE);
+        echo json_encode(['decision' => 'block', 'reason' => ReviewStatusHook::reasonForTurnOrFallback($turn, $ids, static fn (\Throwable $e) => $log('reason error: '.$e->getMessage()), $forge, $markerRunId, $publication->missing ?: $markerShas).$publication->scope()], JSON_UNESCAPED_UNICODE);
     } elseif ($decision === ReviewStatusHook::MISSING) {
-        ReviewStatusHook::markMissing($stateDir, $sessionId, $turn, $ids);
+        $publication->markMissing($stateDir, $sessionId, $turn, $ids);
     }
 } catch (\Throwable $e) {
     $log('error: '.$e->getMessage());

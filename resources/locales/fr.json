@@ -262,6 +262,7 @@
     "result.changed_files": "— fichiers modifiés par cette exécution : {count}",
     "result.empty": "(réponse vide)",
     "result.git_failed": "— il y a des modifications, mais git a échoué : {error}",
+    "result.review_unverified": "⚠️ Publication de la relecture non confirmée. Vérifiez la PR avant de publier à nouveau.",
     "result.review_status_missing": "⚠️ Le statut de la relecture (Approve / Request changes) n'a pas été défini dans la PR — définissez-le à la main.",
     "result.review_verdicts_missing": "⚠️ Le corps de la relecture n'a pas de verdict sur les constats du relecteur à froid : {ids} — vérifiez à la main.",
     "result.tokens": "[tokens : entrée {input} · lecture du cache {cache_read} · écriture du cache {cache_write} · sortie {output}{cost}]",

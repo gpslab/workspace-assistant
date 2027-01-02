@@ -44,7 +44,11 @@ try {
     $shasFile = (string) getenv(ReviewCommitHook::SHAS_ENV);
     $shas = $shasFile !== '' ? ReviewCommitHook::readShas($shasFile) : [];
 
-    $reason = ReviewCommitHook::check($command, $shas);
+    $run = (string) getenv(ReviewStatusHook::MARKER_RUN_ENV);
+    $retry = $run !== '' && $shasFile !== '' && is_file($shasFile.'.retry')
+        ? new ReviewPublication(new GhClient(), $run, (int) getenv(ReviewPublication::START_ENV))
+        : null;
+    $reason = ReviewCommitHook::check($command, $shas, $retry, $retry === null ? [] : ReviewCommitHook::readShas($shasFile.'.retry'));
     if ($reason !== null) {
         $log('deny: '.$reason);
         echo PmGateHook::denyJson($reason);

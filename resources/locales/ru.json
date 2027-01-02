@@ -262,6 +262,7 @@
     "result.changed_files": "— файлов изменено этим запуском: {count}",
     "result.empty": "(пустой ответ)",
     "result.git_failed": "— изменения есть, но git упал: {error}",
+    "result.review_unverified": "⚠️ Не удалось подтвердить публикацию ревью. Проверьте PR перед повторной публикацией.",
     "result.review_status_missing": "⚠️ Статус ревью (Approve / Request changes) в PR не поставлен — поставь вручную.",
     "result.review_verdicts_missing": "⚠️ В теле ревью нет вердикта по находкам холодного ревьюера: {ids} — проверь вручную.",
     "result.tokens": "[токены: вход {input} · чтение кэша {cache_read} · запись кэша {cache_write} · выход {output}{cost}]",
