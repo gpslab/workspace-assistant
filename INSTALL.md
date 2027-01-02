@@ -604,18 +604,144 @@ duplicate ownership. Intake skips any issue whose latest job is `source=epic` �
 ended — so the orchestrator's own labels never admit (or retry) the issue as standalone work. The map
 does not disable or drain an external Openronin service.
 
-**Pinned epic bases — deployment order.** Pause new epic dispatch and drain queued and
-in-flight initial epic jobs without a pin before upgrading. Set the same
-`CODER_BASE_BRANCH` (default `master`) on the Bot and workers, restart them together,
-then resume dispatch. Each coder-routed repository's default branch must match this
-global setting; a mismatch blocks the task and epic. Never backfill from local HEAD.
+**Pinned epic bases — deployment order.** Keep `CODER_MULTI_REPO_READY=0` during
+provisioning. Pause dispatch and drain all queued and in-flight SHA-less initial
+epic jobs with the old processes before switching. Never backfill from local HEAD.
+Deploy the same release supporting both issue prompts and SHA pinning to the Bot
+and workers. Set the same `CODER_BASE_BRANCH` (default `master`) on both and
+restart both roles before enabling.
+Every routed repository's default branch must match; a mismatch blocks task and epic.
 
-Provision a credentialed refresh timer outside the worker for the managed repository
-and each `CODER_CHECKOUTS_DIR/owner/repo` checkout. Fetch the configured branch into
-the shared object store without resetting worktrees. Refresh within 180 seconds
-(or `CODER_RUN_TIMEOUT` if shorter). If the pinned commit is missing, the credential-free
-worker waits up to that limit, then releases the lease and retries after 60 seconds
-with the same pin. Check the refresh timer if checkout timeouts recur.
+**Pinned-base wait and operator-provisioned refresh.** The operator must set up
+the refresh timer below; Workspace Assistant never fetches external checkouts.
+The timer supplies objects but cannot guarantee freshness.
+On initial epic dispatch the Bot pins the remote base after dependencies
+merge. The worker automatically waits for that exact local commit for up to
+180 seconds (or `CODER_RUN_TIMEOUT` if shorter), not for HEAD to catch up. On
+timeout it releases the lease and retries after 60 seconds with the same pin,
+without starting implementation on stale HEAD. Monitor timer failures and repeated
+timeouts. Keep the managed repository's object store refreshed too.
+
+For each external repository, substitute fixed, case-sensitive paths below.
+The examples use the default branch. Replace `refs/heads/master` with the full
+ref for `CODER_BASE_BRANCH` in the publisher, importer and remote verification
+(e.g. `refs/heads/main`). Keep the transfer names `export-master` and
+`master.bundle` unchanged. The disposable smoke test uses the original examples.
+
+Use a separate full, non-shallow trusted checkout with the correct authenticated
+origin. Only the publisher has network access and credentials. Give it a private
+publication directory outside both trees, writable only by it, with a dedicated
+worker-readable group (directory mode 2750). Publish only base branch history
+verified free of secrets, never configuration, credentials or other refs. Example publisher
+script (Bash, run as the trusted account):
+
+```bash
+#!/bin/bash
+set -eu
+umask 027
+cd /srv/trusted/owner/repo
+out=/srv/bundles/owner/repo
+git fetch --no-tags origin refs/heads/master:refs/heads/export-master
+tmp=$(mktemp -d "$out/.publish.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+git bundle create "$tmp/master.bundle" refs/heads/export-master
+chmod 640 "$tmp/master.bundle"
+mv -f "$tmp/master.bundle" "$out/master.bundle"
+```
+
+Pre-provision a full standalone clone for that same repository at exactly
+`CODER_CHECKOUTS_DIR/owner/repo`. Run the importer **only as the worker OS user**
+with no credentials or network, never privileged Git in a worker tree. Use
+absolute physical paths and no concurrent writers to this main worktree.
+The private copy keeps verification and import on one published version.
+
+```bash
+#!/bin/bash
+set -eu
+refresh() (
+    set -eu
+    cd -P "$1"
+    test "$PWD" = "$1"
+    test "$(git rev-parse --show-toplevel)" = "$1"
+    test "$(git symbolic-ref HEAD)" = refs/heads/master
+    changes=$(git status --porcelain --untracked-files=all)
+    test -z "$changes"
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    cp "$2" "$tmp/input"
+    git bundle verify "$tmp/input"
+    ref=refs/heads/export-master
+    git -c protocol.allow=never -c protocol.file.allow=always fetch --no-tags --no-recurse-submodules "$tmp/input" "$ref"
+    tip=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+    git merge-base --is-ancestor HEAD "$tip"
+    git merge --ff-only "$tip"
+)
+refresh /srv/checkouts/owner/repo /srv/bundles/owner/repo/master.bundle
+```
+
+Example periodic timers in the respective accounts' crontabs (one pair per
+repository, separate private lock files). Run the publisher once first. Size the
+interval and timeouts so a complete cycle normally fits the worker wait budget.
+
+```cron
+* * * * * flock -n /srv/trusted/owner/repo.publish.lock timeout 50s /opt/refresh/publish-owner-repo
+* * * * * flock -n /srv/checkouts/owner/repo.import.lock timeout 50s /opt/refresh/import-owner-repo
+```
+
+Treat any failure, including divergence or a local branch ahead, as an operator
+alert. Inspect and reconcile offline; never reset, force or fall back to another
+checkout. Before enablement and after each dependency merge, compare the first
+field of `git ls-remote --exit-code origin refs/heads/master` in the trusted
+checkout with `git rev-parse HEAD` as the worker in the exact external checkout.
+Require successful commands and identical SHAs; investigate or repeat refresh
+and verification otherwise. Only then should the operator enable
+`CODER_MULTI_REPO_READY=1`, restart affected processes, resume dispatch and
+run a control epic to confirm the issue prompt and pinned initial base.
+
+**Offline smoke test.** From the Workspace Assistant root, start Bash and paste
+just the unmodified importer function above (not its production invocation).
+This exercises the actual availability barrier with short deadlines
+in two disposable repositories; the first stands in for remote master.
+
+```bash
+(
+    set -eu
+    autoload=$PWD/bootstrap.php
+    d=$(mktemp -d)
+    trap 'rm -rf "$d"' EXIT
+    a=$d/source b=$d/owner/repo
+    git init -q -b master "$a"
+    advance() {
+        git -C "$a" -c user.name=Smoke -c user.email=test@example.org commit -q --allow-empty -m next
+        pin=$(git -C "$a" rev-parse HEAD)
+        git -C "$a" branch -f export-master "$pin"
+        git -C "$a" bundle create "$d/master.bundle" refs/heads/export-master
+    }
+    probe() {
+        php -r 'require $argv[1];
+            $ok = GpsLab\WorkspaceAssistant\Coder\EpicBase::available(
+                $argv[2], $argv[3], (int) $argv[4], static function () {});
+            exit((int) $ok === (int) $argv[5] ? 0 : 1);' "$autoload" "$b" "$pin" "$1" "$2"
+    }
+    advance
+    git clone -q --no-local --single-branch -b master "$a" "$b"
+    advance
+    refresh "$b" "$d/master.bundle"
+    test "$(git -C "$b" rev-parse HEAD)" = "$pin"
+    probe 1 1
+    advance
+    (sleep 1; refresh "$b" "$d/master.bundle") &
+    importer=$!
+    probe 5 1                  # delayed import unblocks the wait
+    wait "$importer"
+    test "$(git -C "$b" rev-parse HEAD)" = "$pin"
+    previous=$pin
+    advance
+    probe 1 0                  # no import: must refuse
+    test "$(git -C "$b" rev-parse HEAD)" = "$previous"
+    echo "Refresh and barrier checks passed"
+)
+```
 
 **Migration.** The four `openronin:*` machine labels were renamed to `coder:*` (`do-it`,
 `in-progress`, `awaiting-answer`, `awaiting-action`). When deploying this change, rename those labels
