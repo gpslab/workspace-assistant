@@ -18,6 +18,24 @@ use PHPUnit\Framework\TestCase;
 
 final class FakeIntakeApi implements IntakeApi
 {
+    public bool $failNextLookup = false;
+    public string $sha = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    /** @var list<array{string,string,int}> */
+    public array $lookups = [];
+
+    public function publicationHead(string $repository, string $branch, int $timeoutSeconds): string
+    {
+        $this->lookups[] = [$repository, $branch, $timeoutSeconds];
+
+        if ($this->failNextLookup) {
+            $this->failNextLookup = false;
+
+            throw new \RuntimeException('private API details');
+        }
+
+        return $this->sha;
+    }
+
     /** @var array<string, list<array<string, mixed>>> */
     public array $issues = [];
     /** @var array<string, list<array<string, mixed>>> */
@@ -280,6 +298,7 @@ final class IntakeControllerTest extends TestCase
             $reactor,
             $git,
             $refreshAllowed,
+            'acme/one',
         );
     }
 
@@ -428,6 +447,7 @@ final class IntakeControllerTest extends TestCase
         $examined = $this->controller(['acme/allowed' => 'coder'], work: 20)->poll();
 
         self::assertSame(8, $examined);
+        self::assertSame([['acme/allowed', 'master', 1]], $this->api->lookups);
         self::assertCount(1, $this->store->jobs());
         $job = $this->store->jobs()[0];
         self::assertSame('acme/allowed', $job['repository']);
@@ -749,10 +769,10 @@ final class IntakeControllerTest extends TestCase
 
         $this->controller(['acme/one' => 'coder'], budget: 2, timeout: 1)->poll();
 
-        self::assertSame(['issues', 'events', 'content', 'events', 'content'], array_column($this->api->calls, 'kind'));
-        self::assertSame([1, 1, 1, 1, 1], array_column($this->api->calls, 'timeout'));
-        self::assertSame([1, 2], array_column($this->store->jobs(), 'issue_number'));
-        self::assertSame(['issue_number' => 2, 'page' => 1], $this->store->intakeCursor('acme/one'));
+        self::assertSame(['issues', 'events', 'content'], array_column($this->api->calls, 'kind'));
+        self::assertSame([1, 1, 1], array_column($this->api->calls, 'timeout'));
+        self::assertSame([1], array_column($this->store->jobs(), 'issue_number'));
+        self::assertSame(['issue_number' => 1, 'page' => 1], $this->store->intakeCursor('acme/one'));
     }
 
     public function testRequestTimeoutNeverCollapsesBelowTheFloorNearTheTickDeadline(): void
@@ -771,8 +791,60 @@ final class IntakeControllerTest extends TestCase
 
         self::assertSame(1, $this->controller(['acme/one' => 'coder'], work: 1, budget: 6, timeout: 5)->poll());
 
+        self::assertSame([['acme/one', 'master', 1]], $this->api->lookups);
         self::assertSame([5, 2, 2], array_column($this->api->calls, 'timeout'));
         self::assertCount(1, $this->store->jobs());
+    }
+
+    public function testLookupExceptionSkipsOnlyOneIssueAndRetriesNextScan(): void
+    {
+        $this->api->issues['acme/one'] = [self::issue(1), self::issue(2)];
+        $this->api->events['acme/one#1'] = [self::approval(7)];
+        $this->api->events['acme/one#2'] = [self::approval(8)];
+        $this->api->failNextLookup = true;
+        $controller = $this->controller(['acme/one' => 'coder']);
+        $log = $this->capturedLog(fn (): int => $controller->poll());
+        self::assertStringContainsString('publication base lookup failed', $log);
+        self::assertStringNotContainsString('private API details', $log);
+        self::assertSame([2], array_column($this->store->jobs(), 'issue_number'));
+        $this->now += 5;
+        $controller->poll();
+        self::assertSame([2, 1], array_column($this->store->jobs(), 'issue_number'));
+    }
+
+    public function testSlowTrustReadsLeaveInsufficientLookupBudget(): void
+    {
+        $this->api->issues['acme/one'] = [self::issue(1)];
+        $this->api->events['acme/one#1'] = [self::approval(7)];
+        $this->api->onCall = function (): void {
+            $this->now += 0.4;
+        };
+        $controller = $this->controller(['acme/one' => 'coder']);
+        $log = $this->capturedLog(fn (): int => $controller->poll());
+        self::assertStringContainsString('no budget for publication base lookup', $log);
+        self::assertSame([], $this->api->lookups);
+        self::assertSame([], $this->store->jobs());
+        $this->api->onCall = null;
+        $this->now += 5;
+        $controller->poll();
+        self::assertNotNull($this->store->latestIssueJob('acme/one', 1));
+    }
+
+    public function testInvalidBaseDefersTheSameEventAndActiveJobsSkipLookup(): void
+    {
+        $this->api->issues['acme/one'] = [self::issue(1)];
+        $this->api->events['acme/one#1'] = [self::approval(7)];
+        $controller = $this->controller(['acme/one' => 'coder']);
+        $this->api->sha = 'abc';
+        $controller->poll();
+        self::assertSame([], $this->store->jobs());
+        $this->api->sha = str_repeat('b', 40);
+        $this->now += 5;
+        $controller->poll();
+        $this->now += 5;
+        $controller->poll();
+        self::assertSame([['acme/one', 'master', 1], ['acme/one', 'master', 1]], $this->api->lookups);
+        self::assertSame($this->api->sha, $this->store->jobs()[0]['diagnostics']['base_head']);
     }
 
     public function testExplicitAuthorRetryCreatesFreshEventAndJobWithoutRevivingProcessedKeys(): void
@@ -784,6 +856,7 @@ final class IntakeControllerTest extends TestCase
         $first = $this->store->jobs()[0];
         $this->store->cancel($first['id'], 110, 'author');
 
+        $this->api->sha = str_repeat('c', 40);
         // Closed terminal issues are not retried by polling.
         $this->api->issues['acme/one'] = [self::issue(1, state: 'closed')];
         $this->now += 5;
@@ -796,6 +869,8 @@ final class IntakeControllerTest extends TestCase
         $controller->poll();
         self::assertCount(2, $this->store->jobs());
         $second = $this->store->jobs()[1];
+        self::assertSame(str_repeat('b', 40), $first['diagnostics']['base_head']);
+        self::assertSame(str_repeat('c', 40), $second['diagnostics']['base_head']);
         self::assertNotSame($first['id'], $second['id']);
         self::assertSame($first['id'], $second['diagnostics']['retry_of']);
         self::assertSame(['standalone-issue:1:label-event:9002'], $this->store->processedEventKeys($second['id']));
@@ -912,6 +987,17 @@ final class IntakeControllerTest extends TestCase
         self::assertCount(1, $this->store->jobs(), 'The job is still created.');
         self::assertSame([], $reactor->reactions, 'No reaction runs past the intake tick budget.');
         self::assertStringContainsString('coder intake reaction skipped for acme/one#1', $log);
+    }
+
+    public function testOtherRepositoryNeverRefreshesTheManagedCheckout(): void
+    {
+        $this->neutralizeGitConfigEnvironment();
+        [$work] = $this->seedStaleClone();
+        $this->api->issues['acme/two'] = [self::issue(1)];
+        $this->api->events['acme/two#1'] = [self::approval(7)];
+        $git = new GitManager($work, 30);
+        $this->controller(['acme/two' => 'coder'], git: $git, refreshAllowed: static fn (): bool => throw new \LogicException())->poll();
+        self::assertCount(1, $this->store->jobs());
     }
 
     public function testAdmitRefreshesTheSharedCheckoutBeforeEnqueueing(): void

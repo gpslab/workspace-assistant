@@ -114,6 +114,20 @@ final class GhClient implements Forge, IntakeApi
         );
     }
 
+    public function publicationHead(string $repository, string $branch, int $timeoutSeconds): string
+    {
+        [$owner, $name] = self::intakeRepository($repository);
+        $endpoint = "repos/{$owner}/{$name}/git/ref/heads/".rawurlencode($branch);
+        $result = $this->run(['gh', 'api', $endpoint], $timeoutSeconds);
+        $data = json_decode($result['stdout'], true);
+        if ($result['exit'] !== 0 || !is_array($data) || ($data['ref'] ?? null) !== 'refs/heads/'.$branch
+            || ($data['object']['type'] ?? null) !== 'commit' || !is_string($data['object']['sha'] ?? null)) {
+            throw new \RuntimeException('Cannot resolve the publication branch.');
+        }
+
+        return $data['object']['sha'];
+    }
+
     public function issueEvents(string $repository, int $issueNumber, int $timeoutSeconds): array
     {
         [$owner, $name] = self::intakeRepository($repository);

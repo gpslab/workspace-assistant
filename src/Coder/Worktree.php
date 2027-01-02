@@ -51,7 +51,7 @@ SHELL;
      *
      * @return array{path:string, branch:string, base_head:string, created:bool}
      */
-    public function prepare(int $jobId, int $issueNumber, ?string $storedBaseHead = null, ?\Closure $onTick = null, ?string $targetHead = null): array
+    public function prepare(int $jobId, int $issueNumber, ?string $storedBaseHead = null, ?\Closure $onTick = null, ?string $targetHead = null, ?string $initialPin = null): array
     {
         $path = $this->root.'/job-'.$jobId;
         $branch = self::branch($jobId);
@@ -86,6 +86,9 @@ SHELL;
                 throw new \RuntimeException('An existing coder worktree cannot resume without its base head.');
             }
             $baseHead = $storedBaseHead;
+        }
+        if ($initialPin !== null && $this->git($path, ['rev-parse', 'HEAD'], $onTick) !== $initialPin) {
+            throw new PinnedBaseUnavailable("Worktree HEAD does not match pinned base {$initialPin}.", PinnedBaseUnavailable::MISMATCH);
         }
         if ($targetHead !== null) {
             // Adopt a foreign (human-pushed) head: reset the deterministic branch to it and re-scope the

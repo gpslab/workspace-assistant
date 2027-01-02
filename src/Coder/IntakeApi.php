@@ -7,6 +7,8 @@ namespace GpsLab\WorkspaceAssistant\Coder;
 /** Read-only GitHub issue and issue-event queries used by standalone intake. */
 interface IntakeApi
 {
+    public function publicationHead(string $repository, string $branch, int $timeoutSeconds): string;
+
     /** @return list<array<string, mixed>> */
     public function openIssues(string $repository, int $page, int $perPage, int $timeoutSeconds): array;
 

@@ -218,6 +218,7 @@ final class Bot implements LoopControl
                 new CoderStore($config->stateDir),
                 $github,
                 git: $this->git,
+                managedRepository: $config->forgeRepo,
                 refreshAllowed: fn (): bool => $this->config->autoCommit && $this->db->queueRunning() === [] && $this->db->queueHead() === null,
             )
             : null);

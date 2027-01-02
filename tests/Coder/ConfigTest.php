@@ -83,6 +83,24 @@ final class ConfigTest extends TestCase
         self::assertSame(1, $this->config('CODER_WORKERS=0')->workers);
     }
 
+    public function testPinnedBaseTimeoutDefaultsToFiveMinutes(): void
+    {
+        self::assertSame(300, $this->config('')->pinnedBaseTimeoutSeconds);
+    }
+
+    public function testPinnedBaseTimeoutIsReadFromTheCoderEnv(): void
+    {
+        self::assertSame(60, $this->config('CODER_PINNED_BASE_TIMEOUT_SECONDS=60')->pinnedBaseTimeoutSeconds);
+    }
+
+    public function testNonPositivePinnedBaseTimeoutIsRejected(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('CODER_PINNED_BASE_TIMEOUT_SECONDS must be a positive integer.');
+
+        $this->config('CODER_PINNED_BASE_TIMEOUT_SECONDS=0');
+    }
+
     public function testConcurrencyLimitsDefaultToUnlimited(): void
     {
         $config = $this->config('');

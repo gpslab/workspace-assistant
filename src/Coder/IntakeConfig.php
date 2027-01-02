@@ -16,6 +16,7 @@ final readonly class IntakeConfig
         public int $tickBudgetSeconds = 30,
         public int $workBudget = 4,
         public int $requestTimeoutSeconds = 10,
+        public string $baseBranch = 'master',
     ) {
         if ($pollSeconds < 1 || $tickBudgetSeconds < 1 || $workBudget < 1 || $requestTimeoutSeconds < 1) {
             throw new \InvalidArgumentException('Coder intake intervals, budgets and timeouts must be positive.');
@@ -46,6 +47,7 @@ final readonly class IntakeConfig
             tickBudgetSeconds: $tickBudgetSeconds,
             workBudget: min(100, max(1, (int) $env->get('CODER_INTAKE_WORK_BUDGET', '4'))),
             requestTimeoutSeconds: $requestTimeoutSeconds,
+            baseBranch: Publication\Config::fromEnv($env)->baseBranch,
         );
     }
 }

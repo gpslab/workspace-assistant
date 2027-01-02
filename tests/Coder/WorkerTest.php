@@ -258,6 +258,117 @@ final class WorkerTest extends TestCase
         self::assertDirectoryDoesNotExist($this->checkoutsDir.'/example/repo');
     }
 
+    public function testInitialStandaloneJobTimesOutWaitingForThePinnedBaseWithoutStartingTheEngine(): void
+    {
+        // A full SHA that is not in the checkout: the worker must wait for it, time out, and fail with
+        // an explicit diagnostic instead of falling back to HEAD or starting the engine.
+        // A promisor could supply the missing commit, but only an operator may fetch it.
+        $this->seedOrigin();
+        $missing = $this->pushRemoteBase();
+        $this->git($this->repository, ['config', 'remote.origin.promisor', 'true']);
+        $this->git($this->repository, ['config', 'remote.origin.partialclonefilter', 'blob:none']);
+        $upload = $this->root.'/upload-pack';
+        file_put_contents($upload, '#!/bin/sh'."\n".'touch "$0.called"'."\n".'exec git-upload-pack "$@"'."\n");
+        chmod($upload, 0700);
+        $this->git($this->repository, ['config', 'remote.origin.uploadpack', $upload]);
+        $id = $this->enqueueStandalonePinned($missing);
+
+        $result = $this->worker(pinnedBaseTimeoutSeconds: 1)->runNext();
+
+        self::assertFileDoesNotExist($upload.'.called');
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status, (string) ($result->details['error'] ?? ''));
+        self::assertStringContainsString('pinned base commit', (string) ($result->details['error'] ?? ''));
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::FAILED, $job['state']);
+        self::assertSame('pinned_base_timeout', $job['diagnostics']['failure']['reason'] ?? null);
+        self::assertFileDoesNotExist($this->worktreeDir.'/job-'.$id.'/coder.txt', 'the engine must not start for a missing pinned base');
+    }
+
+    public function testInitialStandaloneJobWaitHonoursCancellation(): void
+    {
+        // A missing base keeps the worker waiting; a cancellation must abort the wait, not hang it. The
+        // clock is the only seam into the wait loop, so the cancellation is injected from there.
+        $id = $this->enqueueStandalonePinned(str_repeat('d', 40));
+        $start = microtime(true);
+        $cancelled = false;
+        $clock = function () use (&$cancelled, $start, $id): int {
+            if (!$cancelled && microtime(true) - $start >= 0.2) {
+                $cancelled = true;
+                $this->store->cancel($id, reason: 'author');
+            }
+
+            return time();
+        };
+
+        $result = $this->worker(leaseSeconds: 3, clock: $clock)->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::CANCELLED, $result->status, (string) ($result->details['error'] ?? ''));
+        self::assertSame(Store::CANCELLED, $this->store->job($id)['state'] ?? null);
+    }
+
+    public function testInitialStandaloneJobWaitKeepsTheLeaseAliveUntilTheBaseArrives(): void
+    {
+        // The pinned base is imported later than the lease duration: the wait must heartbeat to keep the
+        // lease alive, then prepare from the imported base and succeed. Without heartbeats the lease
+        // would expire before the import and the run would abort.
+        $this->seedOrigin();
+        $base = $this->pushRemoteBase();
+
+        $id = $this->enqueueStandalonePinned($base);
+
+        $start = microtime(true);
+        $fetched = false;
+        $clock = function () use (&$fetched, $start): int {
+            if (!$fetched && microtime(true) - $start >= 3.0) {
+                $fetched = true;
+                $this->git($this->repository, ['fetch', '-q', 'origin', 'master']);
+            }
+
+            return time();
+        };
+
+        $result = $this->worker(leaseSeconds: 2, pinnedBaseTimeoutSeconds: 15, clock: $clock)->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $result->status, (string) ($result->details['error'] ?? ''));
+        self::assertSame($base, $this->git($result->worktree, ['rev-parse', 'HEAD^']), 'the worktree is prepared from the pinned base, not the stale checkout HEAD');
+    }
+
+    public function testStandaloneRejectsLeftoverBranchEvenWhenPinIsAvailable(): void
+    {
+        $this->seedOrigin();
+        $base = $this->pushRemoteBase();
+        $this->git($this->repository, ['fetch', '-q', 'origin', 'master']);
+        $id = $this->enqueueStandalonePinned($base);
+        $branch = Worktree::branch($id);
+        $this->git($this->repository, ['branch', $branch, $this->baseHead]);
+        $result = $this->worker()->runNext();
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status);
+        self::assertSame('pinned_base_mismatch', $result->details['failure']['reason'] ?? null);
+        self::assertSame(realpath($this->worktreeDir).'/job-'.$id, $this->store->job($id)['cleanup_path'] ?? null);
+        self::assertSame($this->baseHead, $this->git($this->repository, ['rev-parse', $branch]));
+        self::assertFileDoesNotExist($this->worktreeDir.'/job-'.$id.'/coder.txt');
+    }
+
+    public function testLegacyStandaloneJobWithoutAPinnedBaseStillRunsOnHead(): void
+    {
+        // A pre-pinning standalone job (no base_head) must still run: the legacy SHA-less queue drains on HEAD.
+        $id = $this->store->enqueue('example/repo', 'coder/issue-1', 1, diagnostics: [
+            'prompt' => 'Implement the fixture',
+        ]);
+
+        $result = $this->worker()->runNext();
+
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::PUBLICATION_REQUESTED, $result->status, (string) ($result->details['error'] ?? ''));
+        self::assertSame($this->baseHead, $this->git($result->worktree, ['rev-parse', 'HEAD^']), 'the legacy job prepares from the checkout HEAD');
+    }
+
     public function testEngineCannotUseInheritedForgeCliConfiguration(): void
     {
         $credential = 'dummy-fixture-credential';
@@ -3723,6 +3834,13 @@ final class WorkerTest extends TestCase
         return $bin;
     }
 
+    private function enqueueStandalonePinned(string $baseHead): int
+    {
+        return $this->store->enqueue('example/repo', 'coder/issue-1', 1, diagnostics: [
+            'prompt' => 'Implement the fixture', 'base_head' => $baseHead, 'publication_base' => 'master',
+        ]);
+    }
+
     /** @return \Closure(string):AgentRunner */
     private function retryableDiagnosis(string $reason = 'a missing import'): \Closure
     {
@@ -3894,7 +4012,7 @@ final class WorkerTest extends TestCase
         self::assertCount($before, $this->transport->writes(), 'No GitHub write may happen before rejection.');
     }
 
-    private function worker(?Store $store = null, string $mode = 'write', int $leaseSeconds = 300, ?string $worktreeDir = null, ?\Closure $clock = null, ?\Closure $diagnosis = null, string $baseBranch = 'master', string $engine = 'claude'): Worker
+    private function worker(?Store $store = null, string $mode = 'write', int $leaseSeconds = 300, ?string $worktreeDir = null, ?\Closure $clock = null, ?\Closure $diagnosis = null, string $baseBranch = 'master', string $engine = 'claude', int $pinnedBaseTimeoutSeconds = 300): Worker
     {
         $diagnosis ??= fn (string $worktree): AgentRunner => new RecordingDiagnosisRunner(
             $this->logDir,
@@ -3902,7 +4020,7 @@ final class WorkerTest extends TestCase
         );
 
         return new Worker(
-            $this->config($leaseSeconds, $worktreeDir, baseBranch: $baseBranch, engine: $engine),
+            $this->config($leaseSeconds, $worktreeDir, baseBranch: $baseBranch, engine: $engine, pinnedBaseTimeoutSeconds: $pinnedBaseTimeoutSeconds),
             $store ?? $this->store,
             fn (string $worktree): FakeCoderRunner => new FakeCoderRunner($worktree, $this->stateDir, $this->logDir, $mode),
             clock: $clock,
@@ -3924,6 +4042,7 @@ final class WorkerTest extends TestCase
         string $codexHome = '',
         string $codexModel = '',
         string $baseBranch = 'master',
+        int $pinnedBaseTimeoutSeconds = 300,
     ): Config {
         return new Config(
             repository: $this->repository,
@@ -3947,6 +4066,7 @@ final class WorkerTest extends TestCase
             baseBranch: $baseBranch,
             checkoutsDir: $this->checkoutsDir,
             forgeRepo: 'example/repo',
+            pinnedBaseTimeoutSeconds: $pinnedBaseTimeoutSeconds,
         );
     }
 
@@ -3983,6 +4103,21 @@ final class WorkerTest extends TestCase
     private function pushOriginMaster(): void
     {
         $this->git($this->repository, ['push', '-q', 'origin', 'master']);
+    }
+
+    /** Push a post-dependency commit onto the seeded origin and return its full SHA, leaving the managed checkout on the stale base. */
+    private function pushRemoteBase(): string
+    {
+        $pusher = $this->root.'/pusher';
+        $this->git($this->root, ['clone', '-q', $this->root.'/origin.git', $pusher]);
+        $this->git($pusher, ['config', 'user.name', 'Pusher']);
+        $this->git($pusher, ['config', 'user.email', 'pusher@example.test']);
+        file_put_contents($pusher.'/base.txt', "base\n");
+        $this->git($pusher, ['add', '-A']);
+        $this->git($pusher, ['commit', '-q', '-m', 'Post-dependency base']);
+        $this->git($pusher, ['push', '-q', 'origin', 'master']);
+
+        return $this->git($pusher, ['rev-parse', 'HEAD']);
     }
 
     /** @param list<string> $arguments */
