@@ -757,7 +757,7 @@ final class JobRunner implements JobLauncher, RunControl
         if ($decision === ReviewStatusHook::MISSING) {
             // This turn IS the repeat and left the status missing too: release the run with the marker
             // and let the reply carry the warning — a repeated turn is never asked a third time.
-            ReviewStatusHook::markMissing($this->config->stateDir, $claude->sessionId, $turn, $ids, $publication->checked);
+            $publication->markMissing($this->config->stateDir, $claude->sessionId, $turn, $ids);
             Log::line('review status check: the repeated turn released without a matching review status, session '.$claude->sessionId);
 
             return false;
@@ -808,14 +808,14 @@ final class JobRunner implements JobLauncher, RunControl
                 throw $e;
             }
 
-            ReviewStatusHook::markMissing($this->config->stateDir, $claude->sessionId, $turn, $ids, $publication->checked);
+            $publication->markMissing($this->config->stateDir, $claude->sessionId, $turn, $ids);
             Log::line('review status check: the repeat did not start: '.$e->getMessage());
 
             return false;
         }
 
         if ($error !== null) {
-            ReviewStatusHook::markMissing($this->config->stateDir, $claude->sessionId, $turn, $ids, $publication->checked);
+            $publication->markMissing($this->config->stateDir, $claude->sessionId, $turn, $ids);
             Log::line('review status check: the repeat did not start: '.$error);
 
             return false;

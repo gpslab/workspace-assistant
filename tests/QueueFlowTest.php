@@ -3260,7 +3260,7 @@ SH);
             $prompt = implode("\n", $this->argvOfLaunch(1));
             self::assertStringContainsString("o/r#2: <!-- coder:review run=$run sha=$sha -->", $prompt);
             self::assertStringNotContainsString('o/r#1', $prompt);
-            self::assertStringContainsString((new Locale('en'))->t('result.review_unverified'), $this->textsOfTopic());
+            self::assertStringContainsString((new Locale('en'))->t('result.review_status_missing'), $this->textsOfTopic());
         } finally {
             putenv('PATH='.$path);
         }

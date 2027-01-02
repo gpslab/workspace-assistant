@@ -14,7 +14,10 @@ final class ReviewPublication
     /** @var array<string,string> */
     public array $missing = [];
 
-    public bool $checked = false;
+    private bool $unverified = false;
+
+    /** @var list<string> */
+    private array $missingIds = [];
 
     public function __construct(
         private readonly GhClient $gh,
@@ -29,23 +32,26 @@ final class ReviewPublication
      */
     public function decide(TurnRecord $turn, bool $repeated, ?array $ids, string $forge, array $targets): string
     {
-        $this->checked = false;
+        $this->unverified = false;
+        $this->missingIds = [];
         $this->missing = [];
         $local = ReviewStatusHook::decideTurn($turn, $repeated, $ids, $this->run, $targets);
         $targets = ReviewCommitHook::normalize($targets);
-        if ($local === ReviewStatusHook::PASS || $forge !== Config::FORGE_GITHUB || $this->run === '' || $targets === []) {
+        if ($local === ReviewStatusHook::PASS || $forge !== Config::FORGE_GITHUB || $this->run === '' || $targets === [] || ReviewStatusHook::statusSet($turn) !== null) {
             return $local;
         }
-        $this->checked = true;
         try {
             [$missing, $bodies, $states] = $this->lookup($targets);
         } catch (\Throwable) {
+            $this->unverified = true;
+
             return ReviewStatusHook::MISSING;
         }
         $reply = ReviewStatusHook::verdict($turn->finalText);
-        if (ReviewStatusHook::statusSet($turn) !== null || ReviewStatusHook::markerError($turn, $this->run, $targets) !== null
-            || count($states) > 1 || ($states !== [] && !isset($states[$reply ?? '']))
+        if (count($states) > 1 || ($states !== [] && !isset($states[$reply ?? '']))
             || (str_contains($turn->finalText, '🟢') && str_contains($turn->finalText, '🔴'))) {
+            $this->unverified = true;
+
             return ReviewStatusHook::MISSING;
         }
         if ($missing !== []) {
@@ -54,8 +60,23 @@ final class ReviewPublication
             return $local;
         }
 
-        return $reply !== null && ReviewStatusHook::missingInBody(implode("\n", $bodies), $ids ?? []) === []
-            ? ReviewStatusHook::PASS : ReviewStatusHook::MISSING;
+        $this->missingIds = ReviewStatusHook::missingInBody(implode("\n", $bodies), $ids ?? []);
+
+        return $this->missingIds === [] ? ReviewStatusHook::PASS : ReviewStatusHook::MISSING;
+    }
+
+    /** @param list<string>|null $ids */
+    public function markMissing(string $stateDir, string $sessionId, TurnRecord $turn, ?array $ids): void
+    {
+        if ($stateDir === '' || $sessionId === '') {
+            return;
+        }
+        if ($this->missingIds !== []) {
+            ReviewStatusHook::writeIdsMarker($stateDir, $sessionId, $this->missingIds);
+
+            return;
+        }
+        ReviewStatusHook::markMissing($stateDir, $sessionId, $turn, $ids, $this->unverified);
     }
 
     public function scope(): string

@@ -102,7 +102,7 @@ try {
     }
 
     $publication = new ReviewPublication(new GhClient(), $markerRunId, (int) getenv(ReviewPublication::START_ENV));
-    $decision = $publication->decide($turn, ($input['stop_hook_active'] ?? false) === true || is_file($shasFile.'.retry'), $ids, $forge, $markerShas);
+    $decision = $publication->decide($turn, ($input['stop_hook_active'] ?? false) === true || ($shasFile !== '' && is_file($shasFile.'.retry')), $ids, $forge, $markerShas);
     if ($decision === ReviewStatusHook::BLOCK && $publication->missing !== []) {
         try {
             ReviewCommitHook::writeRetry($shasFile, $publication->missing);
@@ -115,7 +115,7 @@ try {
     if ($decision === ReviewStatusHook::BLOCK) {
         echo json_encode(['decision' => 'block', 'reason' => ReviewStatusHook::reasonForTurnOrFallback($turn, $ids, static fn (\Throwable $e) => $log('reason error: '.$e->getMessage()), $forge, $markerRunId, $publication->missing ?: $markerShas).$publication->scope()], JSON_UNESCAPED_UNICODE);
     } elseif ($decision === ReviewStatusHook::MISSING) {
-        ReviewStatusHook::markMissing($stateDir, $sessionId, $turn, $ids, $publication->checked);
+        $publication->markMissing($stateDir, $sessionId, $turn, $ids);
     }
 } catch (\Throwable $e) {
     $log('error: '.$e->getMessage());

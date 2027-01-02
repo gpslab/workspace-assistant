@@ -59,7 +59,7 @@ final class ReviewPublicationTest extends TestCase
         self::assertSame('missing', $check->decide(new TurnRecord($turn->shellCalls, '🔴 Changes'), false, null, 'github', $targets));
         self::assertSame('missing', $check->decide(new TurnRecord($turn->shellCalls, '🟢 Merge / 🔴 Changes'), false, null, 'github', $targets));
         $invalid = new TurnRecord([['command' => 'gh api repos/o/r/pulls/2/reviews -f event=APPROVE -f body=invalid', 'status' => 'completed']], '🟢 Merge');
-        self::assertSame('missing', $check->decide($invalid, false, null, 'github', $targets));
+        self::assertSame('block', $check->decide($invalid, false, null, 'github', $targets));
         $independent = new ReviewPublication($gh, 'new-run', 1700000000);
         self::assertSame('block', $independent->decide($turn, false, null, 'github', $targets));
         self::assertSame($targets, $independent->missing);
