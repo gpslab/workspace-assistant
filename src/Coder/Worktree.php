@@ -132,17 +132,6 @@ SHELL;
     }
 
     /**
-     * Whether a commit is present in the checkout's object store, without resolving any ref. The worker
-     * polls this while waiting for the deployment's checkout refresh to import a pinned base commit.
-     *
-     * @param \Closure():void|null $onTick
-     */
-    public function hasCommit(string $commit, ?\Closure $onTick = null): bool
-    {
-        return Process::run(['git', 'cat-file', '-e', $commit.'^{commit}'], $this->repository, 30, $this->environment, $onTick)['exit'] === 0;
-    }
-
-    /**
      * Reset the checked-out deterministic branch to a foreign head that the controller already fetched
      * into the shared object store. The commit must be resolvable by its SHA; the caller re-scopes the
      * diff base to the same head, so the foreign commits are never re-validated by reconcile().

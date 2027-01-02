@@ -19,9 +19,6 @@ use GpsLab\WorkspaceAssistant\SystemPrompt;
 /** Explicit one-job worker. It has no polling daemon and performs no forge writes. */
 final class Worker
 {
-    /** How often the pinned-base wait re-checks the checkout between heartbeats. */
-    private const int PINNED_BASE_POLL_USEC = 1_000_000;
-
     /** @var \Closure(string):AgentRunner */
     private readonly \Closure $runnerFactory;
     /** @var \Closure(string):AgentRunner */
@@ -220,7 +217,10 @@ final class Worker
                 && $job['source'] === Store::SOURCE_STANDALONE && !$isFixRun
                 && self::nullableString($job['current_head']) === null && $targetHead === null;
             if ($initialPin) {
-                $this->awaitPinnedBase($job, $worktrees, $baseHead, $tick);
+                $seconds = $this->config->pinnedBaseTimeoutSeconds;
+                if (!PinnedBase::available($this->checkout($job), $baseHead, $seconds, $tick, probeIntervalUsec: 1_000_000)) {
+                    throw new PinnedBaseUnavailable("The coder task {$this->taskLabel($job)} could not start: the pinned base commit {$baseHead} is not available in the local checkout after {$seconds}s; the checkout refresh has not imported it.");
+                }
             } else {
                 $baseHead = $this->fixRunResumeBaseHead($job, $baseHead, $tick);
             }
@@ -228,10 +228,10 @@ final class Worker
             if ($initialEpic) {
                 $baseUnavailable = true;
                 $baseHead = self::nullableString($diagnostics['initial_base_head'] ?? null);
-                if ($isFixRun || $baseHead === null || !EpicBase::valid($baseHead)) {
+                if ($isFixRun || $baseHead === null || !PinnedBase::valid($baseHead)) {
                     throw new \RuntimeException('Missing valid epic base commit; refusing to prepare from HEAD.');
                 }
-                if (!EpicBase::available($this->checkout($job), $baseHead, min(180, $this->config->runTimeout), $tick)) {
+                if (!PinnedBase::available($this->checkout($job), $baseHead, min(180, $this->config->runTimeout), $tick)) {
                     $diagnostics['error'] = "Timed out waiting for pinned epic base commit {$baseHead} in {$job['repository']}.";
                     $diagnostics['failure'] = ['class' => Failure::ENVIRONMENTAL, 'reason' => 'checkout_refresh'];
 
@@ -1183,34 +1183,6 @@ final class Worker
         }
 
         return strtolower($current);
-    }
-
-    /**
-     * Wait for the pinned base commit to appear in the checkout's object store before the first
-     * prepare. The wait is bounded, keeps the lease alive (heartbeat) and aborts on cancellation; on
-     * timeout it fails with an explicit diagnostic instead of starting the engine from a stale HEAD.
-     *
-     * @param array<string, mixed> $job
-     */
-    private function awaitPinnedBase(array $job, Worktree $worktrees, string $commit, \Closure $tick): void
-    {
-        $deadline = ($this->clock)() + $this->config->pinnedBaseTimeoutSeconds;
-        while (true) {
-            if ($worktrees->hasCommit($commit, $tick)) {
-                return;
-            }
-            $tick();
-            if (($this->clock)() >= $deadline) {
-                throw new PinnedBaseUnavailable("The coder task {$this->taskLabel($job)} could not start: the pinned base commit {$commit} is not available in the local checkout after {$this->config->pinnedBaseTimeoutSeconds}s; ".'the checkout refresh has not imported it.');
-            }
-            // Very short leases need intermediate heartbeats even between one-second Git probes.
-            $slice = $this->config->leaseSeconds <= 3 ? 100_000 : self::PINNED_BASE_POLL_USEC;
-            for ($remaining = self::PINNED_BASE_POLL_USEC; $remaining > $slice; $remaining -= $slice) {
-                usleep($slice);
-                $tick();
-            }
-            usleep($remaining);
-        }
     }
 
     /**

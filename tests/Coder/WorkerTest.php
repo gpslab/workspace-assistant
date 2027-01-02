@@ -262,10 +262,20 @@ final class WorkerTest extends TestCase
     {
         // A full SHA that is not in the checkout: the worker must wait for it, time out, and fail with
         // an explicit diagnostic instead of falling back to HEAD or starting the engine.
-        $missing = str_repeat('c', 40);
+        // A promisor could supply the missing commit, but only an operator may fetch it.
+        $this->seedOrigin();
+        $missing = $this->pushRemoteBase();
+        $this->git($this->repository, ['config', 'remote.origin.promisor', 'true']);
+        $this->git($this->repository, ['config', 'remote.origin.partialclonefilter', 'blob:none']);
+        $upload = $this->root.'/upload-pack';
+        file_put_contents($upload, '#!/bin/sh'."\n".'touch "$0.called"'."\n".'exec git-upload-pack "$@"'."\n");
+        chmod($upload, 0700);
+        $this->git($this->repository, ['config', 'remote.origin.uploadpack', $upload]);
         $id = $this->enqueueStandalonePinned($missing);
 
         $result = $this->worker(pinnedBaseTimeoutSeconds: 1)->runNext();
+
+        self::assertFileDoesNotExist($upload.'.called');
 
         self::assertNotNull($result);
         self::assertSame(LocalResult::FAILED, $result->status, (string) ($result->details['error'] ?? ''));
@@ -293,7 +303,7 @@ final class WorkerTest extends TestCase
             return time();
         };
 
-        $result = $this->worker(clock: $clock)->runNext();
+        $result = $this->worker(leaseSeconds: 3, clock: $clock)->runNext();
 
         self::assertNotNull($result);
         self::assertSame(LocalResult::CANCELLED, $result->status, (string) ($result->details['error'] ?? ''));

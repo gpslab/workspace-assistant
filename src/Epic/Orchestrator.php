@@ -4,9 +4,9 @@ declare(strict_types=1);
 
 namespace GpsLab\WorkspaceAssistant\Epic;
 
-use GpsLab\WorkspaceAssistant\Coder\EpicBase;
 use GpsLab\WorkspaceAssistant\Coder\EpicFixRunPrompt;
 use GpsLab\WorkspaceAssistant\Coder\IssuePrompt;
+use GpsLab\WorkspaceAssistant\Coder\PinnedBase;
 use GpsLab\WorkspaceAssistant\Coder\Routing;
 use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Database;
@@ -599,7 +599,7 @@ final class Orchestrator
         if ($number === null || $this->coderStore?->hasActiveEpicJob($repository, $number) === true) {
             return;
         }
-        if (!EpicBase::valid($oid)) {
+        if (!PinnedBase::valid($oid)) {
             throw new \RuntimeException("Missing valid base commit for {$repository}:{$this->coderBaseBranch}.");
         }
         $prompt = $this->issuePrompt($repository, $number);

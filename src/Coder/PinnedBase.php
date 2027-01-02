@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace GpsLab\WorkspaceAssistant\Coder;
 
 /** Immutable dispatch pin, distinct from the evolving worktree base_head. */
-final class EpicBase
+final class PinnedBase
 {
     public static function valid(string $oid): bool
     {
@@ -13,7 +13,7 @@ final class EpicBase
     }
 
     /** @param \Closure():void $tick */
-    public static function available(string $checkout, string $oid, int $seconds, \Closure $tick): bool
+    public static function available(string $checkout, string $oid, int $seconds, \Closure $tick, int $probeIntervalUsec = 250_000): bool
     {
         $deadline = hrtime(true) + $seconds * 1_000_000_000;
         $environment = ExecutionEnvironment::sanitize();
@@ -24,7 +24,12 @@ final class EpicBase
             if ($probe['exit'] === 0 && trim($probe['stdout']) === 'commit') {
                 return true;
             }
-            usleep(250_000);
+            // Keep short leases alive and notice cancellation between local Git probes.
+            $nextProbe = min($deadline, hrtime(true) + $probeIntervalUsec * 1000);
+            while (($remaining = $nextProbe - hrtime(true)) > 0) {
+                usleep(min(250_000, (int) ceil($remaining / 1000)));
+                $tick();
+            }
         } while (hrtime(true) < $deadline);
         $tick();
 
