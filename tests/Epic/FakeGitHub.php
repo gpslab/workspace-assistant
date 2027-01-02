@@ -18,6 +18,8 @@ final class FakeGitHub implements Forge
     public array $master = [];
     /** @var array<string, string> repo => default branch head SHA */
     public array $masterOid = [];
+    /** @var array<string, string> */
+    public array $masterBranch = [];
     /** @var array<string, list<array{id: int, url: string, workflow: string}>> */
     public array $failedRuns = [];
     public bool $rerunFails = false;
@@ -142,7 +144,7 @@ final class FakeGitHub implements Forge
             throw new ForgeNotFound($repo, $repo, "repository {$repo} not found");
         }
 
-        return ['state' => $this->master[$repo] ?? 'SUCCESS', 'oid' => $this->masterOid[$repo] ?? 'sha-'.$repo, 'branch' => 'master'];
+        return ['state' => $this->master[$repo] ?? 'SUCCESS', 'oid' => $this->masterOid[$repo] ?? sha1($repo), 'branch' => $this->masterBranch[$repo] ?? 'master'];
     }
 
     public function issueContent(string $repository, int $issueNumber, int $timeoutSeconds): array

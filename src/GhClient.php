@@ -786,7 +786,7 @@ final class GhClient implements Forge, IntakeApi
         return [
             'state' => is_string($state) ? $state : 'NONE',
             'oid' => is_string($oid) ? $oid : '',
-            'branch' => is_string($branch) ? $branch : 'master',
+            'branch' => is_string($branch) ? $branch : '',
         ];
     }
 

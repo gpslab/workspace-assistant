@@ -11,7 +11,7 @@ namespace GpsLab\WorkspaceAssistant\Coder;
  * report; the CLI (`bin/coder-status.php`) and the follow-up Telegram command both consume this class,
  * so there is no second, divergent formatting path. It renders workers, per-job state / progress /
  * diagnostics phase / engine pid + pgid / shortened head / last error and a liveness verdict keyed on
- * the lease column that governs the job (`controller_worker_id IS NOT NULL`), the counts across all
+ * the lease column that governs the job, the counts across all
  * nine states, and the last few terminal jobs. It never renders a lease token: `Store::jobRow()`
  * already omits them, and this class never reads them either (defense-in-depth).
  */
@@ -186,15 +186,23 @@ final class Status
     }
 
     /**
-     * The liveness verdict is keyed on `controller_worker_id IS NOT NULL` (equivalently the lease
-     * column that governs the job), never on the state name. Controller-owned jobs are governed by
-     * the controller lease; worker-owned jobs by the worker lease, except `queued`, which has none.
+     * A requested fix run can retain the controller ID while the controller is not polling.
+     * A claim advances the generation; a retry clears the assignment without rolling it back.
      *
      * @param array<string, mixed> $job
      */
     private function liveness(array $job): string
     {
-        if ($job['controller_worker_id'] !== null) {
+        $fixRun = $job['fix_run_requested'] && in_array($job['state'], [Store::STARTING, Store::RUNNING], true);
+        $expires = $job['lease_expires_at'];
+        if ($fixRun) {
+            if ($job['lease_generation'] <= $job['fix_run_base_generation'] || $job['worker_id'] === null || $expires === null) {
+                return 'waiting for a free worker';
+            }
+            if ($expires <= $this->now) {
+                return 'STALE (worker lease expired)';
+            }
+        } elseif ($job['controller_worker_id'] !== null) {
             $expires = $job['controller_lease_expires_at'];
             if (is_int($expires) && $expires > $this->now) {
                 return 'controller alive ('.self::duration($expires - $this->now).' remaining)';
@@ -205,7 +213,6 @@ final class Status
         if ($job['state'] === Store::QUEUED) {
             return 'waiting for a free worker';
         }
-        $expires = $job['lease_expires_at'];
         if (is_int($expires) && $expires > $this->now) {
             $heartbeat = $job['heartbeat_at'];
             $age = is_int($heartbeat) ? max(0, $this->now - $heartbeat) : 0;

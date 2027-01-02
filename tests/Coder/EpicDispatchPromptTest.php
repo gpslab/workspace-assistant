@@ -12,6 +12,7 @@ use GpsLab\WorkspaceAssistant\Coder\Store;
 use GpsLab\WorkspaceAssistant\Coder\Worker;
 use GpsLab\WorkspaceAssistant\Database;
 use GpsLab\WorkspaceAssistant\Epic\Orchestrator;
+use GpsLab\WorkspaceAssistant\Epic\TaskState;
 use GpsLab\WorkspaceAssistant\ForgeOwners;
 use GpsLab\WorkspaceAssistant\Tests\Epic\FakeGitHub;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -91,13 +92,24 @@ final class EpicDispatchPromptTest extends TestCase
             'body' => self::BODY_MARKER,
             'lastEditedAt' => null,
         ];
-        $this->db->epicCreate('epic', 1, 2, [['task' => 'repo#1', 'after' => []]], []);
+        $a = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $remote = $this->root.'/remote';
+        $this->git($this->root, ['clone', '-q', $this->repository, $remote]);
+        $this->git($remote, ['checkout', '-B', 'master']);
+        $this->git($remote, ['-c', 'user.name=Owner', '-c', 'user.email=owner@example.test', 'commit', '--allow-empty', '-m', 'Post-merge base']);
+        $b = $this->git($remote, ['rev-parse', 'HEAD']);
+        $this->gh->masterOid = ['other/repo' => $a, 'repo' => $a];
+        $this->gh->states['other/repo#2'] = new TaskState('other/repo#2', prState: TaskState::OPEN);
+        $this->db->epicCreate('epic', 1, 2, [
+            ['task' => 'other/repo#2', 'after' => []],
+            ['task' => 'repo#1', 'after' => ['other/repo#2']],
+        ], []);
         $orchestrator = new Orchestrator(
             $this->db,
             $this->gh,
             static fn (string $slug, string $run, ?string $pr): bool => true,
             static fn (string $slug, string $reason): null => null,
-            owners: new ForgeOwners(['example']),
+            owners: new ForgeOwners(['example', 'other']),
             coderRouting: new Routing([self::REPOSITORY => 'coder']),
             coderStore: $this->store,
             multiRepoReady: true,
@@ -105,28 +117,197 @@ final class EpicDispatchPromptTest extends TestCase
 
         $orchestrator->poll();
 
+        self::assertSame([], $this->store->jobs());
+        $this->gh->states['other/repo#2'] = new TaskState('other/repo#2', prState: TaskState::MERGED);
+        $this->gh->masterOid['repo'] = 'bad';
+        $orchestrator->poll();
+        self::assertSame([], $this->store->jobs());
+        self::assertSame([], $this->gh->labelled);
+
+        $this->gh->masterOid['repo'] = $b;
+        $orchestrator->poll();
         $jobs = $this->store->jobs();
         self::assertCount(1, $jobs, 'the poll enqueues exactly one epic job');
         self::assertSame(Store::SOURCE_EPIC, $jobs[0]['source']);
         self::assertSame('epic', $jobs[0]['diagnostics']['epic'], 'the epic slug stays part of the task identity');
         self::assertSame('repo#1', $jobs[0]['diagnostics']['task'], 'the task reference stays part of the task identity');
 
+        self::assertSame($b, $jobs[0]['diagnostics']['initial_base_head']);
+        $imported = false;
+        $start = microtime(true);
         $worker = new Worker(
             $this->config(),
             $this->store,
-            fn (string $worktree): FakeCoderRunner => new FakeCoderRunner($worktree, $this->stateDir, $this->logDir),
+            function (string $worktree) use ($b): FakeCoderRunner {
+                self::assertSame($b, $this->git($worktree, ['rev-parse', 'HEAD']));
+
+                return new FakeCoderRunner($worktree, $this->stateDir, $this->logDir);
+            },
+            stopFlag: function () use (&$imported, $start, $remote): bool {
+                if (!$imported && microtime(true) - $start > 0.5) {
+                    $imported = true;
+                    $this->git($this->repository, ['fetch', $remote, 'master']);
+                }
+
+                return false;
+            },
         );
         $result = $worker->runNext();
 
         self::assertNotNull($result);
         self::assertSame(LocalResult::PUBLICATION_REQUESTED, $result->status, (string) ($result->details['error'] ?? ''));
+        self::assertSame($a, $this->git($this->repository, ['rev-parse', 'HEAD']));
+        self::assertSame($b, $this->git($result->worktree, ['rev-parse', 'HEAD^']));
         $prompt = (string) file_get_contents($result->worktree.'/coder.txt');
         self::assertStringContainsString(self::TITLE_MARKER, $prompt, 'the title marker reaches the engine prompt');
         self::assertStringContainsString(self::BODY_MARKER, $prompt, 'the body marker reaches the engine prompt');
         self::assertStringContainsString(self::REPOSITORY.'#1', $prompt, 'the issue reference reaches the engine prompt');
     }
 
-    private function config(): Config
+    public function testMissingBaseTimesOutWithoutAnEngine(): void
+    {
+        $pin = sha1('missing');
+        $id = $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['prompt' => 'Implement the fixture', 'initial_base_head' => $pin]);
+        $result = $this->guardedWorker($this->config(1))->runNext();
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::PARKED, $result->status);
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertSame(Store::QUEUED, $job['state']);
+        self::assertGreaterThan(time(), $job['retry_after']);
+        self::assertSame($pin, $job['diagnostics']['initial_base_head']);
+        $this->store->registerWorker(2);
+        self::assertNull($this->store->assign(2));
+        self::assertSame($id, $this->store->assign(2, now: $job['retry_after'])['job_id'] ?? null);
+        self::assertStringContainsString('Timed out waiting for pinned epic base commit '.$pin, $result->details['error']);
+        self::assertDirectoryDoesNotExist($result->worktree);
+        self::assertFileDoesNotExist($this->root.'/engine-started');
+    }
+
+    public function testMissingBaseRenewsLeaseAndHonoursCancellation(): void
+    {
+        $id = $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['prompt' => 'Implement the fixture', 'initial_base_head' => sha1('missing')]);
+        $first = null;
+        $worker = $this->guardedWorker($this->config(5, 3), stopFlag: function () use ($id, &$first): bool {
+            $heartbeat = $this->store->job($id)['heartbeat_at'] ?? null;
+            $first ??= $heartbeat;
+            if ($heartbeat > $first) {
+                $this->store->cancel($id);
+            }
+
+            return false;
+        });
+        $result = $worker->runNext();
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::CANCELLED, $result->status);
+        self::assertDirectoryDoesNotExist($result->worktree);
+        self::assertFileDoesNotExist($this->root.'/engine-started');
+    }
+
+    public function testWrongBranchBlocksOnlyAfterIndependentAction(): void
+    {
+        $this->db->epicCreate('epic', 1, 2, [
+            ['task' => 'repo#1', 'after' => []],
+            ['task' => 'other#2', 'after' => []],
+        ], []);
+        $this->gh->masterBranch['repo'] = 'main';
+        $reason = '';
+        $orchestrator = new Orchestrator(
+            $this->db, $this->gh, static fn (): bool => true,
+            static function (string $slug, string $message) use (&$reason): void {
+                $reason = $message;
+            },
+            owners: new ForgeOwners(['example']),
+            coderRouting: new Routing([self::REPOSITORY => 'coder']),
+            coderStore: $this->store,
+            multiRepoReady: true,
+        );
+        $orchestrator->poll();
+        self::assertSame('blocked', $this->db->epicTasks('epic')[0]['status']);
+        self::assertStringContainsString('example/repo expected base branch master, actual main', $reason);
+        self::assertSame(['other#2 coder:do-it'], $this->gh->labelled);
+        self::assertSame([], $this->store->jobs());
+    }
+
+    /** @param \Closure():bool|null $stopFlag */
+    private function guardedWorker(?Config $config = null, ?\Closure $stopFlag = null): Worker
+    {
+        $never = function (): never {
+            // ProcessSupervisor invokes the factories in a forked child.
+            file_put_contents($this->root.'/engine-started', 'started');
+            throw new \RuntimeException('Unexpected engine');
+        };
+
+        return new Worker($config ?? $this->config(), $this->store, $never, workerId: 1, stopFlag: $stopFlag, diagnosisRunnerFactory: $never);
+    }
+
+    private function assertRejected(string $message): void
+    {
+        $result = $this->guardedWorker()->runNext();
+        self::assertNotNull($result);
+        self::assertSame(LocalResult::FAILED, $result->status);
+        self::assertSame($message, $result->details['error']);
+        self::assertFileDoesNotExist($this->root.'/engine-started');
+    }
+
+    public function testMissingPinFailsClosed(): void
+    {
+        $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['prompt' => 'Implement the fixture']);
+        $this->assertRejected('Missing valid epic base commit; refusing to prepare from HEAD.');
+    }
+
+    public function testInvalidPinFailsClosed(): void
+    {
+        $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['prompt' => 'Implement the fixture', 'initial_base_head' => 'HEAD']);
+        $this->assertRejected('Missing valid epic base commit; refusing to prepare from HEAD.');
+    }
+
+    public function testFixCannotReuseInitialPinWithoutSavedBase(): void
+    {
+        $pin = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $id = $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['prompt' => 'Implement the fixture']);
+        $this->store->registerWorker(1);
+        $lease = $this->store->assign(1, 20, 100);
+        self::assertNotNull($lease);
+        self::assertTrue($this->store->updateContext($id, 1, $lease['lease_token'], currentHead: $pin, now: 101));
+        self::assertTrue($this->store->transition($id, Store::RUNNING, 1, $lease['lease_token'], 102));
+        self::assertTrue($this->store->requestEpicFixRun($id, $pin, ['kind' => 'epic'], ['prompt' => 'Implement the fixture', 'initial_base_head' => $pin]));
+        $this->assertRejected('Missing valid epic base commit; refusing to prepare from HEAD.');
+    }
+
+    public function testStaleDeterministicBranchFailsClosed(): void
+    {
+        $this->git($this->repository, ['commit', '--allow-empty', '-m', 'New base']);
+        $pin = $this->git($this->repository, ['rev-parse', 'HEAD']);
+        $id = $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['prompt' => 'Implement the fixture', 'initial_base_head' => $pin]);
+        $this->git($this->repository, ['branch', 'coder/job-'.$id, 'HEAD^']);
+        $this->assertRejected('Initial epic worktree does not match the pinned commit.');
+        self::assertTrue($this->store->resumeJob($id));
+        $this->assertRejected('Initial epic worktree does not match the pinned commit.');
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertArrayNotHasKey('base_head', $job['diagnostics']);
+        self::assertSame($pin, $job['diagnostics']['initial_base_head']);
+    }
+
+    public function testRestoreWithoutSavedBaseFailsClosed(): void
+    {
+        $id = $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['prompt' => 'Implement the fixture']);
+        $this->store->registerWorker(1);
+        $lease = $this->store->assign(1);
+        self::assertNotNull($lease);
+        // Normal execution rejects this malformed job before the environmental recovery path.
+        $result = (new \ReflectionMethod(Worker::class, 'selfHealFailure'))->invoke(
+            $this->guardedWorker(), $this->store->job($id), $lease, ['prompt' => 'Implement the fixture'], 'run', 'fixture',
+            $this->worktreeDir.'/job-'.$id, null, null, 1, static fn (): null => null,
+        );
+        self::assertInstanceOf(LocalResult::class, $result);
+        self::assertSame(LocalResult::FAILED, $result->status);
+        self::assertSame('Cannot restore an epic worktree without a saved base.', $result->details['failure']['self_heal_error']);
+        self::assertFileDoesNotExist($this->root.'/engine-started');
+    }
+
+    private function config(int $timeout = 30, int $lease = 300): Config
     {
         return new Config(
             repository: $this->repository,
@@ -134,8 +315,8 @@ final class EpicDispatchPromptTest extends TestCase
             worktreeDir: $this->worktreeDir,
             authorName: self::AUTHOR_NAME,
             authorEmail: self::AUTHOR_EMAIL,
-            runTimeout: 30,
-            leaseSeconds: 300,
+            runTimeout: $timeout,
+            leaseSeconds: $lease,
             checkTimeout: 30,
             checkoutsDir: $this->checkoutsDir,
             forgeRepo: self::REPOSITORY,
