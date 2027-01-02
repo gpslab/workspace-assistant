@@ -233,16 +233,15 @@ final class Worker
                 if (($diagnostics['failure']['reason'] ?? null) === 'checkout_refresh') {
                     unset($diagnostics['failure'], $diagnostics['error']);
                 }
-                $diagnostics['base_head'] = $baseHead;
-                $baseUnavailable = false;
             }
             $prepared = $worktrees->prepare($jobId, $issueNumber, $targetHead ?? $baseHead, $tick, $targetHead);
             $path = $prepared['path'];
             $head = $worktrees->reconcile($path, $branch, $prepared['base_head'], $issueNumber, $jobId, $tick)['head'];
             if ($initialEpic && $head !== $baseHead) {
-                $baseUnavailable = true;
                 throw new \RuntimeException('Initial epic worktree does not match the pinned commit.');
             }
+            // Only a verified checkout may publish base_head: resumeJob retains diagnostics.
+            $baseUnavailable = false;
             $diagnostics = array_merge($diagnostics, $prepared, [
                 'run_id' => $runId, 'phase' => 'prepared', 'engine_pid' => null, 'pgid' => null,
                 'timeouts' => [

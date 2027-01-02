@@ -167,9 +167,8 @@ final class EpicDispatchPromptTest extends TestCase
     public function testMissingBaseTimesOutWithoutAnEngine(): void
     {
         $pin = sha1('missing');
-        $id = $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['initial_base_head' => $pin]);
-        $never = static fn (): never => self::fail('No engine while waiting for the base.');
-        $result = (new Worker($this->config(1), $this->store, $never, diagnosisRunnerFactory: $never))->runNext();
+        $id = $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['prompt' => 'Implement the fixture', 'initial_base_head' => $pin]);
+        $result = $this->guardedWorker($this->config(1))->runNext();
         self::assertNotNull($result);
         self::assertSame(LocalResult::PARKED, $result->status);
         $job = $this->store->job($id);
@@ -182,13 +181,14 @@ final class EpicDispatchPromptTest extends TestCase
         self::assertSame($id, $this->store->assign(2, now: $job['retry_after'])['job_id'] ?? null);
         self::assertStringContainsString('Timed out waiting for pinned epic base commit '.$pin, $result->details['error']);
         self::assertDirectoryDoesNotExist($result->worktree);
+        self::assertFileDoesNotExist($this->root.'/engine-started');
     }
 
     public function testMissingBaseRenewsLeaseAndHonoursCancellation(): void
     {
-        $id = $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['initial_base_head' => sha1('missing')]);
+        $id = $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['prompt' => 'Implement the fixture', 'initial_base_head' => sha1('missing')]);
         $first = null;
-        $worker = new Worker($this->config(5, 3), $this->store, stopFlag: function () use ($id, &$first): bool {
+        $worker = $this->guardedWorker($this->config(5, 3), stopFlag: function () use ($id, &$first): bool {
             $heartbeat = $this->store->job($id)['heartbeat_at'] ?? null;
             $first ??= $heartbeat;
             if ($heartbeat > $first) {
@@ -201,6 +201,7 @@ final class EpicDispatchPromptTest extends TestCase
         self::assertNotNull($result);
         self::assertSame(LocalResult::CANCELLED, $result->status);
         self::assertDirectoryDoesNotExist($result->worktree);
+        self::assertFileDoesNotExist($this->root.'/engine-started');
     }
 
     public function testWrongBranchBlocksOnlyAfterIndependentAction(): void
@@ -228,17 +229,17 @@ final class EpicDispatchPromptTest extends TestCase
         self::assertSame([], $this->store->jobs());
     }
 
-    private function guardedWorker(): Worker
+    /** @param \Closure():bool|null $stopFlag */
+    private function guardedWorker(?Config $config = null, ?\Closure $stopFlag = null): Worker
     {
         $never = function (): never {
-            ++$this->engines;
+            // ProcessSupervisor invokes the factories in a forked child.
+            file_put_contents($this->root.'/engine-started', 'started');
             throw new \RuntimeException('Unexpected engine');
         };
 
-        return new Worker($this->config(), $this->store, $never, workerId: 1, diagnosisRunnerFactory: $never);
+        return new Worker($config ?? $this->config(), $this->store, $never, workerId: 1, stopFlag: $stopFlag, diagnosisRunnerFactory: $never);
     }
-
-    private int $engines = 0;
 
     private function assertRejected(string $message): void
     {
@@ -246,31 +247,31 @@ final class EpicDispatchPromptTest extends TestCase
         self::assertNotNull($result);
         self::assertSame(LocalResult::FAILED, $result->status);
         self::assertSame($message, $result->details['error']);
-        self::assertSame(0, $this->engines);
+        self::assertFileDoesNotExist($this->root.'/engine-started');
     }
 
     public function testMissingPinFailsClosed(): void
     {
-        $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC);
+        $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['prompt' => 'Implement the fixture']);
         $this->assertRejected('Missing valid epic base commit; refusing to prepare from HEAD.');
     }
 
     public function testInvalidPinFailsClosed(): void
     {
-        $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['initial_base_head' => 'HEAD']);
+        $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['prompt' => 'Implement the fixture', 'initial_base_head' => 'HEAD']);
         $this->assertRejected('Missing valid epic base commit; refusing to prepare from HEAD.');
     }
 
     public function testFixCannotReuseInitialPinWithoutSavedBase(): void
     {
         $pin = $this->git($this->repository, ['rev-parse', 'HEAD']);
-        $id = $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC);
+        $id = $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['prompt' => 'Implement the fixture']);
         $this->store->registerWorker(1);
         $lease = $this->store->assign(1, 20, 100);
         self::assertNotNull($lease);
         self::assertTrue($this->store->updateContext($id, 1, $lease['lease_token'], currentHead: $pin, now: 101));
         self::assertTrue($this->store->transition($id, Store::RUNNING, 1, $lease['lease_token'], 102));
-        self::assertTrue($this->store->requestEpicFixRun($id, $pin, ['kind' => 'epic'], ['initial_base_head' => $pin]));
+        self::assertTrue($this->store->requestEpicFixRun($id, $pin, ['kind' => 'epic'], ['prompt' => 'Implement the fixture', 'initial_base_head' => $pin]));
         $this->assertRejected('Missing valid epic base commit; refusing to prepare from HEAD.');
     }
 
@@ -278,26 +279,32 @@ final class EpicDispatchPromptTest extends TestCase
     {
         $this->git($this->repository, ['commit', '--allow-empty', '-m', 'New base']);
         $pin = $this->git($this->repository, ['rev-parse', 'HEAD']);
-        $id = $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['initial_base_head' => $pin]);
+        $id = $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['prompt' => 'Implement the fixture', 'initial_base_head' => $pin]);
         $this->git($this->repository, ['branch', 'coder/job-'.$id, 'HEAD^']);
         $this->assertRejected('Initial epic worktree does not match the pinned commit.');
+        self::assertTrue($this->store->resumeJob($id));
+        $this->assertRejected('Initial epic worktree does not match the pinned commit.');
+        $job = $this->store->job($id);
+        self::assertNotNull($job);
+        self::assertArrayNotHasKey('base_head', $job['diagnostics']);
+        self::assertSame($pin, $job['diagnostics']['initial_base_head']);
     }
 
     public function testRestoreWithoutSavedBaseFailsClosed(): void
     {
-        $id = $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC);
+        $id = $this->store->enqueue(self::REPOSITORY, 'fixture', 1, source: Store::SOURCE_EPIC, diagnostics: ['prompt' => 'Implement the fixture']);
         $this->store->registerWorker(1);
         $lease = $this->store->assign(1);
         self::assertNotNull($lease);
         // Normal execution rejects this malformed job before the environmental recovery path.
         $result = (new \ReflectionMethod(Worker::class, 'selfHealFailure'))->invoke(
-            $this->guardedWorker(), $this->store->job($id), $lease, [], 'run', 'fixture',
+            $this->guardedWorker(), $this->store->job($id), $lease, ['prompt' => 'Implement the fixture'], 'run', 'fixture',
             $this->worktreeDir.'/job-'.$id, null, null, 1, static fn (): null => null,
         );
         self::assertInstanceOf(LocalResult::class, $result);
         self::assertSame(LocalResult::FAILED, $result->status);
         self::assertSame('Cannot restore an epic worktree without a saved base.', $result->details['failure']['self_heal_error']);
-        self::assertSame(0, $this->engines);
+        self::assertFileDoesNotExist($this->root.'/engine-started');
     }
 
     private function config(int $timeout = 30, int $lease = 300): Config
